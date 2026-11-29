@@ -30,6 +30,7 @@
 #include "app/update/updater.h"
 #endif
 #include "base/file.h"
+#include "base/host.h"
 #include "base/i18n.h"
 #include "base/time.h"
 #include "base/log.h"
@@ -209,7 +210,7 @@ bool parseNotificationClick(std::string_view s, uint64_t *id, std::string *actio
     return *id != 0;
 }
 
-#ifdef MSGA_FLATPAK
+#ifdef MSGA_HOST_EXEC
 // The sandbox's /tmp is its own, which no host program sees: the browser
 // signing in to Slack needs a throwaway profile both sides can name.
 // Temporary files go under the app's cache folder instead, whose path is the
@@ -227,8 +228,9 @@ void useHostVisibleTemp() {
 } // namespace
 
 int main(int argc, char **argv) {
-#ifdef MSGA_FLATPAK
-    useHostVisibleTemp();
+#ifdef MSGA_HOST_EXEC
+    if (identity::flatpak())
+        useHostVisibleTemp();
 #endif
 #ifdef MSGA_DEMO
     std::string demo;
@@ -375,7 +377,7 @@ int main(int argc, char **argv) {
                                        : file::join(identity::configDir(pa), "notifications.json");
 #ifdef MSGA_LEGACY_IMPORT
     // The upgrade from an earlier version: its settings, workspaces and caches.
-    if (demo.empty())
+    if (demo.empty() && !identity::flatpak())
         legacy::importOldData(pa, settingsPath, auth::WorkspaceStore::defaultPath(pa));
 #endif
     shell::Settings settings = shell::Settings::load(settingsPath);
@@ -497,7 +499,8 @@ int main(int argc, char **argv) {
             !str::startsWith(a, "https://") && !str::startsWith(a, kNotificationClickArg))
             sh.restartArgs.push_back(a);
 #ifdef MSGA_SELF_UPDATE
-    if (!demoMode)
+    // In a Flatpak, Flatpak updates msga: its /app is read-only anyway.
+    if (!demoMode && !identity::flatpak())
         sh.setUpdater(&updater);
 #endif
 #ifdef MSGA_DEMO
