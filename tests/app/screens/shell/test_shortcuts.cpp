@@ -337,6 +337,65 @@ TEST("shortcuts: Ctrl+, opens Settings, Ctrl+W closes it, then the window") {
     CHECK(h.closeRequests == 1); // nothing open: the window's close (hide to tray)
 }
 
+TEST("shortcuts: Cmd/Ctrl+1..9 switch by workspace order; dialogs block them") {
+    Harness           h;
+    const std::string first = "slack:T0LUMEN", second = "slack:T0OTHER";
+    const auto        setOrder = [&](bool reversed) {
+        h.sh->setWorkspaces(
+            reversed ? std::vector<shell::Shell::Workspace>{
+                           {second, "T0OTHER", "Other Studio", "", false},
+                           {first, "T0LUMEN", "Lumen Studio", "", false}}
+                     : std::vector<shell::Shell::Workspace>{
+                           {first, "T0LUMEN", "Lumen Studio", "", false},
+                           {second, "T0OTHER", "Other Studio", "", false}},
+            first
+        );
+        pump();
+    };
+    std::vector<std::string> switched;
+    h.sh->onSwitchWorkspace = [&](const std::string &k) { switched.push_back(k); };
+
+    setOrder(false);
+    // The active one, and a digit past the rail: nothing.
+    h.chord(kCtrl, K::Num1);
+    CHECK(switched.empty());
+    h.chord(kCtrl, K::Num2);
+    REQUIRE(switched.size() == 1);
+    CHECK_STR(switched[0], second);
+    h.chord(kCtrl, K::Num3);
+    CHECK(switched.size() == 1);
+
+    // The digits follow the workspace order, not the active key.
+    setOrder(true);
+    switched.clear();
+    h.chord(kCtrl, K::Num1);
+    REQUIRE(switched.size() == 1);
+    CHECK_STR(switched[0], second);
+    h.chord(kCtrl, K::Num2); // first is active now
+    CHECK(switched.size() == 1);
+
+    // Not over the quick switcher, nor under Settings.
+    switched.clear();
+    h.sh->showQuickSwitcher();
+    pump();
+    REQUIRE(h.sh->quickSwitcher());
+    h.chord(kCtrl, K::Num1);
+    CHECK(switched.empty());
+    h.sh->quickSwitcher()->close();
+    pump();
+    h.sh->openSettings();
+    pump();
+    REQUIRE(h.sh->settingsDialog());
+    h.chord(kCtrl, K::Num1);
+    CHECK(switched.empty());
+    h.chord(kCtrl, K::W); // close Settings
+    pump();
+    CHECK(h.sh->settingsDialog() == nullptr);
+    h.chord(kCtrl, K::Num1);
+    REQUIRE(switched.size() == 1);
+    CHECK_STR(switched[0], second);
+}
+
 TEST("shortcuts: Ctrl+F uses the same message-first popup as Ctrl+K") {
     Harness h;
     const ConvRef design = h.conv("C0DESIGN");

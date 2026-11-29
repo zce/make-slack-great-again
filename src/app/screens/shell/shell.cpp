@@ -1227,6 +1227,11 @@ Shell::Shell(
     installShortcut(Id::CloseThread, [this] { closeThreadOnEscape(); });
     installShortcut(Id::SearchMessages, [this] { showQuickSwitcher(true); });
     installShortcut(Id::QuickSwitch, [this] { showQuickSwitcher(); });
+    // Cmd/Ctrl+1..9: jump to the Nth workspace on the rail, like Slack.
+    for (size_t i = 0; i < 9; ++i)
+        installShortcut(Id(size_t(Id::SwitchWorkspace1) + i), [this, i] {
+            switchToWorkspaceIndex(i);
+        });
     installShortcut(Id::PreviousUnread, [this] { navigateUnread(false); });
     installShortcut(Id::NextUnread, [this] { navigateUnread(true); });
     installShortcut(Id::JumpToUnread, [this] { jumpToUnread(); });
@@ -4080,6 +4085,20 @@ void Shell::showWorkspaceMenu(const std::string &key, PointF at) {
             w.muted = x.muted;
         }
     _menus->showWorkspace(w, at);
+}
+
+void Shell::switchToWorkspaceIndex(size_t i) {
+    // Not under a dialog or Settings: they cover the rail, so a click could
+    // not switch either.
+    if (topDialog() || _settingsDlg)
+        return;
+    // Rail order, so a drag-reordered rail switches as it reads top to bottom.
+    const std::vector<std::string> keys = railOrder();
+    if (i >= keys.size())
+        return;
+    const std::string &key = keys[i];
+    if (key != _activeKey && onSwitchWorkspace)
+        onSwitchWorkspace(key);
 }
 
 void Shell::showProfile(model::UserRef u, RectF anchor) {
