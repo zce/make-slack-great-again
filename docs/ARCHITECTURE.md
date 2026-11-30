@@ -14,7 +14,8 @@ The CMake dependency direction is intentionally narrow:
 - `net/`: cancellable HTTP requests and WebSockets.
 - `gfx/` and `text/`: CPU drawing, image decoding, font discovery and text layout.
 - `ui/`: retained view tree, layout, input routing, scrolling and text editing.
-- `app/`: workspace model, Slack backend, cache, media, AI summaries and screens.
+- `app/`: workspace model, Slack backend, optional Mattermost backend
+  (`MSGA_MULTIBACKEND`), cache, media, AI summaries and screens.
 
 Application dependencies flow down through `app → ui → text → gfx → base` and
 `app → net → base`. Platform access is explicit through `plat`.
@@ -35,6 +36,7 @@ wires workspace actions and starts saved workspaces.
 | Conversations, users, messages, unread counts, drafts and loaded thread replies | `model::Store` | One per workspace; mutations and observers run on UI thread. |
 | Thread baselines, followed threads and per-thread read floors | `slack::SlackBackend` (`Read`) | Store keeps only the aggregate unread-thread count and the replies it has loaded. |
 | Slack API and live events | `slack::SlackBackend` | Read, write and live parts mutate Store; no parallel UI copy. |
+| Mattermost API and live events | `mattermost::Backend` in `MSGA_MULTIBACKEND` builds | Same Store contract; absent from Standard builds. |
 | Active workspace routing | `BackendSlot` + `StoreSlot` | Each slot targets the active backend or Store. |
 | Cross-workspace attention and notifications | `Shell` | Accounts attaches all running Stores, including background workspaces. |
 | Pages, selection, threads, navigation and notification policy | `Shell` | Owns view state, not message data. |
@@ -48,9 +50,11 @@ wires workspace actions and starts saved workspaces.
 
 ### Workspace startup and switching
 
-1. Accounts reads WorkspaceStore and chooses a Slack workspace.
-2. `Accounts::ensure` creates a Running record with its own Store and
-   SlackBackend, attaches Store to Shell, opens its cache and connects.
+1. Accounts reads WorkspaceStore and chooses a workspace this build supports
+   (Slack, or Mattermost in a Multibackend build).
+2. `Accounts::ensure` creates a Running record with its own Store and its
+   service backend, attaches Store to Shell, opens its cache (Slack) and
+   connects.
 3. Switching changes BackendSlot and StoreSlot targets before screens rebuild.
    The previous workspace remains connected in the background; it is not copied
    into the active Store.
@@ -146,8 +150,11 @@ removing Slack-native functionality with similar terminology:
   product and permission change, not simply wiring this platform API.
 - The retained AI feature is discussion summarization through Anthropic Messages
   and OpenAI-compatible provider wires, not a Claude Code agent runtime.
-- Older non-Slack/Claude workspace records are ignored by Accounts and preserved
+- Legacy Claude/unknown workspace records are ignored by Accounts and preserved
   in the workspace store. This is data compatibility, not an active integration.
+- Mattermost records are active only in builds configured with
+  `MSGA_MULTIBACKEND`; a Standard build preserves and ignores them. They are
+  not Slack or Claude records and never restore agent functionality.
 - The upstream self-updater remains optional for compatibility, but
   `MSGA_SELF_UPDATE` is OFF by default and in CI/release/Nix builds.
 - The orphaned agent-only UI and model hooks are removed: prompt-history
