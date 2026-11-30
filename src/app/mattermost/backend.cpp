@@ -1,6 +1,6 @@
 #include "app/mattermost/backend.h"
 
-#include "app/claude/render.h"
+#include "app/mattermost/render.h"
 #include "app/identity.h"
 #include "app/model/image_size.h"
 #include "app/mrkdwn/mrkdwn.h"
@@ -81,6 +81,18 @@ const char *desktopOf(model::NotifyLevel l) {
     default:
         return "default";
     }
+}
+
+// A transport failure or a 5xx may follow a post the server accepted; a
+// definite rejection did not. The former stays Uncertain until the user
+// decides, exactly as MSGA treats an unconfirmed Slack send.
+bool uncertainSendError(std::string_view err) {
+    if (err.empty() || err == "file_unreadable" || err == "invalid_auth")
+        return false;
+    if (str::startsWith(err, "http_5"))
+        return true;
+    return err == "connect" || err == "timeout" || err == "dns" || err == "tls" ||
+           err == "handshake" || err == "reset" || err == "cancelled";
 }
 
 // The pending copy's card for a local file (an image previews from disk).
@@ -170,6 +182,9 @@ struct Backend::Impl {
         bool        settled = false;
     };
     std::vector<std::shared_ptr<Send>> sends;
+    // A failed/uncertain post's idempotency key -> its local Ts, so a late
+    // websocket echo replaces that local copy instead of showing a duplicate.
+    std::unordered_map<std::string, Ts> sentIds;
     int64_t                            lastPendingMs = 0;
 
     // Typing: who shows (cleared by a timer), and my last signal per conv.
@@ -404,7 +419,7 @@ struct Backend::Impl {
                     m.replyUsers.push_back(store.internUser(id));
         }
         m.text = toMrkdwn(p["message"].str(), names);
-        if (const auto blocks = claude::markdownBlocks(p["message"].str()); !blocks.empty())
+        if (const auto blocks = markdownBlocks(p["message"].str()); !blocks.empty())
             m.extras().blocks = blocks;
 
         const std::string_view type = p["type"].str();
@@ -1139,13 +1154,20 @@ struct Backend::Impl {
                 });
             return;
         }
-        // My own send's echo: the send settles through it.
-        if (const std::string_view pend = p["pending_post_id"].str(); !pend.empty())
+        // My own send's echo: the send settles through it. A failed or
+        // uncertain send is no longer in `sends`; its echo still replaces the
+        // local copy instead of adding a duplicate.
+        if (const std::string_view pend = p["pending_post_id"].str(); !pend.empty()) {
             for (const auto &s : sends)
                 if (s->pendingId == pend) {
                     confirm(s, p);
                     return;
                 }
+            if (const auto it = sentIds.find(std::string(pend)); it != sentIds.end()) {
+                store.removeMessage(c, it->second);
+                sentIds.erase(it);
+            }
+        }
         model::Message m  = toMessage(p);
         const Ts       ts = m.ts;
         if (store.findMessage(c, ts)) {
@@ -1239,7 +1261,14 @@ struct Backend::Impl {
         return ts;
     }
 
-    void send(ConvRef c, std::string text, Ts thread, std::vector<std::string> files, Done done) {
+    void send(
+        ConvRef                  c,
+        std::string              text,
+        Ts                       thread,
+        std::vector<std::string> files,
+        Done                     done,
+        std::string              retryId = {}
+    ) {
         if (c >= store.conversationCount())
             return app.post([done] {
                 if (done)
@@ -1250,18 +1279,25 @@ struct Backend::Impl {
         s->thread     = thread;
         s->done       = std::move(done);
         s->local      = nextLocalTs(c);
-        // "<user>:<ms>", unique per send (the server dedups by it).
-        lastPendingMs = std::max(lastPendingMs + 1, base::nowMicros() / 1000);
-        s->pendingId  = str::concat({meId(), ":", str::number(lastPendingMs)});
+        if (retryId.empty()) {
+            // "<user>:<ms>", unique per send (the server dedups by it).
+            lastPendingMs = std::max(lastPendingMs + 1, base::nowMicros() / 1000);
+            s->pendingId  = str::concat({meId(), ":", str::number(lastPendingMs)});
+        } else {
+            s->pendingId = std::move(retryId); // a retry keeps the server's idempotency key
+        }
         model::Message m;
         m.ts       = s->local;
         m.threadTs = thread;
         m.user     = store.me;
         m.text     = text;
         m.pending  = true;
+        m.delivery = model::DeliveryState::Sending;
+        m.sendId   = s->pendingId;
         for (const std::string &f : files)
             m.extras().files.push_back(localFile(f));
         store.addMessage(c, std::move(m));
+        sentIds[s->pendingId] = s->local;
         sends.push_back(s);
         const std::string markdown = toMarkdown(text, names);
         if (files.empty())
@@ -1348,8 +1384,10 @@ struct Backend::Impl {
             return;
         s->settled = true;
         std::erase(sends, s);
+        sentIds.erase(s->pendingId);
         model::Message m = toMessage(p);
         m.pending        = false;
+        m.delivery       = model::DeliveryState::Confirmed;
         if (!m.threadTs)
             m.threadTs = s->thread;
         const Ts ts = m.ts;
@@ -1369,7 +1407,14 @@ struct Backend::Impl {
             return;
         s->settled = true;
         std::erase(sends, s);
-        store.removeMessage(s->conv, s->local);
+        // MSGA keeps a failed outgoing message visible and recoverable. The
+        // record keeps the same local ts so Retry/Edit can find it.
+        store.updateMessage(s->conv, s->local, [&](model::Message &m) {
+            m.pending   = false;
+            m.delivery  = uncertainSendError(err) ? model::DeliveryState::Uncertain
+                                                  : model::DeliveryState::Failed;
+            m.sendError = err;
+        });
         if (b.onError)
             b.onError(i18n::arg(i18n::tr("Couldn't send message: %1"), err));
         if (s->done)
@@ -1503,6 +1548,29 @@ void Backend::sendWithFiles(
     Done                     done
 ) {
     _impl->send(conv, std::move(text), threadTs, std::move(files), std::move(done));
+}
+
+bool Backend::retryFailedMessage(model::ConvRef conv, model::Ts local) {
+    const model::Message *m = _store.findMessage(conv, local);
+    if (!m || m->delivery != model::DeliveryState::Failed || m->sendId.empty())
+        return false;
+    const std::string text   = m->text;
+    const Ts          thread = m->threadTs;
+    const std::string sendId = m->sendId;
+    std::vector<std::string> paths;
+    for (const model::File &f : m->files()) {
+        if (!str::startsWith(f.id, "pending:") || !file::exists(f.path))
+            return false;
+        paths.push_back(f.path);
+    }
+    // Reusing the Mattermost pending_post_id makes the retry idempotent even
+    // when the first answer was lost after the server accepted the post.
+    const size_t before = _impl->sends.size();
+    _impl->send(conv, text, thread, std::move(paths), nullptr, sendId);
+    if (_impl->sends.size() == before)
+        return false;
+    _store.removeMessage(conv, local);
+    return true;
 }
 
 void Backend::sendBlocks(
@@ -1840,47 +1908,83 @@ void Backend::loadMembers(model::ConvRef conv, MembersDone done) {
     );
 }
 
-void Backend::search(std::string query, std::function<void(std::vector<SearchHit>)> done) {
+void Backend::searchPage(std::string query, std::string cursor, SearchPageDone done) {
+    int page = 0;
+    if (!cursor.empty() && cursor != "*") {
+        for (const char c : cursor) {
+            if (c < '0' || c > '9') {
+                if (done) {
+                    SearchPage result;
+                    result.error = "invalid_cursor";
+                    done(std::move(result));
+                }
+                return;
+            }
+            page = page * 10 + (c - '0');
+            if (page > 1000000) {
+                if (done) {
+                    SearchPage result;
+                    result.error = "invalid_cursor";
+                    done(std::move(result));
+                }
+                return;
+            }
+        }
+    }
     json::Writer w;
     w.beginObject();
     w.key("terms").value(query);
     w.key("is_or_search").value(false);
-    w.key("page").value(0);
-    w.key("per_page").value(60);
+    w.key("page").value(int64_t(page));
+    w.key("per_page").value(kPageSize);
     w.endObject();
     _impl->api(
         "POST",
         str::concat({"/teams/", _creds.teamId, "/posts/search"}),
         w.take(),
-        [this, done](const json::Document &doc, const std::string &err) {
+        [this, done, page](const json::Document &doc, const std::string &err) {
+            if (err == "cancelled")
+                return;
             if (!err.empty()) {
+                SearchPage result;
+                result.error = err;
+                LOG_WARN("mattermost", "posts/search: %s", err.c_str());
                 if (done)
-                    done({});
+                    done(std::move(result));
                 return;
             }
+            auto result = std::make_shared<SearchPage>();
             // Replies name their roots by id: those are looked up first, so
             // a hit opens in its thread.
             auto                     kept = std::make_shared<json::Document>(Impl::copyDoc(doc));
             std::vector<std::string> roots;
             for (json::Value p : kept->root()["posts"])
                 roots.emplace_back(p["root_id"].str());
-            _impl->ensureRoots(std::move(roots), [this, kept, done] {
-                std::vector<SearchHit> hits;
-                const json::Value      posts = kept->root()["posts"];
-                for (json::Value id : kept->root()["order"]) {
+            _impl->ensureRoots(std::move(roots), [this, kept, done, page, result] {
+                const json::Value posts = kept->root()["posts"];
+                const json::Value order = kept->root()["order"];
+                for (json::Value id : order) {
                     const json::Value p = posts[id.str()];
                     const ConvRef     c = _impl->convOfPost(p);
-                    if (c == kNoConv || Impl::skipPost(p))
+                    if (c == kNoConv || !p.exists() || Impl::skipPost(p))
                         continue;
                     SearchHit h;
                     h.conv   = c;
                     h.ts     = _impl->tsFor(std::string(p["id"].str()), p["create_at"].integer());
                     h.thread = _impl->knownTs(p["root_id"].str());
                     h.text   = toMrkdwn(p["message"].str(), _impl->names);
-                    hits.push_back(std::move(h));
+                    h.user   = _store.findUser(p["user_id"].str());
+                    if (h.user != kNoUser)
+                        h.sender = std::string(_store.user(h.user).name);
+                    if (h.ts)
+                        result->hits.push_back(std::move(h));
                 }
+                // Mattermost pages by number. A full page may have a next
+                // one; the quick switcher asks for it when it scrolls.
+                if (order.size() >= size_t(kPageSize))
+                    result->nextCursor = str::number(page + 1);
                 if (done)
-                    done(std::move(hits));
+                    done(std::move(*result));
             });
         }
     );

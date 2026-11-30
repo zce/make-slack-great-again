@@ -58,6 +58,7 @@ public:
         std::vector<std::string> files,
         Done                     done
     ) override;
+    bool retryFailedMessage(model::ConvRef conv, model::Ts local) override;
     void sendBlocks(
         model::ConvRef conv,
         std::string    text,
@@ -89,7 +90,7 @@ public:
     void setPresence(bool away, Done done) override;
     void setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
     void loadMembers(model::ConvRef conv, MembersDone done) override;
-    void search(std::string query, std::function<void(std::vector<SearchHit>)> done) override;
+    void searchPage(std::string query, std::string cursor, SearchPageDone done) override;
     void loadMessage(model::ConvRef conv, model::Ts ts, MessageDone done) override;
     void resolveUser(model::UserRef u) override;
     void requestPresence(model::UserRef u) override;

@@ -1,6 +1,6 @@
 #include "app/mattermost/convert.h"
 
-#include "app/claude/render.h"
+#include "app/mattermost/render.h"
 #include "app/mrkdwn/mrkdwn.h"
 
 #include <vector>
@@ -58,7 +58,7 @@ std::string mention(char marker, std::string_view rest, const Names &names, size
 } // namespace
 
 std::string toMrkdwn(std::string_view markdown, const Names &names) {
-    const std::string rendered = claude::renderMarkdown(markdown);
+    const std::string rendered = renderMarkdown(markdown);
     std::string       out;
     out.reserve(rendered.size() + 16);
     bool         fence = false, span = false, token = false;

@@ -2,6 +2,7 @@
 // workspace record.
 #include "app/mattermost/api.h"
 #include "app/mattermost/convert.h"
+#include "app/mattermost/render.h"
 #include "support/test.h"
 
 namespace {
@@ -65,6 +66,19 @@ TEST("toMarkdown: quotes and fences keep their lines") {
 
 TEST("toMrkdwn: a strikethrough is no channel link") {
     CHECK_STR(in("~~off-topic~~"), "~off-topic~");
+}
+
+TEST("toMrkdwn: headings, tables and bare links") {
+    CHECK_STR(in("# Title"), "*Title*");
+    CHECK_STR(in("see https://example.com."), "see <https://example.com>.");
+    const auto blocks = mattermost::markdownBlocks("| a | b |\n|---|---|\n| 1 | 2 |");
+    CHECK(blocks.size() == 1);
+    CHECK(blocks[0].kind == model::Block::Kind::Table);
+    CHECK(blocks[0].rows.size() == 2);
+    CHECK_STR(blocks[0].rows[0][0], "a");
+    CHECK_STR(blocks[0].rows[0][1], "b");
+    CHECK_STR(blocks[0].rows[1][0], "1");
+    CHECK_STR(blocks[0].rows[1][1], "2");
 }
 
 TEST("toMarkdown: round trip of what the composer sends") {
