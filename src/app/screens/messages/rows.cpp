@@ -1491,7 +1491,7 @@ void MessageRow::applyBanners(const model::Message &m, bool grouped) {
                          ? std::string("Sending…")
                          : m.delivery == model::DeliveryState::Failed
                                ? std::string("Not sent — Retry or Edit from the message menu")
-                               : std::string("Delivery uncertain — check Slack before resending");
+                               : std::string("Delivery uncertain — check the service before resending");
     if (m.pinned)
         _pinText = m.pinnedBy != model::kNoUser
                        ? arg(tr("Pinned by %1"), st.user(m.pinnedBy).label())

@@ -1178,7 +1178,7 @@ Shell::Shell(
         const bool uncertain = m->delivery == model::DeliveryState::Uncertain;
         if (uncertain && _ctx.backend.onError)
             _ctx.backend.onError(
-                "Delivery unconfirmed. Check Slack before sending this text again."
+                "Delivery unconfirmed. Check the service before sending this text again."
             );
         const std::string text = m->text;
         std::vector<std::string> files;

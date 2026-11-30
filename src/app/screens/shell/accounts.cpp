@@ -9,6 +9,9 @@
 #include "app/slack/slack_backend.h"
 #include "app/slack/socket_mode.h"
 #include "app/slack/web_api.h"
+#ifdef MSGA_MULTIBACKEND
+#include "app/mattermost/backend.h"
+#endif
 #include "base/crypto.h"
 #include "base/file.h"
 #include "base/log.h"
@@ -36,6 +39,27 @@ constexpr int kRetryMs   = 15000; // offline at start: try again
 // not a burst on top of the others'.
 constexpr int kStaggerMs = 1500;
 
+// The service a Multibackend build adds; the name is kept here so a Standard
+// build can recognize (and explain) a record it cannot open without
+// compiling any Mattermost code into it.
+constexpr const char *kMattermostServiceName = "mattermost";
+
+#ifdef MSGA_MULTIBACKEND
+enum : int { kAddSlack = 1, kAddMattermost };
+#endif
+
+// The services this build runs. A Standard build keeps the records of a
+// Multibackend build's other services but cannot open them.
+bool knownService(const std::string &service) {
+    if (service == slack::kService)
+        return true;
+#ifdef MSGA_MULTIBACKEND
+    if (service == kMattermostServiceName)
+        return true;
+#endif
+    return false;
+}
+
 // The server's workspace icon, downloaded once: named by its URL, so a new
 // icon is a new file (and never a stale decoded copy).
 std::string iconCachePath(plat::App &app, const std::string &url) {
@@ -59,13 +83,13 @@ void releaseLater(plat::App &app, std::unique_ptr<T> &p) {
     app.post([dying] {});
 }
 
-// Legacy Claude records may still exist in the workspace store. Never
-// activate them or let them hide another signed-in Slack workspace.
-std::string selectedSlackWorkspace(const auth::WorkspaceStore &store) {
-    if (const auto *active = store.find(store.active()); active && active->service == slack::kService)
+// Legacy Claude and unknown records may still exist in the workspace store.
+// Never activate them or let them hide a workspace this build can run.
+std::string selectedWorkspace(const auth::WorkspaceStore &store) {
+    if (const auto *active = store.find(store.active()); active && knownService(active->service))
         return active->key();
     for (const auto &record : store.all())
-        if (record.service == slack::kService)
+        if (knownService(record.service))
             return record.key();
     return {};
 }
@@ -78,6 +102,9 @@ struct Accounts::Running {
     model::Store                    store; // before backend: it outlives it
     std::unique_ptr<model::Backend> backend;
     slack::SlackBackend            *slack      = nullptr; // backend, a Slack workspace
+#ifdef MSGA_MULTIBACKEND
+    mattermost::Backend *mattermost = nullptr; // backend, a Mattermost team
+#endif
     plat::TimerId                   retryTimer = 0;
     net::RequestId                  iconReq    = 0;
     model::ConvRef                  lastOpen   = model::kNoConv; // shown when it was left
@@ -126,7 +153,7 @@ Accounts::~Accounts() {
 }
 
 void Accounts::start() {
-    const std::string selected = selectedSlackWorkspace(_store);
+    const std::string selected = selectedWorkspace(_store);
     if (selected.empty())
         showSignedOut();
     else
@@ -134,7 +161,7 @@ void Accounts::start() {
     // The rest still connect — badges and notifications must not
     // depend on clicking each one — one at a time after the open one.
     for (const auth::WorkspaceRecord &r : _store.all())
-        if (r.service == slack::kService && !r.hasKey(_activeKey))
+        if (knownService(r.service) && !r.hasKey(_activeKey))
             _pending.push_back(r.key());
     startNext();
 }
@@ -155,9 +182,50 @@ void Accounts::startNext() {
     });
 }
 
-void Accounts::promptAdd(ui::PointF) {
+void Accounts::promptAdd(ui::PointF anchor) {
+#ifdef MSGA_MULTIBACKEND
+    // Slack and Mattermost. Claude Code was removed from this fork; with
+    // only Slack to offer, the button keeps opening Slack's dialog directly.
+    std::vector<ui::MenuItem> items;
+    items.push_back({kAddSlack, "Slack"});
+    items.push_back({kAddMattermost, "Mattermost"});
+    ui::Menu::popupAt(_win, anchor, std::move(items), [this](int id) {
+        // After the menu has gone, before a browser opens.
+        _ctx.app.platform().post([this, id] {
+            if (id == kAddSlack)
+                connectSlack();
+            else if (id == kAddMattermost)
+                connectMattermost();
+        });
+    });
+#else
+    (void)anchor;
     connectSlack();
+#endif
 }
+
+#ifdef MSGA_MULTIBACKEND
+void Accounts::connectMattermost() {
+    showMattermostSignInDialog(
+        _ctx, _win, _client, [this](std::vector<mattermost::Credentials> creds) {
+            if (creds.empty())
+                return;
+            std::vector<std::string> keys;
+            for (const auto &c : creds) {
+                auth::WorkspaceRecord rec = mattermost::toRecord(c);
+                keys.push_back(rec.key());
+                _store.save(std::move(rec));
+            }
+            _store.setActive(keys.front());
+            for (const auto &k : keys)
+                restart(k); // signed in again: a running one starts over on its new token
+            activate(keys.front());
+            for (size_t i = 1; i < keys.size(); ++i) // the other teams run in the background
+                ensure(keys[i]);
+        }
+    );
+}
+#endif
 
 void Accounts::connectSlack() {
     // A session is the default way in; the dialog's link falls back to OAuth.
@@ -487,7 +555,7 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
     if (Running *r = find(key))
         return r;
     const auth::WorkspaceRecord *rec = _store.find(key);
-    if (!rec || rec->service != slack::kService)
+    if (!rec || !knownService(rec->service))
         return nullptr;
     plat::App &pa          = _ctx.app.platform();
     auto       r           = std::make_unique<Running>();
@@ -504,43 +572,59 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
         if (Running *x = bySerial(serial); x && x == _active)
             _shell.showError(message);
     };
-    const std::string cached = iconCachePath(pa, rec->iconUrl);
-    st.workspaceIcon         = !cached.empty() && file::exists(cached) ? cached : std::string();
-    auto backend =
-        std::make_unique<slack::SlackBackend>(st, pa, _client, slack::fromRecord(*rec));
-    // Dead credentials found by any later call: the same as at connect().
-    backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
-    // A refresh rotated the token: this workspace's record keeps the new one.
-    backend->onCredentialsChanged = [this, key](const slack::Credentials &c) {
-        if (const auth::WorkspaceRecord *x = _store.find(key)) {
-            auth::WorkspaceRecord rec = *x;
-            rec.auth                  = slack::toRecord(c).auth;
-            _store.save(std::move(rec));
-        }
-    };
-    backend->setAppConfig(
-        slack::appConfig(
-            _settings.slackClientId, _settings.slackClientSecret, _settings.slackAppToken
-        )
-    );
-    // Like the error banner, it shows for the active workspace only.
-    backend->onParallelUsage = [this, serial] {
-        if (Running *x = bySerial(serial); x && x == _active)
-            _shell.showParallelUsage();
-    };
-    backend->onError       = onError;
-    backend->onReminderDue = [this, serial](model::ConvRef conv, model::Ts ts) {
-        if (Running *x = bySerial(serial))
-            _shell.notifyReminderDue(x->key, x->store, conv, ts);
-    };
-    // Every OAuth workspace on these app keys shares the one socket.
-    if (!backend->credentials().sessionAuth())
-        backend->setRealtime(socketMode());
-    backend->setPresenceMode(model::Backend::PresenceMode(_settings.presence));
-    backend->setNamesMode(model::Backend::NamesMode(_settings.names));
-    backend->setWindowVisible(_shell.windowVisible()); // started while hidden: polls slowly
-    r->slack   = backend.get();
-    r->backend = std::move(backend);
+    if (rec->service == slack::kService) {
+        const std::string cached = iconCachePath(pa, rec->iconUrl);
+        st.workspaceIcon = !cached.empty() && file::exists(cached) ? cached : std::string();
+        auto backend =
+            std::make_unique<slack::SlackBackend>(st, pa, _client, slack::fromRecord(*rec));
+        // Dead credentials found by any later call: the same as at connect().
+        backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
+        // A refresh rotated the token: this workspace's record keeps the new one.
+        backend->onCredentialsChanged = [this, key](const slack::Credentials &c) {
+            if (const auth::WorkspaceRecord *x = _store.find(key)) {
+                auth::WorkspaceRecord rec = *x;
+                rec.auth                  = slack::toRecord(c).auth;
+                _store.save(std::move(rec));
+            }
+        };
+        backend->setAppConfig(
+            slack::appConfig(
+                _settings.slackClientId, _settings.slackClientSecret, _settings.slackAppToken
+            )
+        );
+        // Like the error banner, it shows for the active workspace only.
+        backend->onParallelUsage = [this, serial] {
+            if (Running *x = bySerial(serial); x && x == _active)
+                _shell.showParallelUsage();
+        };
+        backend->onError       = onError;
+        backend->onReminderDue = [this, serial](model::ConvRef conv, model::Ts ts) {
+            if (Running *x = bySerial(serial))
+                _shell.notifyReminderDue(x->key, x->store, conv, ts);
+        };
+        // Every OAuth workspace on these app keys shares the one socket.
+        if (!backend->credentials().sessionAuth())
+            backend->setRealtime(socketMode());
+        backend->setPresenceMode(model::Backend::PresenceMode(_settings.presence));
+        backend->setNamesMode(model::Backend::NamesMode(_settings.names));
+        backend->setWindowVisible(_shell.windowVisible()); // started while hidden: polls slowly
+        r->slack   = backend.get();
+        r->backend = std::move(backend);
+    }
+#ifdef MSGA_MULTIBACKEND
+    else if (rec->service == kMattermostServiceName) {
+        auto backend =
+            std::make_unique<mattermost::Backend>(st, pa, _client, mattermost::fromRecord(*rec));
+        backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
+        backend->onError    = onError;
+        backend->setWindowVisible(_shell.windowVisible());
+        r->mattermost = backend.get();
+        r->backend    = std::move(backend);
+    }
+#endif
+    else {
+        return nullptr;
+    }
     Running *raw = r.get();
     _running.push_back(std::move(r));
     imageAuth(); // a workspace signing in is the usual cure for a failed picture
@@ -634,6 +718,15 @@ void Accounts::activate(const std::string &key) {
         // one: stay in the open one, else the signed-out page.
         if (!_active)
             showSignedOut();
+        // A Mattermost record from a Multibackend build: say why this build
+        // can't open it. Legacy Claude/unknown records stay silent.
+        if (const auth::WorkspaceRecord *rec = _store.find(key);
+            rec && rec->service == kMattermostServiceName)
+            showMessage(
+                _win,
+                rec->displayName,
+                tr("This workspace needs an MSGA build with Mattermost support to open it.")
+            );
         return;
     }
     _store.setActive(key);
@@ -664,8 +757,14 @@ void Accounts::activate(const std::string &key) {
 
 bool Accounts::restoreLast(Running &r) {
     model::ConvRef last = r.lastOpen;
-    if (last == model::kNoConv)
-        last = r.slack->lastConversation();
+    if (last == model::kNoConv) {
+        if (r.slack)
+            last = r.slack->lastConversation();
+#ifdef MSGA_MULTIBACKEND
+        else if (r.mattermost)
+            last = r.mattermost->lastConversation();
+#endif
+    }
     if (last >= r.store.conversationCount() || !r.store.conversation(last).member)
         return false;
     _shell.open(last);
@@ -798,6 +897,13 @@ void Accounts::imageAuth() {
         if (const slack::Auth *a =
                 slack::downloadAuth(url, signedIn, open ? &open->auth() : nullptr))
             slack::addAuthHeaders(h, *a);
+#ifdef MSGA_MULTIBACKEND
+        for (const auto &r : _running) // a Mattermost server's pictures need its token
+            if (r->mattermost && r->mattermost->ownsUrl(url)) {
+                r->mattermost->addAuthHeader(h);
+                break;
+            }
+#endif
     });
 }
 
@@ -943,8 +1049,8 @@ void Accounts::refreshRail() {
     plat::App                    &pa = _ctx.app.platform();
     std::vector<Shell::Workspace> list;
     for (const auth::WorkspaceRecord &r : _store.all()) {
-        if (r.service != slack::kService)
-            continue; // Ignore persisted Claude workspaces without deleting their data.
+        if (!knownService(r.service))
+            continue; // Keep persisted Claude/unknown workspaces without showing or deleting them.
         Shell::Workspace w;
         w.key   = r.key();
         w.id    = r.id;
@@ -959,7 +1065,7 @@ void Accounts::refreshRail() {
 }
 
 void Accounts::switchTo(const std::string &key) {
-    if (key != _activeKey && _store.find(key) && _store.find(key)->service == slack::kService) {
+    if (key != _activeKey && _store.find(key) && knownService(_store.find(key)->service)) {
         clearLink();
         activate(key);
     }
@@ -1000,7 +1106,7 @@ void Accounts::signOut(const std::string &key) {
     _store.remove(k);
     std::erase(_pending, k);
     if (open) {
-        if (const std::string next = selectedSlackWorkspace(_store); !next.empty())
+        if (const std::string next = selectedWorkspace(_store); !next.empty())
             activate(next);
         else
             refreshRail();

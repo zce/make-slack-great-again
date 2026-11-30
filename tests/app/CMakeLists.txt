@@ -18,7 +18,7 @@ target_compile_definitions(msga_app_tests PRIVATE
     MSGA_TEST_ASSETS="${MSGA_TEST_ASSETS}")
 
 add_subdirectory(core)
-foreach(part llm spell legacy)
+foreach(part mattermost llm spell legacy)
     if(TARGET msga_app_${part})
         add_subdirectory(${part})
     endif()

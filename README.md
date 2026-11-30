@@ -176,6 +176,10 @@ The full side-by-side is at **[slk vs msga](https://msga.app/blog/slk-vs-msga/)*
 
 You can build msga yourself, for example to bake your own Slack app keys into the binary. Note that **Slack session sign-in needs no app keys**: it works with a plain build.
 
+### Optional Mattermost support
+
+A source build can also include Mattermost: configure with `-DMSGA_MULTIBACKEND=ON` (for example `cmake -S . -B build-multi -G Ninja -DMSGA_MULTIBACKEND=ON`). Every team of a Mattermost account becomes a workspace with its own sign-in and notifications; the standard Slack build and its behavior are unchanged. Fork GitHub Releases still publish only the standard Slack Linux and Windows artifacts, and the upstream in-app updater remains disabled.
+
 ### Step 1. Add Slack app keys (optional)
 
 To build in your own Slack app's keys, follow the **[Slack setup guide](https://github.com/punarinta/make-slack-great-again/blob/dev/docs/SETUP_SLACK.md)**: create a Slack app with its scopes, Socket Mode and events. The guide ends by writing the keys into `credentials.cmake` (copy `credentials.cmake.example`; the file is gitignored). The same file takes an optional GIPHY key for the GIF picker. Keys pasted in **Settings → General** take precedence over the built-in ones.

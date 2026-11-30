@@ -85,6 +85,10 @@ if(MSGA_SELF_UPDATE)
     target_link_libraries(msga_app_update PUBLIC msga_app_core msga_net msga_flags)
 endif()
 
+# msga_app_mattermost — the Mattermost workspace (Multibackend builds only).
+if(MSGA_MULTIBACKEND)
+    add_subdirectory(mattermost)
+endif()
 # msga_app_llm — AI providers and what is asked of them (llm/CMakeLists.txt).
 add_subdirectory(llm)
 

@@ -53,6 +53,10 @@ public:
     void promptAdd(ui::PointF anchor);
     // Slack's sign-in (the session-import dialog first).
     void connectSlack();
+#ifdef MSGA_MULTIBACKEND
+    // A Mattermost server: every team of the account becomes a workspace.
+    void connectMattermost();
+#endif
     // OAuth with app keys ("Use app keys (OAuth) instead").
     void loginWithAppKeys();
     // A msga:// URL from the OS (the OAuth callback). True if consumed.
