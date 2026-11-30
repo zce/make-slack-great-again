@@ -195,6 +195,66 @@ jobs:
           retention-days: 30
 
 
+  linux-multi:
+    needs: prepare-mbedtls
+    name: Ubuntu 24.04 / GCC / Multibackend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      CC: gcc
+      CXX: g++
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-multi
+      CCACHE_MAXSIZE: 600M
+      MSGA_MBEDTLS_SOURCE_DIR: ${{ github.workspace }}/.ci-cache/fetchcontent/msga_mbedtls-src
+      MSGA_PCH: OFF
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore pinned Mbed TLS source
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/fetchcontent
+          key: mbedtls-${{ hashFiles('src/net/posix/posix.cmake') }}
+      - name: Install build dependencies
+        timeout-minutes: 15
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            clang lld cmake ninja-build pkg-config python3 ccache jq \
+            libfreetype-dev libharfbuzz-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev wayland-protocols \
+            libxcb1-dev libxcb-xkb-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-cursor-dev libxcb-xfixes0-dev \
+            libxcb-xinput-dev libxcb-xtest0-dev libdbus-1-dev \
+            fonts-inter fonts-noto-color-emoji
+      - name: Cache compiler outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu-24.04-multi-v1-${{ github.sha }}
+          restore-keys: ccache-ubuntu-24.04-multi-v1-
+      - name: Configure
+        run: |
+          cmake -S . -B build-multi -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DMSGA_BUILD_TESTS=ON \
+            -DMSGA_MULTIBACKEND=ON \
+            -DMSGA_SELF_UPDATE=OFF \
+            -DMSGA_PCH=OFF \
+            -DFETCHCONTENT_SOURCE_DIR_MSGA_MBEDTLS="${MSGA_MBEDTLS_SOURCE_DIR}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build Multibackend app and tests
+        run: cmake --build build-multi --parallel 4 --target msga msga_app_tests
+      - name: Test Mattermost and shared text paths
+        run: |
+          ctest --test-dir build-multi --output-on-failure --parallel 4 \
+            -R 'mattermost|core_mrkdwn|core_markdown_compose'
+
   windows:
     name: Windows x86_64 / MinGW
     runs-on: windows-2025
@@ -250,6 +310,30 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & .\scripts\release.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The Mattermost backend is cross-platform, but only the standard build
+      # ships; compile the optional variant so a Windows-only regression is
+      # caught before it reaches a source build.
+      - name: Compile Multibackend variant
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\msys2.ps1
+          Use-Mingw64
+          $root  = $env:GITHUB_WORKSPACE
+          $build = Join-Path $root 'build-multi'
+          $fetch = Join-Path $root '.ci-cache\fetchcontent'
+          cmake -S $root -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=MinSizeRel `
+            -DMSGA_STATIC=ON `
+            -DMSGA_BUILD_TESTS=OFF `
+            -DMSGA_SELF_UPDATE=OFF `
+            -DMSGA_MULTIBACKEND=ON `
+            "-DFETCHCONTENT_BASE_DIR=$fetch"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --target msga --parallel $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package and checksum
         shell: pwsh
