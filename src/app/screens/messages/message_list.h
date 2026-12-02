@@ -104,7 +104,7 @@ public:
         bool     operator==(const TextPos &o) const { return ts == o.ts && offset == o.offset; }
     };
     bool        hasSelection() const;
-    std::string selectedText() const; // the messages' texts, '\n' between them
+    std::string selectedText() const; // include author and time when copying multiple messages
     void        clearSelection();
     void        select(TextPos anchor, TextPos focus);
     // The position under a window point (ts 0: not over message text).
@@ -152,7 +152,7 @@ public:
     void               setTypingRow(bool on);
 
     // ── Internal (rows) ─────────────────────────────────────────────────────
-    Context              &ctx() { return _ctx; }
+    Context              &ctx() const { return _ctx; }
     const model::Message *message(Ts ts) const;
     void                  rowHovered(MessageRow *row, bool on);
     void                  rowMade(MessageRow *row);
@@ -163,6 +163,8 @@ public:
     MessageRow           *toolbarRow() const { return _toolbarRow; }
     // The toolbar's one-click reactions (Context::quickReactions), a button each.
     ui::View             *quickReactionBar() const { return _tbQuick; }
+    // The toolbar's Reply in thread (Open thread on a read-only agent thread).
+    ui::View             *replyButton() const;
     // Tests: how many times a message row was (re)bound so far.
     int                   rowBinds() const { return _rowBinds; }
     bool                  flashing(Ts ts) const { return ts == _flashTs; }

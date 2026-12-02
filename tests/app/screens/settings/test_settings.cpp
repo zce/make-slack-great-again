@@ -126,6 +126,17 @@ struct Harness {
         shell::setMarkdownFormatting(false);
     }
 
+    // The settings as written to disk. The shell saves a moment after a
+    // change, on a worker, so wait by the clock until the file holds what the
+    // settings in memory would write.
+    shell::Settings saved() {
+        const std::string want = settings.toFile();
+        const int64_t     end  = base::monotonicMs() + 10000;
+        std::string       text;
+        while (!(file::readAll(path, &text) && text == want) && base::monotonicMs() < end)
+            app().pump(5);
+        return shell::Settings::load(path);
+    }
     SettingsDialog &open() {
         sh->openSettings();
         pump();
@@ -256,6 +267,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     const shell::Settings def = shell::Settings::load(path);
     CHECK(def.useTray);
     CHECK(def.notifications);
+    CHECK(def.notifyPopups); // pop-ups on unless turned off
+    CHECK_FALSE(def.notifyOnceUntilRead);
     CHECK(def.badgeLevel == 1);
     CHECK(def.fontFamily.empty());
     CHECK(def.fontSize == 1);
@@ -294,6 +307,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.notifyLevel                = 1;
     s.badgeLevel                 = 0;
     s.notifySound                = false;
+    s.notifyPopups               = false;
+    s.notifyOnceUntilRead        = true;
     s.cacheLimitMb               = 600;
     s.historyProfile             = 2;
     s.minimizeToTray             = true;
@@ -337,6 +352,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(r.notifyLevel == 1);
     CHECK(r.badgeLevel == 0);
     CHECK_FALSE(r.notifySound);
+    CHECK_FALSE(r.notifyPopups);
+    CHECK(r.notifyOnceUntilRead);
     CHECK(r.cacheLimitMb == 600);
     CHECK(r.historyProfile == 2);
     CHECK(r.minimizeToTray);
@@ -527,7 +544,9 @@ TEST("settings: the pages and their sections, in order") {
           "All new messages",
           "Direct messages and mentions only",
           "Notify me when a huddle starts",
+          "Notify once per conversation until it's read",
           "Highlight mentions-only channels for any new message",
+          "Show notification pop-ups",
           "Play a sound for notifications",
           "Sound:",
           "msga chime",
@@ -1056,6 +1075,47 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     h.settings.notifications = false;
     post("with notifications off");
     CHECK(notificationCount() == before + 2);
+
+    // Pop-ups off, sound off: nothing is shown or persisted.
+    h.settings.notifications = true;
+    h.settings.notifyLevel   = 0;
+    h.settings.notifySound   = false;
+    h.settings.notifyPopups  = false;
+    const int noPopups       = notificationCount();
+    post("popup off");
+    CHECK(notificationCount() == noPopups);
+    h.settings.notifyPopups = true;
+
+    // Once until read: a burst alerts once; a read lifts the hold. A thread
+    // holds on its own, lifted by its own read.
+    h.settings.notifyOnceUntilRead = true;
+    auto alerts                    = [&](Ts at, Ts thread, const char *text) {
+        const int n0 = notificationCount();
+        Message   x;
+        x.ts       = at;
+        x.threadTs = thread;
+        x.user     = other;
+        x.text     = text;
+        h.store.addMessage(eng, std::move(x));
+        pump();
+        return notificationCount() - n0;
+    };
+    CHECK(alerts(1900000000000010, 0, "burst 1") == 1);
+    CHECK(alerts(1900000000000011, 0, "burst 2") == 0);
+    CHECK(alerts(1900000000000012, 0, "burst 3") == 0);
+    h.store.markRead(eng, 1900000000000012);
+    pump();
+    CHECK(alerts(1900000000000013, 0, "after read") == 1);
+    const Ts root = 1900000000000010;
+    CHECK(alerts(1900000000000020, root, "reply 1") == 1);
+    CHECK(alerts(1900000000000021, root, "reply 2") == 0);
+    CHECK(alerts(1900000000000014, 0, "channel held") == 0);
+    h.store.threadRead(eng, root, 1900000000000021);
+    pump();
+    CHECK(alerts(1900000000000022, root, "reply 3") == 1);
+    h.settings.notifyOnceUntilRead = false;
+    CHECK(alerts(1900000000000030, 0, "free 1") == 1);
+    CHECK(alerts(1900000000000031, 0, "free 2") == 1);
 }
 
 TEST("settings: the app icon badge is independent of desktop notifications and waits for Save") {

@@ -3836,7 +3836,11 @@ TEST("selection: the message menu adds Copy only on highlighted text") {
     e.list->select({a, 0}, {b, 7});
     CHECK(menuLabels(e.list->menuItems(b, other)).starts_with("Copy|-|Reply in thread|"));
     e.list->runMenuAction(b, MessageList::kCopySelection);
-    CHECK_STR(clipboard(), "select this text\nanother");
+    CHECK_STR(
+        clipboard(),
+        "Me  " + base::formatTime(t0) + "\nselect this text\n\nMira  " +
+            base::formatTime(t0 + 60) + "\nanother"
+    );
 
     e.list->clearSelection();
     CHECK_STR(menuLabels(e.list->menuItems(a, selected)), original);
@@ -3870,20 +3874,22 @@ TEST("selection: drag positions, across messages, Ctrl+C copies, Escape clears")
     // From "message" in the first to "with" in the second.
     e.list->select({a, 6}, {b, 15}); // "second one\nwith code"
     CHECK(e.list->hasSelection());
-    CHECK_STR(e.list->selectedText(), "message here\nsecond one\nwith");
+    const std::string expected = "Me  " + base::formatTime(t0) + "\nmessage here\n\nMira  " +
+                                 base::formatTime(t0 + 600) + "\nsecond one\nwith";
+    CHECK_STR(e.list->selectedText(), expected);
     auto *lab = static_cast<ui::Label *>(l);
     CHECK(lab->selectionFrom() == 6 && lab->selectionTo() == 18);
     // Backwards is the same selection.
     e.list->select({b, 15}, {a, 6});
-    CHECK_STR(e.list->selectedText(), "message here\nsecond one\nwith");
+    CHECK_STR(e.list->selectedText(), expected);
     ui::Event copy = key(plat::Key::C, plat::primaryMod());
     CHECK(e.list->onEvent(copy));
-    CHECK_STR(clipboard(), "message here\nsecond one\nwith");
+    CHECK_STR(clipboard(), expected);
     // NumLock and CapsLock ride along as modifiers; Ctrl+C still copies.
     app().platform().setClipboardText("before");
     ui::Event locked = key(plat::Key::C, plat::primaryMod() | plat::ModNum | plat::ModCaps);
     CHECK(e.list->onEvent(locked));
-    CHECK_STR(clipboard(), "message here\nsecond one\nwith");
+    CHECK_STR(clipboard(), expected);
     ui::Event esc = key(plat::Key::Escape, 0);
     CHECK(e.list->onEvent(esc));
     CHECK_FALSE(e.list->hasSelection());
@@ -4043,7 +4049,10 @@ TEST("selection: a pointer drag runs from one message's text into the next ones"
     }
     h->injectPointerMove(e.win->native(), {r3.x + r3.w, r3.y + r3.h / 2});
     pump(2);
-    CHECK_STR(e.list->selectedText(), "first message here\nsecond one\nthird text");
+    const std::string expected = "Me  " + base::formatTime(t0) + "\nfirst message here\n\nMe  " +
+                                 base::formatTime(t0 + 60) + "\nsecond one\n\nMe  " +
+                                 base::formatTime(t0 + 120) + "\nthird text";
+    CHECK_STR(e.list->selectedText(), expected);
     // Over the header between texts: the next message's start.
     const ui::RectF r2 = findLeaf(e.row(d - 60000000), "second one")->windowRect();
     h->injectPointerMove(e.win->native(), {r2.x + 40, r2.y - 4});
@@ -4055,7 +4064,7 @@ TEST("selection: a pointer drag runs from one message's text into the next ones"
     pump(2);
     h->injectButton(e.win->native(), plat::Button::Left, false);
     pump(2);
-    CHECK_STR(e.list->selectedText(), "first message here\nsecond one\nthird text");
+    CHECK_STR(e.list->selectedText(), expected);
 }
 
 TEST("selection: a click copies inline code or a whole code block; a drag still selects") {

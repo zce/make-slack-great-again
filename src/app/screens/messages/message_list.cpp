@@ -217,9 +217,15 @@ public:
         _thumb->setPlaceholder(C::None);
         _thumb->setLoadingText(tr("Loading image\xE2\x80\xA6"), C::OnDarkDim);
         _thumb->setAnimated(isGifPath(shown));
-        if (f.isImage() && f.source() != f.path) {
+        // A GIF shown as a GIF already is the full picture (Slack gives a GIF
+        // no thumbnail: url_private is the upload): another copy over it
+        // would only download it again.
+        const bool gif = f.mime == "image/gif";
+        if (f.isImage() && f.source() != f.path && !(gif && isGifPath(shown))) {
             _full = add<CachedImage>(ctx.images, f.source(), ImageCache::Shape::Square);
             _full->setPlaceholder(C::None);
+            // Issue #201: over a still preview, the original plays.
+            _full->setAnimated(gif || isGifPath(f.source()));
         }
         setFocusable(true);
     }
@@ -605,6 +611,10 @@ MessageList::MessageList(Context &ctx)
         openFileMenu(_fileTs, _filePath, {r.x, r.y + r.h});
     };
     _fileBar->setVisible(false);
+}
+
+ui::View *MessageList::replyButton() const {
+    return _tbReply;
 }
 
 void MessageList::toggleSaved(Ts ts) {
@@ -2700,8 +2710,14 @@ std::string MessageList::selectedText() const {
     TextPos a = _selAnchor, f = _selFocus;
     if (a.ts > f.ts || (a.ts == f.ts && a.offset > f.offset))
         std::swap(a, f);
-    std::string out;
-    bool        any = false;
+    std::string           out;
+    const model::Message *first    = nullptr;
+    bool                  multiple = false;
+    auto                  header   = [&](const model::Message &m) {
+        return str::concat(
+            {authorName(_ctx.store(), m), "  ", base::formatTime(model::tsSecs(m.ts)), "\n"}
+        );
+    };
     for (const Item &it : _items) {
         if (it.kind != Kind::Message || it.ts < a.ts || it.ts > f.ts)
             continue;
@@ -2721,10 +2737,17 @@ std::string MessageList::selectedText() const {
         const size_t to   = it.ts == f.ts ? std::min<size_t>(f.offset, text.size()) : text.size();
         if (to <= from)
             continue;
-        if (any)
-            out += '\n';
+        if (first) {
+            if (!multiple) {
+                out.insert(0, header(*first));
+                multiple = true;
+            }
+            out += "\n\n";
+            out += header(*m);
+        } else {
+            first = m;
+        }
         out.append(text, from, to - from);
-        any = true;
     }
     return out;
 }

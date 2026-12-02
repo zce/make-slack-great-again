@@ -66,6 +66,7 @@ Implementation: [#2](https://github.com/zce/make-slack-great-again/pull/2), [#9]
 ### Linux desktop integration
 
 - Added Wayland window rounding and themed shadows.
+- On Wayland, `QT_WAYLAND_DISABLE_WINDOWDECORATION=1` hides the MSGA title strip and removes the content inset; keyboard navigation and search remain available.
 - Added auto-hiding overlay scrollbars.
 - Added selectable UI and code font families.
 - Corrected Linux XDG data/cache directory handling.

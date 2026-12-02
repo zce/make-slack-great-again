@@ -1466,8 +1466,16 @@ msgid "Notify me when a huddle starts"
 msgstr "ハドルが開始したら通知する"
 
 #: src/app/screens/settings/settings_dialog.cpp
+msgid "Notify once per conversation until it's read"
+msgstr "会話を読むまで通知は1回だけにする"
+
+#: src/app/screens/settings/settings_dialog.cpp
 msgid "Highlight mentions-only channels for any new message"
 msgstr "「メンションのみ」のチャンネルも新着メッセージがあれば強調表示する"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Show notification pop-ups"
+msgstr "通知のポップアップを表示する"
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Play a sound for notifications"
@@ -2126,6 +2134,10 @@ msgstr "このキャンバスにアクセスする権限がありません。"
 #: src/app/screens/shell/canvas_page.cpp
 msgid "Couldn't load this canvas. Close and reopen it to try again."
 msgstr ""
+
+#: src/app/screens/shell/canvas_page.cpp
+msgid "Slack doesn't let this sign-in edit canvases, so changes here can't be saved — it is read-only here."
+msgstr "このサインインでは Slack がキャンバスの編集を許可していないため、ここでの変更は保存できません。ここでは読み取り専用です。"
 
 #: src/app/screens/shell/canvas_page.cpp
 msgid "Delete canvas"
