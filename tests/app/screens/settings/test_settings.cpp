@@ -1019,7 +1019,7 @@ TEST("settings: unread-only's scopes are greyed out without it, and written on S
     h.click(save);
     CHECK(h.settings.unreadsOnly);
     CHECK(h.settings.unreadsOnlyAppliesToCustomSections && h.settings.unreadsOnlyAppliesToStarred);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
     CHECK(r.unreadsOnlyAppliesToCustomSections && r.unreadsOnlyAppliesToStarred);
     file::remove(path);
 }
@@ -1383,7 +1383,7 @@ TEST("settings: General and Storage controls persist at once") {
     h.click(save);
     CHECK_STR(h.settings.giphyKey, "giphy-key");
     CHECK(d.find("Key saved.") != nullptr);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
 #ifndef __APPLE__
     CHECK(r.minimizeToTray);
 #endif
