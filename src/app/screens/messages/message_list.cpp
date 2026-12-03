@@ -115,7 +115,12 @@ public:
         p.strokeRoundRect(b, 8, 1, ui::color(C::FormDivider));
         View::paint(p);
     }
-    bool onEvent(ui::Event &e) override { return e.type == ui::EventType::PointerDown; }
+    bool onEvent(ui::Event &e) override {
+        if (e.type == ui::EventType::ContextMenu && onMenu)
+            return onMenu(e.windowPos);
+        return e.type == ui::EventType::PointerDown && e.button == plat::Button::Left;
+    }
+    std::function<bool(ui::PointF)> onMenu;
 };
 
 // Click anywhere or Escape to close.
@@ -550,7 +555,11 @@ MessageList::MessageList(Context &ctx)
     _typing->setMaxLines(1);
     // Hover toolbar: one-click reactions, Add reaction, Reply in thread,
     // Forward, Save for later and More. Shared message actions live below.
-    _toolbar = add<ToolbarCard>();
+    auto *toolbar   = add<ToolbarCard>();
+    toolbar->onMenu = [this](ui::PointF at) {
+        return _toolbarRow && openMenu(_toolbarRow->ts(), at);
+    };
+    _toolbar = toolbar;
     _tbQuick = _toolbar->add<ui::View>();
     _tbQuick->style().row().spacing(4).items(ui::Align::Center);
     _tbEmoji          = _toolbar->add<ActionButton>(gfx::Icon::Smile, tr("Add reaction"));
@@ -592,7 +601,9 @@ MessageList::MessageList(Context &ctx)
     };
     _toolbar->setVisible(false);
     // The file action bar: Download, Share, Add reaction, More actions.
-    _fileBar          = add<ToolbarCard>();
+    auto *fileBar     = add<ToolbarCard>();
+    fileBar->onMenu   = [this](ui::PointF at) { return openMenu(_fileTs, at); };
+    _fileBar          = fileBar;
     auto *download    = _fileBar->add<ActionButton>(gfx::Icon::Download, tr("Download"));
     download->onClick = [this] { downloadFile(_fileTs, _filePath); };
     auto *share       = _fileBar->add<ActionButton>(gfx::Icon::Share2, tr("Share"));
@@ -801,6 +812,7 @@ void MessageList::showConversation(ConvRef conv) {
         if (_openAnchor.conv.empty())
             _openLastRead = _ctx.store().conversation(conv).lastRead;
     }
+    _list->setHomeKeyEnabled(false); // Channel history can extend above the loaded page.
     _list->setBottomAligned(true);
     rebuild(false);
     resetRows();
@@ -834,6 +846,7 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _threadLoadPending = conv != model::kNoConv;
 
     // A thread reads from its root down; a short one sits at the top.
+    _list->setHomeKeyEnabled(root != 0);
     _list->setBottomAligned(false);
     rebuild(false);
     resetRows();
@@ -2071,6 +2084,7 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
     addItem(items, kCopyText).hint = copySelected ? "" : "Ctrl+C";
     if (!firstLink(m->text).empty())
         addItem(items, kCopyLinkInText);
+
     // A reply only where the thread has a cursor of its own to move back
     // (a followed thread); otherwise the conversation's, where I'm in it.
     if (const Ts thread = unreadThreadOf(*m);
@@ -2165,18 +2179,24 @@ std::vector<Ts> MessageList::threadRoots(Ts except) const {
     return out;
 }
 
-void MessageList::openMenu(Ts ts, ui::PointF at) {
+bool MessageList::openMenu(Ts ts, ui::PointF at, const std::string &link) {
     if (!window())
-        return;
+        return false;
     std::vector<ui::MenuItem> items = menuItems(ts, at);
     if (items.empty())
-        return;
+        return false;
+    if (!link.empty()) {
+        ui::addMenuSeparator(items);
+        addItem(items, kOpenLink);
+        addItem(items, kCopyLinkUrl);
+    }
     std::weak_ptr<char> alive = _alive;
     const ConvRef       conv  = _conv;
-    ui::Menu::popupAt(*window(), at, std::move(items), [this, alive, conv, ts, at](int id) {
+    ui::Menu::popupAt(*window(), at, std::move(items), [this, alive, conv, ts, at, link](int id) {
         if (!alive.expired() && conv == _conv)
-            runMenuAction(ts, id, {}, at);
+            runMenuAction(ts, id, link, at);
     });
+    return true;
 }
 
 void MessageList::openFileMenu(Ts ts, const std::string &path, ui::PointF at) {
@@ -2217,6 +2237,13 @@ void MessageList::runMenuAction(Ts ts, int id, const std::string &path, ui::Poin
         return;
     }
     switch (id) {
+    case kOpenLink:
+        if (_ctx.openUrl)
+            _ctx.openUrl(path);
+        break;
+    case kCopyLinkUrl:
+        copy = path;
+        break;
     case kReply:
         reply(ts);
         break;

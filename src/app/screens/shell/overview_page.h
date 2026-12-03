@@ -53,6 +53,7 @@ public:
     bool canRetry() const { return bool(_retryAction); }
     void retry() { if (_retryAction) _retryAction(); }
     std::function<void()> onRefreshStateChanged;
+    ui::ScrollView    &scroll() const { return *_scroll; }
 
     void paint(gfx::Painter &p) override; // one grey surface; the cards are white
 

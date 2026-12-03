@@ -343,6 +343,48 @@ TEST("slack read: history keeps broadcast replies in the channel with their thre
     CHECK(e.store.replies(c, root) == nullptr); // no nested thread was invented
 }
 
+TEST("slack read: a Work Object attachment (Linear's issue card) becomes a card") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c = e.addChannel("C1");
+    script("conversations.history", R"([
+      {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000300.000300", "bot_id": "B1", "text": "",
+         "bot_profile": {"name": "Linear"},
+         "attachments": [{"id": 1, "from_url": "https://linear.app/x/issue/CIT-66/docs",
+          "work_object_entity": {"external_url": "https://linear.app/x/issue/CIT-66/docs",
+           "product_name": "Linear",
+           "layouts": {"expanded": {
+             "title": {"text": "DOCS editing"}, "subtitle": {"text": "Issue CIT-66 in Linear"},
+             "header_title": {"text": "Linear"},
+             "product_icon": {"type": "image", "image_url": "https://a/36.png"},
+             "fields": {"type": "fields", "elements": [
+               {"type": "field", "label": "Status", "field_type": "rich_text",
+                "rich_text": {"type": "rich_text", "elements": [{"type": "rich_text_section",
+                  "elements": [{"type": "text", "text": "In Review"}]}]}},
+               {"type": "field", "label": "Assignee", "field_type": "rich_text",
+                "rich_text": {"type": "rich_text", "elements": [{"type": "rich_text_section",
+                  "elements": [{"type": "user", "user_id": "UMIRA"}]}]}}]}}}}}]}]}
+    ])");
+    REQUIRE(e.history(c, 0));
+    const model::Conversation &conv = e.store.conversation(c);
+    REQUIRE(conv.messages.size() == 1);
+    REQUIRE(conv.messages[0].attachments().size() == 1);
+    const model::Attachment &a = conv.messages[0].attachments()[0];
+    CHECK(a.linkPreview);
+    CHECK_STR(a.title, "DOCS editing");
+    CHECK_STR(a.text, "Issue CIT-66 in Linear");
+    CHECK_STR(a.link, "https://linear.app/x/issue/CIT-66/docs");
+    CHECK_STR(a.service, "Linear");
+    CHECK_STR(a.favicon, "https://a/36.png");
+    REQUIRE(a.fields.size() == 2);
+    CHECK_STR(a.fields[0].title, "Status");
+    CHECK_STR(a.fields[0].value, "In Review");
+    CHECK_STR(a.fields[1].title, "Assignee");
+    CHECK_STR(a.fields[1].value, "<@UMIRA>");
+}
+
 TEST("slack read: a thread loads every replies page and refreshes its root") {
     if (!haveServer())
         return;
@@ -1847,6 +1889,18 @@ TEST("slack read: mappers — blocks, rich text, message_changed, conversations"
     CHECK_STR(
         slack::mapjson::toMessage(d.root(), store).text, "a &amp; b.\n\ndid:\n• x -&gt; y\n• z\nend"
     );
+    // Nested lists from blocks: 4 spaces a level, the bullet by level.
+    REQUIRE(d.parse(
+        std::string_view(R"({"ts": "3.5", "blocks": [{"type": "rich_text", "elements": [
+          {"type": "rich_text_list", "style": "bullet", "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "a"}]}]},
+          {"type": "rich_text_list", "style": "bullet", "indent": 1, "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "b"}]}]},
+          {"type": "rich_text_list", "style": "ordered", "indent": 2, "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": "c"}]}]}]}]})"),
+        nullptr
+    ));
+    CHECK_STR(slack::mapjson::toMessage(d.root(), store).text, "• a\n    ◦ b\n        1. c");
     REQUIRE(d.parse(
         std::string_view(R"({"id": "C5", "name": "dev", "is_private": true,
         "last_read": "10.0", "latest": {"ts": "20.0"}, "unread_count": 0,

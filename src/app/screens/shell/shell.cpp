@@ -737,6 +737,7 @@ public:
                 _ctx.openThread(c, root);
             composer->edit().focus();
         };
+        composer->pageTarget = &panel->list().list();
         // "Also send to channel": one reply's worth; an edit or attachments
         // untick it until they are gone.
         composer->broadcastWanted      = [this] { return panel->broadcastWanted(); };
@@ -781,6 +782,13 @@ public:
         panel->list().setReading(on);
 #else
         (void)on;
+#endif
+    }
+    void focusMessages() {
+#ifdef MSGA_HAVE_MESSAGES
+        panel->list().list().focus();
+#else
+        list->focus();
 #endif
     }
     // Over the messages: a back arrow in the header leads back to them.
@@ -1266,14 +1274,19 @@ Shell::Shell(
     win.native().setHitTest([this](plat::Point p) { return hitTest(p); });
 #ifdef MSGA_HAVE_MESSAGES
     // The emoji picker's "Frequently used" and skin tone.
-    screens::EmojiPicker::restoreState(_settings.emojiRecent, _settings.emojiSkinTone);
-    screens::EmojiPicker::setStateObserver(
-        [this](const std::vector<std::string> &recent, int tone) {
-            _settings.emojiRecent   = recent;
-            _settings.emojiSkinTone = tone;
-            saveSettingsSoon();
-        }
+    screens::EmojiPicker::restoreState(
+        _settings.emojiRecent, _settings.emojiSkinTone, _settings.emojiUsage
     );
+    screens::EmojiPicker::setStateObserver([this](
+                                               const std::vector<std::string>    &recent,
+                                               int                                tone,
+                                               const screens::EmojiPicker::Usage &usage
+                                           ) {
+        _settings.emojiRecent   = recent;
+        _settings.emojiSkinTone = tone;
+        _settings.emojiUsage    = usage;
+        saveSettingsSoon();
+    });
 #endif
     applySettings(); // creates the tray icon too
     // The saved size was measured on whatever monitor was attached last time.
@@ -1892,6 +1905,11 @@ void Shell::buildMain(View *parent, bool flushEdges) {
     _typing     = area->add<TypingIndicator>(_ctx);
     _composer   = area->add<Composer>(_ctx, _drafts);
     _composer->setEnabled(false); // until a conversation is open
+#ifdef MSGA_HAVE_MESSAGES
+    _composer->pageTarget = &static_cast<screens::MessageList *>(_messages)->list();
+#else
+    _composer->pageTarget = static_cast<MessageStandIn *>(_messages);
+#endif
     _composer->onStartWorkflow = [this](const std::string &trigger) { startWorkflow(trigger); };
 
     _splitter = body->add<Splitter>([this, body, from = 0.f](float dx, bool pressed) mutable {
@@ -2504,7 +2522,11 @@ void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _ctx.backend().loadThread(conv, root, nullptr);
 #endif
     _ctx.backend().setActiveConversation(conv, root);
-    // The focus stays where it was (the reply bar that opened it).
+    // Navigation works in the thread immediately. The first printable key
+    // hands focus to its composer through typeIntoComposer. A reply being
+    // typed (the thread opened again) keeps it.
+    if (View *f = _win.focusView(); !f || !_thread->composer->isAncestorOf(f))
+        _thread->focusMessages();
 }
 
 void Shell::closeThread() {
@@ -2645,6 +2667,7 @@ void Shell::showPage(Page p) {
     page->setVisible(true);
     page->open();
     updatePageRefresh();
+    page->scroll().focus();
     noteNav({_activeKey, {}, uint8_t(p)}); // back/forward lands here too
 }
 

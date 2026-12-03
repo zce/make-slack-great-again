@@ -3880,6 +3880,12 @@ msgstr "バージョンマニフェストを解析できませんでした。"
 msgid "Downloaded update is corrupt (checksum mismatch)."
 msgstr "ダウンロードした更新ファイルが破損しています（チェックサム不一致）。"
 
+#~ msgid "Copy selected text"
+#~ msgstr "選択したテキストをコピー"
+
+#~ msgid "Copy link address"
+#~ msgstr "リンクのアドレスをコピー"
+
 #~ msgid "status"
 #~ msgstr "状況"
 

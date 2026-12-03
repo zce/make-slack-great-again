@@ -319,6 +319,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.giphyKey                   = "gk";
     s.spellLanguages             = {"en_US", "de_DE_frami"};
     s.emojiRecent                = {"tada", "+1"};
+    s.emojiUsage                 = {{"tada", 3}, {"+1", 24}};
     s.emojiSkinTone              = 3;
     s.quickReactions             = 2;
     s.quickReactionNames         = {"tada", "fire", "eyes"};
@@ -366,6 +367,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK_STR(r.spellLanguages[1], "de_DE_frami");
     REQUIRE(r.emojiRecent.size() == 2);
     CHECK_STR(r.emojiRecent[0], "tada");
+    CHECK(r.emojiUsage == s.emojiUsage);
     CHECK(r.emojiSkinTone == 3);
     CHECK(r.quickReactions == 2);
     REQUIRE(r.quickReactionNames.size() == 3);
@@ -505,6 +507,22 @@ TEST("settings: the profile menu opens a window-filling overlay; Escape and back
     CHECK(h.sh->settingsDialog() != nullptr);
     h.clickAt(40, 40);
     CHECK(h.sh->settingsDialog() == nullptr);
+}
+
+TEST("settings: Home returns the page to the top after scrolling") {
+    Harness h;
+    auto   &scroll = h.open().scroll();
+    REQUIRE(scroll.canScroll());
+    scroll.scrollToBottom();
+    pump();
+    REQUIRE(scroll.scrollOffset() > 0);
+    const ui::RectF r = scroll.windowRect();
+    hooks().injectPointerMove(h.win->native(), {r.x + r.w - 24, r.y + 35});
+    hooks().injectScroll(h.win->native(), 0, -1);
+    pump();
+    REQUIRE(scroll.focused());
+    h.key(plat::Key::Home);
+    CHECK(scroll.scrollOffset() == 0);
 }
 
 TEST("settings: the pages and their sections, in order") {

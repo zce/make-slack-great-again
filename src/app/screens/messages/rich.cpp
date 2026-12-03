@@ -225,7 +225,8 @@ void appendEdited(text::AttributedText &t) {
 
 // ── RichLabel ───────────────────────────────────────────────────────────────
 
-RichLabel::RichLabel(Context &ctx, ui::View *waiter) : _ctx(ctx), _waiter(waiter ? waiter : this) {
+RichLabel::RichLabel(Context &ctx, ui::View *waiter, MessageMenuTarget message)
+    : _ctx(ctx), _waiter(waiter ? waiter : this), _message(message) {
     onLink = [this](uint32_t id) { activate(id); };
 }
 
@@ -379,7 +380,7 @@ bool RichLabel::onEvent(ui::Event &e) {
         // The link menu, for links only (mentions, channels: nothing), and
         // only from a right click (raw set) — no Menu key or long press.
         const Target *tg = e.raw ? targetAt(e.pos) : nullptr;
-        return tg && window() && showTargetMenu(_ctx, *tg, *window(), e.windowPos);
+        return tg && window() && showTargetMenu(_ctx, *tg, *window(), e.windowPos, _message);
     }
     default:
         return ui::Label::onEvent(e);
@@ -506,12 +507,20 @@ void activateTarget(
     }
 }
 
-bool showTargetMenu(Context &ctx, const LinkTarget &tg, ui::Window &w, ui::PointF windowPos) {
+bool showTargetMenu(
+    Context          &ctx,
+    const LinkTarget &tg,
+    ui::Window       &w,
+    ui::PointF        windowPos,
+    MessageMenuTarget message
+) {
     const std::string url = tg.kind == Kind::Link          ? tg.data
                             : tg.kind == Kind::MessageLink ? messageLinkUrl(ctx, tg.data)
                                                            : std::string();
     if (url.empty())
         return false;
+    if (message.list && message.list->openMenu(message.ts, windowPos, url))
+        return true;
     showLinkMenu(ctx, w, windowPos, url);
     return true;
 }
@@ -632,7 +641,8 @@ uint32_t walkBody(
     std::string_view          text,
     const RichOptions        &o,
     ui::View                 *waiter,
-    std::vector<std::string> *texts
+    std::vector<std::string> *texts,
+    MessageMenuTarget         message = {}
 ) {
     const mrkdwn::Rich               r      = mrkdwn::parse(text);
     const std::vector<mrkdwn::Block> blocks = mrkdwn::blocks(r);
@@ -643,7 +653,7 @@ uint32_t walkBody(
     auto label = [&](ui::View *parent) -> RichLabel * {
         if (!parent)
             return nullptr;
-        auto *l = parent->add<RichLabel>(ctx, waiter);
+        auto *l = parent->add<RichLabel>(ctx, waiter, message);
         if (o.maxLines > 0)
             l->setMaxLines(o.maxLines);
         if (o.labels) {
@@ -709,7 +719,7 @@ uint32_t walkBody(
             if (parent) {
                 auto *row = parent->add<ui::View>();
                 row->style().row().margins(float(bl.indent) * 22, 0, 0, 0);
-                std::string marker = bl.ordinal ? str::number(bl.ordinal) + "." : "•";
+                std::string marker = mrkdwn::listMarkerText(bl);
                 auto       *m      = row->add<ui::Label>(std::move(marker), o.font, o.color);
                 // At the top: stretched to a wrapped item's height, the label
                 // would centre the bullet halfway down it.
@@ -757,9 +767,14 @@ uint32_t walkBody(
 } // namespace
 
 uint32_t buildBody(
-    Context &ctx, ui::View *column, std::string_view text, const RichOptions &o, ui::View *waiter
+    Context           &ctx,
+    ui::View          *column,
+    std::string_view   text,
+    const RichOptions &o,
+    ui::View          *waiter,
+    MessageMenuTarget  message
 ) {
-    return walkBody(ctx, column, text, o, waiter, nullptr);
+    return walkBody(ctx, column, text, o, waiter, nullptr, message);
 }
 
 text::AttributedText richText(
