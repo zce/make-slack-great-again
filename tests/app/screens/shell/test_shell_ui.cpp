@@ -165,6 +165,17 @@ struct Fake : fake::FakeBackend {
     std::string statusError;        // setStatus too
     std::string canvasContentError; // loadCanvasContent fails with it
 
+    void
+    editCanvas(const std::string &fileId, std::vector<CanvasChange> changes, Done done) override {
+        ++canvasEdits;
+        if (canvasEditError.empty())
+            return fake::FakeBackend::editCanvas(fileId, std::move(changes), std::move(done));
+        if (done)
+            done(false, canvasEditError);
+    }
+    std::string canvasEditError; // editCanvas fails with it
+    int         canvasEdits = 0;
+
     // The presence link, as a Slack session workspace reports it.
     PresenceLink presenceLink() const override { return link; }
     void         setPresenceMode(PresenceMode m) override { mode = m; }
@@ -1376,6 +1387,47 @@ TEST("canvas: an edit replaces the document; \"Delete canvas\" goes back to \"Ad
     CHECK_STR(h.sh->tabs().tabText(1), "Add canvas");
     CHECK(cp.body().empty());
     CHECK_FALSE(cp.menuButton()->visible());
+}
+
+// Issue #200: a save the sign-in can never make retried every 2.5 s, so
+// the 5 s error banner came back for good.
+TEST("canvas: an edit this sign-in can't make goes read-only, no retries, one banner") {
+    Harness h;
+    h.backend.canvasEditError = "not_allowed_token_type";
+    h.sh->showCanvas(true);
+    shell::CanvasPage &cp = h.sh->canvasPage();
+    REQUIRE(until([&] { return !cp.body().empty(); }));
+    cp.body().setText("Just this");
+    h.sh->showCanvas(false); // a tab switch saves
+    REQUIRE(until([&] { return h.sh->errorBanner()->visible(); }));
+    CHECK_STR(h.sh->errorBanner()->text(), "Canvas edit failed: not_allowed_token_type");
+    CHECK(cp.notice()->visible());
+    CHECK_FALSE(cp.body().enabled());
+    const int edits = h.backend.canvasEdits;
+    CHECK(edits >= 1);
+    h.sh->hideError(); // the banner's close button
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    // Past an autosave delay: nothing goes out again, the banner stays closed.
+    until([] { return false; }, 3000);
+    CHECK(h.backend.canvasEdits == edits);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+}
+
+TEST("canvas: a failing save retries without raising the banner again") {
+    Harness h;
+    h.backend.canvasEditError = "internal_error";
+    h.sh->showCanvas(true);
+    shell::CanvasPage &cp = h.sh->canvasPage();
+    REQUIRE(until([&] { return !cp.body().empty(); }));
+    cp.body().setText("Just this");
+    h.sh->showCanvas(false);
+    REQUIRE(until([&] { return h.sh->errorBanner()->visible(); }));
+    CHECK_FALSE(cp.notice()->visible()); // still editable: it retries
+    const int edits = h.backend.canvasEdits;
+    h.sh->hideError();
+    REQUIRE(until([&] { return h.backend.canvasEdits > edits; }, 4000));
+    pump();
+    CHECK_FALSE(h.sh->errorBanner()->visible());
 }
 
 TEST("header: the members popup lists the channel's people, sorted, me marked") {
@@ -2699,6 +2751,7 @@ TEST("pickers: the emoji picks and skin tone are kept in Settings") {
     pump();
     REQUIRE(!h.settings.emojiRecent.empty());
     CHECK_STR(h.settings.emojiRecent.front(), "wave");
+    CHECK(h.settings.emojiUsage["wave"] == 1);
     // A new shell starts from what was saved.
     h.settings.emojiRecent = {"rocket"};
     h.sh.reset();
@@ -2707,6 +2760,8 @@ TEST("pickers: the emoji picks and skin tone are kept in Settings") {
     pump();
     CHECK(ep2->skinTone() == 4);
     CHECK(ep2->cellCount() > 0 && ep2->cellName(0) == "rocket");
+    ep2->pick("wave::skin-tone-5");
+    CHECK(h.settings.emojiUsage["wave"] == 2);
     h.win->closeAllPopups();
     pump();
 }

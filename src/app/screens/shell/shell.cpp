@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <tuple>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -545,6 +546,7 @@ private:
 // normal, maximized, and fullscreen windows. The outer window stays square.
 class InsetPane final : public View {
 public:
+    explicit InsetPane(bool flushEdges = false) : _flushEdges(flushEdges) {}
     // When the navigation column disappears, keep the chat surface framed
     // on the left as well as on the right and bottom.
     void setLeftInset(bool on) {
@@ -583,8 +585,9 @@ public:
     }
     void layout() override {
         // The inset is independent of window state, including fullscreen.
-        constexpr float want = 6;
-        const float left = _leftInset ? want : 0;
+        // Window decorations turned off (Wayland opt-out) flushes it instead.
+        const float want = _flushEdges ? 0 : 6;
+        const float left = _leftInset && !_flushEdges ? want : 0;
         if (currentStyle().pad.l != left || currentStyle().pad.r != want ||
             currentStyle().pad.b != want) {
             auto &pad = style().pad;
@@ -593,9 +596,11 @@ public:
         }
         View::layout();
     }
+
 private:
     static constexpr float kRadius = 12;
-    bool _leftInset = false;
+    const bool             _flushEdges;
+    bool                   _leftInset = false;
 };
 
 // The splitter handle between the messages and the thread panel: the panel's soft shadow cast
@@ -732,6 +737,7 @@ public:
                 _ctx.openThread(c, root);
             composer->edit().focus();
         };
+        composer->pageTarget = &panel->list().list();
         // "Also send to channel": one reply's worth; an edit or attachments
         // untick it until they are gone.
         composer->broadcastWanted      = [this] { return panel->broadcastWanted(); };
@@ -776,6 +782,13 @@ public:
         panel->list().setReading(on);
 #else
         (void)on;
+#endif
+    }
+    void focusMessages() {
+#ifdef MSGA_HAVE_MESSAGES
+        panel->list().list().focus();
+#else
+        list->focus();
 #endif
     }
     // Over the messages: a back arrow in the header leads back to them.
@@ -996,6 +1009,17 @@ Shell::Shell(
         screen->style().column();
     }
     buildTitleBar(screen);
+    bool hideDecorations = false;
+#ifdef MSGA_FREEDESKTOP
+    // On Wayland, QT_WAYLAND_DISABLE_WINDOWDECORATION=1 (set by tiling-WM
+    // users for all their apps) drops the title strip and the frame margin.
+    if (std::strcmp(ctx.app.platform().backendName(), "wayland") == 0) {
+        const char *v   = std::getenv("QT_WAYLAND_DISABLE_WINDOWDECORATION");
+        hideDecorations = v && std::strcmp(v, "1") == 0;
+    }
+#endif
+    if (hideDecorations)
+        _titleBar->setVisible(false);
 #ifdef MSGA_SELF_UPDATE
     _updateBar            = screen->add<UpdateBar>();
     _updateBar->onRestart = [this] { applyUpdate(); };
@@ -1063,10 +1087,10 @@ Shell::Shell(
             _titleSidebar->style().width(width + 4);
 #endif
     });
-    buildMain(body);
+    buildMain(body, hideDecorations);
     // With no workspace signed in (setSignedIn(false)) this takes the
     // sidebar's and the main pane's place.
-    _signedOut = body->add<InsetPane>();
+    _signedOut = body->add<InsetPane>(hideDecorations);
     static_cast<InsetPane *>(_signedOut)->setLeftInset(true);
     _signedOut->style().flex(1);
     auto *page = _signedOut->add<SignedOutPage>();
@@ -1250,14 +1274,19 @@ Shell::Shell(
     win.native().setHitTest([this](plat::Point p) { return hitTest(p); });
 #ifdef MSGA_HAVE_MESSAGES
     // The emoji picker's "Frequently used" and skin tone.
-    screens::EmojiPicker::restoreState(_settings.emojiRecent, _settings.emojiSkinTone);
-    screens::EmojiPicker::setStateObserver(
-        [this](const std::vector<std::string> &recent, int tone) {
-            _settings.emojiRecent   = recent;
-            _settings.emojiSkinTone = tone;
-            saveSettingsSoon();
-        }
+    screens::EmojiPicker::restoreState(
+        _settings.emojiRecent, _settings.emojiSkinTone, _settings.emojiUsage
     );
+    screens::EmojiPicker::setStateObserver([this](
+                                               const std::vector<std::string>    &recent,
+                                               int                                tone,
+                                               const screens::EmojiPicker::Usage &usage
+                                           ) {
+        _settings.emojiRecent   = recent;
+        _settings.emojiSkinTone = tone;
+        _settings.emojiUsage    = usage;
+        saveSettingsSoon();
+    });
 #endif
     applySettings(); // creates the tray icon too
     // The saved size was measured on whatever monitor was attached last time.
@@ -1751,8 +1780,8 @@ void Shell::buildRail(View *parent) {
 // The right panel: the header and the tab strip span the pane; below
 // them the messages (list, typing indicator, composer) and the thread panel
 // sit on a 1 px splitter.
-void Shell::buildMain(View *parent) {
-    _mainPane = parent->add<InsetPane>();
+void Shell::buildMain(View *parent, bool flushEdges) {
+    _mainPane = parent->add<InsetPane>(flushEdges);
     _mainPane->style().flex(1);
     _mainPane->style().minW = 360;
 
@@ -1784,12 +1813,22 @@ void Shell::buildMain(View *parent) {
             _ctx.openUrl(huddleJoinUrl(_ctx.store, _current));
     };
     // The error banner: under the tabs, across the pane, danger.icon on
-    // surface.raised text, 6/12 padding, fonts.md, centred; hidden after 5 s.
-    _errorBanner = _mainPane->add<Label>("", Font::Control, C::FormBg);
-    _errorBanner->setBackground(C::FormError);
+    // surface.raised text, 6/12 padding, fonts.md, centred; hidden after 5 s
+    // or by its close button (a spacer as wide on the left keeps it centred).
+    _errorBar = _mainPane->add<View>();
+    _errorBar->style().row().padding(12, 6).spacing(8).noShrink();
+    _errorBar->setBackground(C::FormError);
+    _errorBar->add<View>()->style().size(20, 1).noShrink();
+    _errorBanner = _errorBar->add<Label>("", Font::Control, C::FormBg);
     _errorBanner->setAlign(text::LayoutOptions::Align::Center);
     _errorBanner->setMaxLines(1);
-    _errorBanner->style().padding(12, 6).noShrink();
+    _errorBanner->style().flex(1).alignSelf(Align::Center);
+    {
+        auto *close = _errorBar->add<GlyphButton>(Icon::X, 20, 14, C::FormBg, tr("Close"));
+        close->style().alignSelf(Align::Center).noShrink();
+        close->onClick = [this] { hideError(); };
+    }
+    _errorBar->setVisible(false);
     _errorBanner->setVisible(false);
     // The parallel-usage banner: right under it, the same danger bar with
     // light text, a "How to solve this?" link to the setup docs and a close
@@ -1866,6 +1905,11 @@ void Shell::buildMain(View *parent) {
     _typing     = area->add<TypingIndicator>(_ctx);
     _composer   = area->add<Composer>(_ctx, _drafts);
     _composer->setEnabled(false); // until a conversation is open
+#ifdef MSGA_HAVE_MESSAGES
+    _composer->pageTarget = &static_cast<screens::MessageList *>(_messages)->list();
+#else
+    _composer->pageTarget = static_cast<MessageStandIn *>(_messages);
+#endif
     _composer->onStartWorkflow = [this](const std::string &trigger) { startWorkflow(trigger); };
 
     _splitter = body->add<Splitter>([this, body, from = 0.f](float dx, bool pressed) mutable {
@@ -2013,11 +2057,19 @@ void Shell::showError(const std::string &message) {
     LOG_WARN("shell", "%s", message.c_str());
     _errorBanner->setText(message);
     _errorBanner->setVisible(true);
+    _errorBar->setVisible(true);
     _ctx.app.cancelTimer(_errorTimer);
     _errorTimer = _ctx.app.addTimer(5000, false, [this] {
         _errorTimer = 0;
-        _errorBanner->setVisible(false);
+        hideError();
     });
+}
+
+void Shell::hideError() {
+    _ctx.app.cancelTimer(_errorTimer);
+    _errorTimer = 0;
+    _errorBar->setVisible(false);
+    _errorBanner->setVisible(false);
 }
 
 void Shell::showParallelUsage() {
@@ -2470,7 +2522,11 @@ void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _ctx.backend().loadThread(conv, root, nullptr);
 #endif
     _ctx.backend().setActiveConversation(conv, root);
-    // The focus stays where it was (the reply bar that opened it).
+    // Navigation works in the thread immediately. The first printable key
+    // hands focus to its composer through typeIntoComposer. A reply being
+    // typed (the thread opened again) keeps it.
+    if (View *f = _win.focusView(); !f || !_thread->composer->isAncestorOf(f))
+        _thread->focusMessages();
 }
 
 void Shell::closeThread() {
@@ -2611,6 +2667,7 @@ void Shell::showPage(Page p) {
     page->setVisible(true);
     page->open();
     updatePageRefresh();
+    page->scroll().focus();
     noteNav({_activeKey, {}, uint8_t(p)}); // back/forward lands here too
 }
 

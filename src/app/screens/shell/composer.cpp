@@ -746,6 +746,12 @@ bool Composer::keyDown(const Event &e) {
     // The pick list takes its navigation keys first.
     if (_pick && _pick->handleKey(e))
         return true;
+    // The editor has no use for PageUp/PageDown: they scroll the messages.
+    if ((e.key == plat::Key::PageUp || e.key == plat::Key::PageDown) && !mods && pageTarget &&
+        pageTarget->visible()) {
+        ui::Event page = e;
+        return pageTarget->onEvent(page);
+    }
     // Pills are atomic: deleting into one removes the whole of it (a partly
     // edited pill would lose its token).
     if ((e.key == plat::Key::Backspace || e.key == plat::Key::Delete) && !mods) {

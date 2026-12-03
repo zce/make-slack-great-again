@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -96,9 +97,10 @@ struct Settings {
     std::string              trayIconPath; // the picture for the custom tray icon
 
     // ── Composer state ──────────────────────────────────────────────────────
-    std::vector<std::string> emojiRecent;       // picked emoji names, newest first
-    int                      emojiSkinTone = 0; // 0 default, 2-6
-    std::string              lastAttachDir;     // the attach chooser's last folder
+    std::vector<std::string>                emojiRecent;       // picked emoji names, newest first
+    std::map<std::string, int, std::less<>> emojiUsage;        // counts for picker searches
+    int                                     emojiSkinTone = 0; // 0 default, 2-6
+    std::string                             lastAttachDir;     // the attach chooser's last folder
 
     // ── Notifications ───────────────────────────────────────────────────────
     bool        notifications = true;
@@ -107,7 +109,12 @@ struct Settings {
     // dot when there is no DM or mention to count), 1 DMs and mentions only.
     int         badgeLevel    = 1;
     bool        notifyHuddles = true, boldMentionsOnly = true, notifySound = true;
-    std::string soundId = "bundled:notify";
+    // Off: no OS notification at all, only the sound (when that's on).
+    bool        notifyPopups        = true;
+    // On: a conversation (a thread on its own) alerts once, then stays
+    // quiet until it's read (or kNotifyOnceExpirySecs passes).
+    bool        notifyOnceUntilRead = false;
+    std::string soundId             = "bundled:notify";
 
     // ── AI assistance ───────────────────────────────────────────────────────
     std::vector<AiProvider> ai;            // presets first

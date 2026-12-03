@@ -38,7 +38,10 @@ public:
     // Relative / absolute scrolling; animated honours reduced motion.
     void         scrollBy(float dy, bool animated = false);
     virtual void scrollTo(float y, bool animated = false);
+    virtual void scrollToBottom(bool animated = false);
     void         stopScrolling(); // cancels glide/fling
+    // Lists that load more content above their first row can opt out of Home.
+    void         setHomeKeyEnabled(bool on) { _homeKeyEnabled = on; }
 
     // After every offset change (load older history near the top, etc.).
     std::function<void()> onScroll;
@@ -83,6 +86,7 @@ private:
     float  _glideLeft = 0, _velocity = 0, _dragGrab = 0;
     Anim   _anim     = Anim::None;
     bool   _barHover = false, _dragging = false, _barVisible = false;
+    bool   _homeKeyEnabled = true;
     C      _thinColor = C::None; // setThinThumb; None = the standard-width bar
     plat::TimerId _barTimer = 0;
     double        _barActivityMs = 0;
@@ -181,7 +185,7 @@ public:
     // Animated jumps glide the last ~viewport of distance even from far away
     // (a far jump lands near the target first), honouring reduced motion.
     void scrollToItem(int index, ItemAlign a = ItemAlign::Start, bool animated = true);
-    void scrollToBottom(bool animated = false);
+    void scrollToBottom(bool animated = false) override;
     bool pinned() const { return _pinned; } // stuck to the bottom
 
     int   firstVisible() const; // -1 when empty

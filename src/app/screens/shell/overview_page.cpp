@@ -52,6 +52,7 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     // begins directly with tabs/filters (Activity) or the scrollable cards.
     (void)title;
     _scroll = add<ScrollView>();
+    _scroll->setClickFocus(true); // a click or the wheel, and its keys scroll it
     _scroll->style().flex(1);
     View *content = _scroll->content();
     content->style().padding(24).spacing(24);

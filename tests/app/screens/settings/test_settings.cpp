@@ -126,6 +126,17 @@ struct Harness {
         shell::setMarkdownFormatting(false);
     }
 
+    // The settings as written to disk. The shell saves a moment after a
+    // change, on a worker, so wait by the clock until the file holds what the
+    // settings in memory would write.
+    shell::Settings saved() {
+        const std::string want = settings.toFile();
+        const int64_t     end  = base::monotonicMs() + 10000;
+        std::string       text;
+        while (!(file::readAll(path, &text) && text == want) && base::monotonicMs() < end)
+            app().pump(5);
+        return shell::Settings::load(path);
+    }
     SettingsDialog &open() {
         sh->openSettings();
         pump();
@@ -256,6 +267,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     const shell::Settings def = shell::Settings::load(path);
     CHECK(def.useTray);
     CHECK(def.notifications);
+    CHECK(def.notifyPopups); // pop-ups on unless turned off
+    CHECK_FALSE(def.notifyOnceUntilRead);
     CHECK(def.badgeLevel == 1);
     CHECK(def.fontFamily.empty());
     CHECK(def.fontSize == 1);
@@ -294,6 +307,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.notifyLevel                = 1;
     s.badgeLevel                 = 0;
     s.notifySound                = false;
+    s.notifyPopups               = false;
+    s.notifyOnceUntilRead        = true;
     s.cacheLimitMb               = 600;
     s.historyProfile             = 2;
     s.minimizeToTray             = true;
@@ -304,6 +319,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.giphyKey                   = "gk";
     s.spellLanguages             = {"en_US", "de_DE_frami"};
     s.emojiRecent                = {"tada", "+1"};
+    s.emojiUsage                 = {{"tada", 3}, {"+1", 24}};
     s.emojiSkinTone              = 3;
     s.quickReactions             = 2;
     s.quickReactionNames         = {"tada", "fire", "eyes"};
@@ -337,6 +353,8 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(r.notifyLevel == 1);
     CHECK(r.badgeLevel == 0);
     CHECK_FALSE(r.notifySound);
+    CHECK_FALSE(r.notifyPopups);
+    CHECK(r.notifyOnceUntilRead);
     CHECK(r.cacheLimitMb == 600);
     CHECK(r.historyProfile == 2);
     CHECK(r.minimizeToTray);
@@ -349,6 +367,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK_STR(r.spellLanguages[1], "de_DE_frami");
     REQUIRE(r.emojiRecent.size() == 2);
     CHECK_STR(r.emojiRecent[0], "tada");
+    CHECK(r.emojiUsage == s.emojiUsage);
     CHECK(r.emojiSkinTone == 3);
     CHECK(r.quickReactions == 2);
     REQUIRE(r.quickReactionNames.size() == 3);
@@ -490,6 +509,22 @@ TEST("settings: the profile menu opens a window-filling overlay; Escape and back
     CHECK(h.sh->settingsDialog() == nullptr);
 }
 
+TEST("settings: Home returns the page to the top after scrolling") {
+    Harness h;
+    auto   &scroll = h.open().scroll();
+    REQUIRE(scroll.canScroll());
+    scroll.scrollToBottom();
+    pump();
+    REQUIRE(scroll.scrollOffset() > 0);
+    const ui::RectF r = scroll.windowRect();
+    hooks().injectPointerMove(h.win->native(), {r.x + r.w - 24, r.y + 35});
+    hooks().injectScroll(h.win->native(), 0, -1);
+    pump();
+    REQUIRE(scroll.focused());
+    h.key(plat::Key::Home);
+    CHECK(scroll.scrollOffset() == 0);
+}
+
 TEST("settings: the pages and their sections, in order") {
     Harness         h;
     SettingsDialog &d = h.open();
@@ -527,7 +562,9 @@ TEST("settings: the pages and their sections, in order") {
           "All new messages",
           "Direct messages and mentions only",
           "Notify me when a huddle starts",
+          "Notify once per conversation until it's read",
           "Highlight mentions-only channels for any new message",
+          "Show notification pop-ups",
           "Play a sound for notifications",
           "Sound:",
           "msga chime",
@@ -1000,7 +1037,7 @@ TEST("settings: unread-only's scopes are greyed out without it, and written on S
     h.click(save);
     CHECK(h.settings.unreadsOnly);
     CHECK(h.settings.unreadsOnlyAppliesToCustomSections && h.settings.unreadsOnlyAppliesToStarred);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
     CHECK(r.unreadsOnlyAppliesToCustomSections && r.unreadsOnlyAppliesToStarred);
     file::remove(path);
 }
@@ -1056,6 +1093,47 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     h.settings.notifications = false;
     post("with notifications off");
     CHECK(notificationCount() == before + 2);
+
+    // Pop-ups off, sound off: nothing is shown or persisted.
+    h.settings.notifications = true;
+    h.settings.notifyLevel   = 0;
+    h.settings.notifySound   = false;
+    h.settings.notifyPopups  = false;
+    const int noPopups       = notificationCount();
+    post("popup off");
+    CHECK(notificationCount() == noPopups);
+    h.settings.notifyPopups = true;
+
+    // Once until read: a burst alerts once; a read lifts the hold. A thread
+    // holds on its own, lifted by its own read.
+    h.settings.notifyOnceUntilRead = true;
+    auto alerts                    = [&](Ts at, Ts thread, const char *text) {
+        const int n0 = notificationCount();
+        Message   x;
+        x.ts       = at;
+        x.threadTs = thread;
+        x.user     = other;
+        x.text     = text;
+        h.store.addMessage(eng, std::move(x));
+        pump();
+        return notificationCount() - n0;
+    };
+    CHECK(alerts(1900000000000010, 0, "burst 1") == 1);
+    CHECK(alerts(1900000000000011, 0, "burst 2") == 0);
+    CHECK(alerts(1900000000000012, 0, "burst 3") == 0);
+    h.store.markRead(eng, 1900000000000012);
+    pump();
+    CHECK(alerts(1900000000000013, 0, "after read") == 1);
+    const Ts root = 1900000000000010;
+    CHECK(alerts(1900000000000020, root, "reply 1") == 1);
+    CHECK(alerts(1900000000000021, root, "reply 2") == 0);
+    CHECK(alerts(1900000000000014, 0, "channel held") == 0);
+    h.store.threadRead(eng, root, 1900000000000021);
+    pump();
+    CHECK(alerts(1900000000000022, root, "reply 3") == 1);
+    h.settings.notifyOnceUntilRead = false;
+    CHECK(alerts(1900000000000030, 0, "free 1") == 1);
+    CHECK(alerts(1900000000000031, 0, "free 2") == 1);
 }
 
 TEST("settings: the app icon badge is independent of desktop notifications and waits for Save") {
@@ -1323,7 +1401,7 @@ TEST("settings: General and Storage controls persist at once") {
     h.click(save);
     CHECK_STR(h.settings.giphyKey, "giphy-key");
     CHECK(d.find("Key saved.") != nullptr);
-    const shell::Settings r = shell::Settings::load(path);
+    const shell::Settings r = h.saved();
 #ifndef __APPLE__
     CHECK(r.minimizeToTray);
 #endif

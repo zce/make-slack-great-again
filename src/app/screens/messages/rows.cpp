@@ -1019,6 +1019,22 @@ private:
     bool         _hover = false;
 };
 
+// Inline replies share their root's visual row but have their own menu.
+class InlineReplyRow final : public ui::View {
+public:
+    InlineReplyRow(MessageList &list, Ts ts) : _list(list), _ts(ts) {}
+    bool onEvent(ui::Event &e) override {
+        if (e.type != ui::EventType::ContextMenu)
+            return false;
+        _list.openMenu(_ts, e.windowPos);
+        return true; // A pending reply must not fall through to the root's menu.
+    }
+
+private:
+    MessageList &_list;
+    Ts           _ts;
+};
+
 // The inline thread's "Reply to thread": bold, 0.9×, the reply-link colour,
 // underlined under the pointer.
 class FooterLink final : public ui::Clickable {
@@ -1454,7 +1470,7 @@ void MessageRow::buildHeader(
         m.isHuddle()
             ? std::string(x->huddle.ended ? tr("A huddle happened") : tr("A huddle started"))
             : std::string(authorName(st, m));
-    auto                          *nameL = hdr->add<RichLabel>(ctx, this);
+    auto *nameL = hdr->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
     std::vector<RichLabel::Target> targets;
     uint32_t                       link = 0;
     if (m.user != model::kNoUser && !bot) {
@@ -1578,7 +1594,7 @@ void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root)
         RichOptions o;
         o.edited = m.edited;
         o.labels = labels;
-        buildBody(ctx, body, m.text, o, this);
+        buildBody(ctx, body, m.text, o, this, {&_list, m.ts});
     }
     // A call's card under the text, wherever its block is: Slack draws
     // Zoom's [call, section] with the passcode note first.
@@ -1725,7 +1741,7 @@ void MessageRow::buildBlocks(
                 o.font  = Font::BodyBold;
                 o.scale = 1.1f;
             }
-            buildBody(ctx, w, b.text, o, this);
+            buildBody(ctx, w, b.text, o, this, {&_list, ts});
             break;
         }
         case K::Divider:
@@ -1767,7 +1783,7 @@ void MessageRow::buildBlocks(
             break;
         }
         case K::Table: {
-            auto *t = col->add<TableView>(ctx, b.rows);
+            auto *t = col->add<TableView>(ctx, b.rows, MessageMenuTarget{&_list, ts});
             t->style().alignSelf(Align::Start);
             if (labels) {
                 t->setSelectable(true);
@@ -1781,7 +1797,7 @@ void MessageRow::buildBlocks(
         RichOptions o;
         o.edited = true;
         o.labels = labels;
-        buildBody(ctx, col, {}, o, this);
+        buildBody(ctx, col, {}, o, this, {&_list, ts});
     }
 }
 
@@ -1921,7 +1937,7 @@ void MessageRow::buildAttachment(
         pre->style().margins(0, 4, 0, 0);
         RichOptions o;
         o.labels = labels;
-        buildBody(ctx, pre, a.pretext, o, this);
+        buildBody(ctx, pre, a.pretext, o, this, {&_list, m.ts});
     }
     auto *card = col->add<AttachCard>(this, root ? int(index) : -1);
     card->style().row().spacing(10).margins(0, 6, 0, 2).alignSelf(Align::Start);
@@ -1951,9 +1967,9 @@ void MessageRow::buildAttachment(
         RichOptions o;
         o.font   = Font::BodyBold;
         o.labels = labels;
-        buildBody(ctx, c, a.title, o, this);
+        buildBody(ctx, c, a.title, o, this, {&_list, m.ts});
     } else if (!a.title.empty()) {
-        auto                          *t = c->add<RichLabel>(ctx, this);
+        auto *t = c->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
         std::vector<RichLabel::Target> tg;
         uint32_t                       link = 0;
         if (!a.link.empty()) {
@@ -1980,7 +1996,7 @@ void MessageRow::buildAttachment(
         int        chars = 700, lines = 5;
         if (root && !a.linkPreview && !expanded)
             o.cutChars = &chars, o.cutLines = &lines;
-        if (buildBody(ctx, c, a.text, o, this) != UINT32_MAX || expanded) {
+        if (buildBody(ctx, c, a.text, o, this, {&_list, m.ts}) != UINT32_MAX || expanded) {
             auto *more = c->add<RichLabel>(ctx, this);
             more->setContent(
                 styled(expanded ? tr("Show less") : tr("Show more"), Font::Body, C::Link, 1),
@@ -1992,7 +2008,7 @@ void MessageRow::buildAttachment(
     }
     for (const model::AttachmentField &fl : a.fields) {
         if (!fl.title.empty()) {
-            auto *title = c->add<RichLabel>(ctx, this);
+            auto *title = c->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
             title->setContent(styled(fl.title, Font::SmallBold, C::Text), {}, {});
             title->style().margins(0, 4, 0, 0);
             if (labels) {
@@ -2002,7 +2018,7 @@ void MessageRow::buildAttachment(
         }
         RichOptions o;
         o.labels = labels;
-        buildBody(ctx, c, fl.value, o, this);
+        buildBody(ctx, c, fl.value, o, this, {&_list, m.ts});
     }
     // An attachment's blocks are drawn when nothing above said anything.
     if (a.title.empty() && a.text.empty() && a.fields.empty() && a.author.empty() &&
@@ -2083,7 +2099,8 @@ void MessageRow::buildUnfurl(
         auto *w    = body->add<ui::View>();
         w->style().margins(0, 2, 0, 2);
         o.labels = labels;
-        truncated = buildBody(ctx, w, t, o, this) != UINT32_MAX || truncated;
+        truncated =
+            buildBody(ctx, w, t, o, this, {&_list, m.ts}) != UINT32_MAX || truncated;
     };
     if (!a.blocks.empty()) {
         for (size_t b = 0; b < a.blocks.size() && !truncated; ++b) {
@@ -2196,7 +2213,7 @@ void MessageRow::buildInlineThread(ui::View *col, const model::Message &root) {
             // Collapsed as in the list: same author within five minutes.
             const bool grouped = prev && groupable(*prev, *r);
             prev               = r;
-            auto *rr           = box->add<ui::View>();
+            auto *rr           = box->add<InlineReplyRow>(_list, r->ts);
             rr->style()
                 .row()
                 .spacing(kAvGap)
