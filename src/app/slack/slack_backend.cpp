@@ -28,6 +28,7 @@
 #include <tuple>
 #include <unordered_set>
 #include <utility>
+#include "prim/fn.h"
 
 namespace slack {
 
@@ -65,6 +66,8 @@ constexpr int64_t     kScheduledSentSlackMs   = 15'000;     // re-list this long
 constexpr int64_t     kUsersRefreshGapMs      = 24 * 60 * 60'000;
 // Ended statuses (status_expiration): no request, only the Store's clock.
 constexpr int64_t     kStatusSweepGapMs       = 30'000;
+// History no view shows is cut back (Store::trimIdleHistory) this often;
+// threads go once quiet this long.
 // A VIP list edited in another client (no realtime event reaches a session
 // workspace): rarely changed, so slower than stars and sections.
 constexpr int64_t     kVipsGapMs              = 15 * 60'000;
@@ -187,7 +190,7 @@ struct SlackBackend::Read {
     std::unordered_map<std::string, int64_t> readyAt; // per-method 429 cooldown
 
     int64_t now() const { return base::monotonicMs() * speed; }
-    void    later(int64_t ms, std::function<void()> fn);
+    void    later(int64_t ms, prim::Fn<void()> fn);
     void    call(
         std::string method,
         std::string form,
@@ -198,31 +201,34 @@ struct SlackBackend::Read {
     void issue(Call c);
     void pumpPaced();
     struct Pager {
-        std::string                              method, form, key;
-        std::function<void(const json::Value &)> onPage;
-        std::function<void(const std::string &)> onDone;
-        int                                      maxPages = 0, pages = 0; // 0: no cap
-        Lane                                     lane  = Lane::Normal;
-        bool                                     quiet = false;
+        std::string                         method, form, key;
+        prim::Fn<void(const json::Value &)> onPage;
+        prim::Fn<void(const std::string &)> onDone;
+        int                                 maxPages = 0, pages = 0; // 0: no cap
+        Lane                                lane  = Lane::Normal;
+        bool                                quiet = false;
     };
     // maxPages > 0: a backstop against a cursor loop (a server repeating the
     // same next_cursor forever); reaching it fails with "page_limit". quiet:
     // a load nobody waits on, whose 429s only wait (no banner).
     void paginate(
-        std::string                              method,
-        std::string                              form,
-        std::string                              key,
-        std::function<void(const json::Value &)> onPage,
-        std::function<void(const std::string &)> onDone,
-        int                                      maxPages = 0,
-        Lane                                     lane     = Lane::Normal,
-        bool                                     quiet    = false
+        std::string                         method,
+        std::string                         form,
+        std::string                         key,
+        prim::Fn<void(const json::Value &)> onPage,
+        prim::Fn<void(const std::string &)> onDone,
+        int                                 maxPages = 0,
+        Lane                                lane     = Lane::Normal,
+        bool                                quiet    = false
     );
     void        pageFrom(std::shared_ptr<Pager> p, std::string cursor);
     std::string teamForm(std::initializer_list<std::pair<std::string_view, std::string_view>> kv);
     std::string threadsForm(std::string form);
     bool        threadsRefused(const std::string &err, bool sentTeam, bool sentSubs);
     void        applyApiBase(std::string_view workspaceUrl);
+
+    // Both halves of a Grid roster can be retrying independently.
+    std::unordered_set<std::string> unreachableBootMethods;
 
     // ── Connect and the roster ──────────────────────────────────────────────
     Backend::Done connectDone;
@@ -236,15 +242,15 @@ struct SlackBackend::Read {
     int64_t lastRateNotice = -1; // the rate-limit banner, at most every 15 s
     void    noteRateLimited(const std::string &method, int64_t secs);
 
-    void loadUsers(std::function<void(const std::string &)> done, Lane lane = Lane::Normal);
+    void loadUsers(prim::Fn<void(const std::string &)> done, Lane lane = Lane::Normal);
 
     void                          startLoads();
     void                          connectSettled();
     void                          mergeUsers(std::vector<model::User> users);
     void                          noteOffRoster(const std::unordered_set<std::string> &inSnapshot);
-    void loadConversations(std::function<void(const std::string &)> done);
+    void                          loadConversations(prim::Fn<void(const std::string &)> done);
     void loadViaWebClient(
-        std::function<void(const std::string &)> done,
+        prim::Fn<void(const std::string &)> done,
         uint64_t                                 markEpochAtStart,
         uint64_t                                 confirmEpochAtStart
     );
@@ -307,7 +313,7 @@ struct SlackBackend::Read {
     void requestPresence(UserRef u, bool background);
     void pollDmPresence();
     void pollDnd(const std::vector<UserRef> &users);
-    void refreshSelfPresence(std::function<void()> then = {});
+    void refreshSelfPresence(prim::Fn<void()> then = {});
 
     // ── Stars and saved items (server snapshots, diffed) ────────────────────
     bool                                     starsUnavailable = false, starsPrimed = false;
@@ -482,6 +488,14 @@ struct SlackBackend::Read {
     void tick();
     void pollUnreadCounts();
     void pollConversation(ConvRef c, bool foreground, Ts hint = 0);
+    int  headPagesMapped = 0; // the open chat's, mapped (headPagesMappedForTest)
+    // The open chat's last applied head page: its body's hash and the
+    // conversation's messagesRevision() right after. The same answer over the
+    // same messages would change nothing, so it isn't mapped again.
+    struct AppliedPage {
+        ConvRef  conv = model::kNoConv;
+        uint64_t hash = 0, messages = 0;
+    } lastHead;
     void pollThreadReplies();
     void pollThreadSubs();
     bool feedThread(
@@ -507,7 +521,7 @@ struct SlackBackend::Read {
     );
     void    threadSubsPage(std::string cursor, ThreadsViewDone done);
     void    cacheThreadSnapshot(const FollowedThread &thread);
-    void    loadSubThread(const mapjson::ThreadSub &t, std::function<void(FollowedThread)> done);
+    void    loadSubThread(const mapjson::ThreadSub &t, prim::Fn<void(FollowedThread)> done);
     ConvRef nextBackgroundTarget();
     bool    inject(ConvRef c, model::Message m, bool parentIsMe);
     void    carryLocal(model::Conversation &fresh, const model::Conversation &old) const;
@@ -542,7 +556,7 @@ SlackBackend::Read::~Read() {
             b._app.cancelTimer(id);
 }
 
-void SlackBackend::Read::later(int64_t ms, std::function<void()> fn) {
+void SlackBackend::Read::later(int64_t ms, prim::Fn<void()> fn) {
     // Clamped to what the timer takes: a due time weeks away (a scheduled
     // message) would otherwise wrap and fire at once. It re-arms then.
     timers.after(int(std::clamp<int64_t>(ms / speed, 0, INT32_MAX)), std::move(fn));
@@ -613,6 +627,20 @@ void SlackBackend::Read::issue(Call c) {
         method,
         form,
         [this, c = std::move(c)](const json::Document &doc, const std::string &err) mutable {
+            // Only the account and roster gate the workspace loading screen.
+            if (b.onConnectionLostChanged &&
+                (c.method == "auth.test" ||
+                 (connectDone && (c.method == "users.conversations" ||
+                                  c.method == "client.userBoot" || c.method == "im.list")))) {
+                const bool wasLost = !unreachableBootMethods.empty();
+                if (isConnectionError(err))
+                    unreachableBootMethods.insert(c.method);
+                else if (doc.root().has("ok"))
+                    unreachableBootMethods.erase(c.method);
+                const bool lost = !unreachableBootMethods.empty();
+                if (lost != wasLost)
+                    b.onConnectionLostChanged(lost);
+            }
             if (err == "ratelimited") {
                 const int64_t secs = std::max<int64_t>(doc.root()["retry_after"].integer(1), 1);
                 LOG_INFO(
@@ -666,14 +694,14 @@ void SlackBackend::Read::noteRateLimited(const std::string &method, int64_t secs
 }
 
 void SlackBackend::Read::paginate(
-    std::string                              method,
-    std::string                              form,
-    std::string                              key,
-    std::function<void(const json::Value &)> onPage,
-    std::function<void(const std::string &)> onDone,
-    int                                      maxPages,
-    Lane                                     lane,
-    bool                                     quiet
+    std::string                         method,
+    std::string                         form,
+    std::string                         key,
+    prim::Fn<void(const json::Value &)> onPage,
+    prim::Fn<void(const std::string &)> onDone,
+    int                                 maxPages,
+    Lane                                lane,
+    bool                                quiet
 ) {
     auto p      = std::make_shared<Pager>(Pager{
         std::move(method), std::move(form), std::move(key), std::move(onPage), std::move(onDone)
@@ -905,7 +933,7 @@ void SlackBackend::Read::connectSettled() {
     tickTimer        = b._app.addTimer(std::max(tickMs, 1), true, [this] { tick(); });
 }
 
-void SlackBackend::Read::loadUsers(std::function<void(const std::string &)> done, Lane lane) {
+void SlackBackend::Read::loadUsers(prim::Fn<void(const std::string &)> done, Lane lane) {
     // Each page lands as it comes (a big org's roster takes many pages, and
     // one that gives up keeps the pages before it); who is off the roster is
     // only known once the last page is in.
@@ -971,7 +999,7 @@ void SlackBackend::Read::mergeUsers(std::vector<model::User> users) {
         // Presence may already have answered for a user only interned so far.
         b.mergeUser(std::move(u));
     }
-    s.usersChanged();
+    s.usersTouched();
 }
 
 // The whole users.list is in: known users it never named are off the roster.
@@ -989,7 +1017,7 @@ void SlackBackend::Read::noteOffRoster(const std::unordered_set<std::string> &in
         it = offRoster.count(it->first) ? std::next(it) : probedAt.erase(it);
 }
 
-void SlackBackend::Read::loadConversations(std::function<void(const std::string &)> done) {
+void SlackBackend::Read::loadConversations(prim::Fn<void(const std::string &)> done) {
     const uint64_t markEpochAtStart    = unreadMarkEpoch;
     const uint64_t confirmEpochAtStart = unreadMarkConfirmedEpoch;
     if (convListRestricted) {
@@ -1089,15 +1117,15 @@ void SlackBackend::Read::loadChannelDirectory() {
 // + im.list (every DM; userBoot only carries the open ones). Both halves
 // must land, or the roster would be replaced by half of itself.
 void SlackBackend::Read::loadViaWebClient(
-    std::function<void(const std::string &)> done,
+    prim::Fn<void(const std::string &)> done,
     uint64_t                                 markEpochAtStart,
     uint64_t                                 confirmEpochAtStart
 ) {
     struct Acc {
-        std::vector<model::Conversation>         convs;
-        int                                      pending = 2;
-        std::string                              error;
-        std::function<void(const std::string &)> done;
+        std::vector<model::Conversation>    convs;
+        int                                 pending = 2;
+        std::string                         error;
+        prim::Fn<void(const std::string &)> done;
     };
     auto acc  = std::make_shared<Acc>();
     acc->done = std::move(done);
@@ -1530,7 +1558,7 @@ std::vector<std::string> SlackBackend::directConversationIds() const {
 // One conversations.info of a sweep, on the paced lane: channel_not_found
 // marks it dead; `done` gets the mapped channel, or null on any failure.
 void SlackBackend::sweepInfo(
-    const std::string &id, std::function<void(model::Conversation *info)> done
+    const std::string &id, prim::Fn<void(model::Conversation *info)> done
 ) {
     _read->call(
         "conversations.info",
@@ -1915,7 +1943,7 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
     );
 }
 
-void SlackBackend::Read::refreshSelfPresence(std::function<void()> then) {
+void SlackBackend::Read::refreshSelfPresence(prim::Fn<void()> then) {
     // No "user": Slack answers the rich self snapshot (online, manual_away…).
     call(
         "users.getPresence",
@@ -2093,7 +2121,7 @@ std::string sectionChannels(const std::string &section, const std::string &chann
 } // namespace
 
 void SlackBackend::sectionCall(
-    std::string_view method, std::string form, std::function<void(const json::Document &)> onOk
+    std::string_view method, std::string form, prim::Fn<void(const json::Document &)> onOk
 ) {
     ++_read->sectionWrites;
     ++_read->sectionMutationGen;
@@ -3366,6 +3394,10 @@ Ts &SlackBackend::Read::baselineOf(ConvRef c) {
 // newer than the baseline arrives as live messages. Foreground (the open
 // chat) also merges the whole page (edits, reactions, reply counts, a buried
 // gap), detects deletions and refreshes an open thread whose root moved.
+int SlackBackend::headPagesMappedForTest() const {
+    return _read ? _read->headPagesMapped : 0;
+}
+
 void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
     if (c >= s.conversationCount())
         return;
@@ -3399,7 +3431,17 @@ void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
                 completedPoll.resize(c + 1, 0);
             if (revision < completedPoll[c])
                 return;
-            completedPoll[c]                 = revision;
+            completedPoll[c]    = revision;
+            // Unchanged on both sides: nothing to do. Not with a thread open:
+            // its catch-up re-reads and root checks run from this answer.
+            const uint64_t hash = doc.sourceHash();
+            if (foreground && !openThread && hash && lastHead.conv == c && lastHead.hash == hash &&
+                lastHead.messages == s.messagesRevision(c))
+                return;
+            if (foreground) {
+                lastHead = {};
+                ++headPagesMapped;
+            }
             std::vector<model::Message> page = mapPage(c, doc.root()["messages"], true);
             applyHuddleRoom(c, doc.root()["messages"]);
             if (!page.empty())
@@ -3458,6 +3500,8 @@ void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
                     loadThreadPages(c, openThread, true, nullptr);
             }
             s.addPage(c, std::move(page));
+            if (!openThread)
+                lastHead = {c, hash, s.messagesRevision(c)};
         }
     );
 }
@@ -3972,7 +4016,7 @@ void SlackBackend::Read::threadSubsPage(std::string cursor, ThreadsViewDone done
 // root the answer leaves out is asked for alone). A failure answers an
 // empty one.
 void SlackBackend::Read::loadSubThread(
-    const mapjson::ThreadSub &t, std::function<void(FollowedThread)> done
+    const mapjson::ThreadSub &t, prim::Fn<void(FollowedThread)> done
 ) {
     const bool unread = t.latest > t.lastRead;
     const Ts   from   = unread ? std::max(t.lastRead, t.root) : t.latest;
@@ -4434,11 +4478,11 @@ void SlackBackend::threadUnread(ConvRef c, Ts root, Ts to) {
 }
 
 void SlackBackend::readPages(
-    std::string                              method,
-    std::string                              form,
-    std::string                              key,
-    std::function<void(const json::Value &)> onPage,
-    std::function<void(const std::string &)> onDone
+    std::string                         method,
+    std::string                         form,
+    std::string                         key,
+    prim::Fn<void(const json::Value &)> onPage,
+    prim::Fn<void(const std::string &)> onDone
 ) {
     _read->paginate(
         std::move(method), std::move(form), std::move(key), std::move(onPage), std::move(onDone)
@@ -4490,7 +4534,7 @@ model::Backend::Capabilities SlackBackend::capabilities() const {
     return c;
 }
 
-void SlackBackend::refreshSelfPresence(std::function<void()> then) {
+void SlackBackend::refreshSelfPresence(prim::Fn<void()> then) {
     _read->refreshSelfPresence(std::move(then));
 }
 

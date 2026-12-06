@@ -16,6 +16,7 @@
 #include "app/screens/messages/message_list.h"
 
 #include <memory>
+#include "prim/fn.h"
 
 namespace screens {
 

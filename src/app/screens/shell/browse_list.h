@@ -5,7 +5,7 @@
 #include "ui/ui.h"
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -87,13 +87,13 @@ public:
     // A search field's keys for the list: Down / Up move the selection,
     // Enter opens it (true); any other key is the field's (false).
     bool        navKey(const ui::Event &e);
-    std::function<void(const std::string &id)> onActivated;
+    prim::Fn<void(const std::string &id)> onActivated;
 
     // Multi-select (Options::multi): the ids picked so far, in the order they
     // were picked; onPickedChanged runs after a click toggled one.
     const std::vector<std::string> &picked() const { return _picked; }
     void                            clearPicked();
-    std::function<void()>           onPickedChanged;
+    prim::Fn<void()>                onPickedChanged;
 
     void paint(gfx::Painter &p) override;
 
@@ -117,7 +117,7 @@ ui::View *
 addFinderBar(ui::View *content, float bottom, const char *placeholder, ui::TextField *&search);
 // The bar's primary button: closes `dialog`, then calls `then`.
 ui::Button *
-addFinderButton(ui::Dialog &dialog, ui::View *bar, const char *label, std::function<void()> then);
+addFinderButton(ui::Dialog &dialog, ui::View *bar, const char *label, prim::Fn<void()> then);
 // A person's row: `name` over "@handle" when that differs.
 BrowseList::Item userItem(const model::User &u, const std::string &name);
 

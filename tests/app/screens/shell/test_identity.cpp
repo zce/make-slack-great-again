@@ -58,7 +58,7 @@ TEST("identity: Linux XDG directories") {
 }
 #endif
 
-TEST("desktop entry: the launcher earlier versions installed") {
+TEST("desktop entry: the launcher advertises both URL schemes") {
     const std::string e = shell::desktopEntry("/opt/my apps/msga", "/d/icons/msga.png");
     CHECK(e.find("Exec=\"/opt/my apps/msga\" %u\n") != std::string::npos);
     CHECK(e.find("Icon=/d/icons/msga.png\n") != std::string::npos);

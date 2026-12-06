@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include "prim/fn.h"
 
 namespace screens {
 
@@ -122,7 +123,7 @@ struct RemoteImages::Impl {
 
     Impl(plat::App &a, net::Client *c, std::string d) : app(a), client(c), dir(std::move(d)) {}
 
-    void work(std::function<void()> job) { worker.post(std::move(job)); }
+    void work(prim::Fn<void()> job) { worker.post(std::move(job)); }
 
     std::string pathFor(const std::string &url) const {
         const auto digest = crypto::sha256(url);
@@ -160,7 +161,7 @@ struct RemoteImages::Impl {
     // Down to `limit` (the setting by default; INT64_MAX only measures, 0
     // clears), then disk = what is left.
     static void
-    sweep(const std::shared_ptr<Impl> &self, std::function<void()> done = {}, int64_t limit = -1) {
+    sweep(const std::shared_ptr<Impl> &self, prim::Fn<void()> done = {}, int64_t limit = -1) {
         self->onDisk.clear();
         self->sinceSweep               = 0;
         std::vector<std::string> blobs = self->blobDirs;
@@ -416,7 +417,7 @@ size_t RemoteImages::pending() const {
     return _impl->pending.size();
 }
 
-void RemoteImages::sweepNow(std::function<void()> done) {
+void RemoteImages::sweepNow(prim::Fn<void()> done) {
     if (_impl->dir.empty()) {
         if (done)
             _impl->app.post(std::move(done));

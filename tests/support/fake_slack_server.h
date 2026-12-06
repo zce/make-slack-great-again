@@ -7,7 +7,7 @@
 #include "net/net.h"
 #include "plat/plat.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <string_view>
 
@@ -15,7 +15,7 @@ namespace fakeslack {
 
 plat::App         &app();
 // Pumps the loop until done() or the time runs out; false on timeout.
-bool               pumpUntil(const std::function<bool()> &done, int timeoutMs = 10000);
+bool               pumpUntil(const prim::Fn<bool()> &done, int timeoutMs = 10000);
 void               pumpFor(int ms);
 // "http://127.0.0.1:port" ("" when python3 is missing). The first call
 // starts the server and sets MSGA_SLACK_API_BASE to its /api/.

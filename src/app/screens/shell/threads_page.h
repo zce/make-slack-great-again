@@ -13,7 +13,7 @@
 #include "screens/shell/composer.h"
 #include "screens/shell/overview_page.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,10 +31,10 @@ public:
     // setupComposer readies a card's reply box (avatars, GIF key) like the
     // shell's own composers.
     ThreadsPage(
-        screens::Context               &ctx,
-        Avatars                        &avatars,
-        DraftStash                     &drafts,
-        std::function<void(Composer &)> setupComposer
+        screens::Context          &ctx,
+        Avatars                   &avatars,
+        DraftStash                &drafts,
+        prim::Fn<void(Composer &)> setupComposer
     );
 
     // (Re)loads the first page. Every time the page is brought to front.
@@ -42,10 +42,9 @@ public:
     // Drops the cards and any load in flight (workspace switch).
     void clear() override;
 
-    // "Show N more replies" / a message: the thread for real (channel +
-    // thread panel). The channel name on a card: the channel.
-    std::function<void(model::ConvRef, model::Ts root)> onOpenThread;
-    std::function<void(model::ConvRef)>                 onOpenChannel;
+    // Open the thread and reveal the clicked message, if any.
+    prim::Fn<void(model::ConvRef, model::Ts root, model::Ts message)> onOpenThread;
+    prim::Fn<void(model::ConvRef)>                                    onOpenChannel;
 
     // Tests: what the page shows.
     size_t cardCount() const { return _cards.size(); }
@@ -58,13 +57,13 @@ private:
     // sends and their confirmations.
     void onChange(const model::Change &ch) override;
 
-    DraftStash                     &_drafts;
-    std::function<void(Composer &)> _setupComposer;
-    ui::Button                     *_more = nullptr;
-    std::vector<Card *>             _cards;
-    std::string                     _nextCursor;
-    bool                            _loading    = false;
-    uint32_t                        _generation = 0; // the load an answer belongs to
+    DraftStash                &_drafts;
+    prim::Fn<void(Composer &)> _setupComposer;
+    ui::Button                *_more = nullptr;
+    std::vector<Card *>        _cards;
+    std::string                _nextCursor;
+    bool                       _loading    = false;
+    uint32_t                   _generation = 0; // the load an answer belongs to
 };
 
 // One followed thread.
@@ -82,8 +81,8 @@ public:
     Composer      *composer() const { return _composer; }
     ui::View      *newPill() const { return _newPill; }
 
-    void showComposer(); // "Reply in thread…"
-    void openThread();   // marks it read, then onOpenThread
+    void showComposer();                    // "Reply in thread…"
+    void openThread(model::Ts message = 0); // marks it read, then onOpenThread
     // Message row hover / right-click actions, shared across root and replies.
     enum Action { kOpen = 16, kReact, kForward, kCopyLink, kCopyText,
                   kSave, kUnsave, kPin, kUnpin, kMute, kUnmute };

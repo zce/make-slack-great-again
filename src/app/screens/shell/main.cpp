@@ -47,6 +47,7 @@
 #include "screens/shell/settings.h"
 #include "text/text.h"
 #include "screens/shell/shell.h"
+#include "screens/shell/slack_deep_link.h"
 #ifdef MSGA_LEGACY_IMPORT
 #include "app/legacy/legacy.h"
 #endif
@@ -66,6 +67,7 @@
 #include "screens/messages/debug_scroll.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -83,6 +85,7 @@
 #endif
 #if (defined(MSGA_ASAN) || defined(MSGA_DEV_DIAG)) && !defined(_WIN32) && !defined(MSGA_PORT)
 #include <csignal>
+#include "prim/fn.h"
 #endif
 
 namespace {
@@ -210,6 +213,11 @@ bool parseNotificationClick(std::string_view s, uint64_t *id, std::string *actio
     return *id != 0;
 }
 
+bool linkArg(std::string_view arg) {
+    return str::startsWith(arg, "msga://") || shell::isSlackUrl(arg) ||
+           shell::parseSlackDeepLink(arg).kind != shell::SlackDeepLink::Kind::None;
+}
+
 #ifdef MSGA_HOST_EXEC
 // The sandbox's /tmp is its own, which no host program sees: the browser
 // signing in to Slack needs a throwaway profile both sides can name.
@@ -238,7 +246,7 @@ int main(int argc, char **argv) {
     constexpr std::string_view demo; // no demo mode in this build: never set
 #endif
     std::string                  theme;
-    std::vector<std::string>     urls; // msga:// from the OS (an OAuth callback)
+    std::vector<std::string>     urls; // OAuth callbacks and Slack links
     int                          exitAfter = 0;
     int                          exitCode  = 0;
     // These diagnostics act on a workspace, which only the demo provides so
@@ -277,8 +285,7 @@ int main(int argc, char **argv) {
             browseAll = true;
         else if (a == "--soak")
             soakRounds = std::atoi(next().c_str());
-        else if (str::startsWith(a, "msga://") || str::startsWith(a, "slack://") ||
-                 str::startsWith(a, "https://"))
+        else if (linkArg(a))
             urls.push_back(a);
         // Anything else is ignored.
     }
@@ -327,6 +334,11 @@ int main(int argc, char **argv) {
     // launches did; then a second launch of ours hands its arguments to the
     // running one (which raises its window on InstanceActivated) and exits.
     if (demo.empty() &&
+        std::none_of(
+            urls.begin(),
+            urls.end(),
+            [](const std::string &url) { return !str::startsWith(url, "msga://"); }
+        ) &&
         identity::handOffToEarlierVersion(urls.empty() ? std::string() : urls.front()))
         return 0;
     std::vector<std::string>   args(argv + 1, argv + argc);
@@ -492,11 +504,13 @@ int main(int argc, char **argv) {
         win.native().setMaximized(true);
 
     shell::Shell sh(ctx, win, settings, settingsPath, notifyPath);
+#ifdef __APPLE__
+    sh.settingsInWindow = true; // a window of its own, as Mac apps have
+#endif
     // A restart (an applied update, new Slack app keys) runs with the same
-    // arguments, minus a one-off OAuth callback URL or notification click.
+    // arguments, minus a one-off deep link, OAuth callback, or notification click.
     for (const std::string &a : args)
-        if (!str::startsWith(a, "msga://") && !str::startsWith(a, "slack://") &&
-            !str::startsWith(a, "https://") && !str::startsWith(a, kNotificationClickArg))
+        if (!linkArg(a) && !str::startsWith(a, kNotificationClickArg))
             sh.restartArgs.push_back(a);
 #ifdef MSGA_SELF_UPDATE
     // In a Flatpak, Flatpak updates msga: its /app is read-only anyway.
@@ -547,13 +561,34 @@ int main(int argc, char **argv) {
 #endif
 
     std::optional<shell::Accounts> accounts;
+    const auto openSlack = [&](const std::string &url, const std::string &token = {}) {
+        if (sh.openSlackLink(url)) {
+            LOG_DEBUG("shell", "Handled Slack deep link");
+            sh.restore(token);
+            return true;
+        }
+        return false;
+    };
     app->onEvent = [&](const plat::Event &e) {
-        // Registered scheme URLs (notably msga://): OpenUrls is authoritative,
-        // so do not process the same URI again in InstanceActivated.
-        if (accounts && e.type == plat::EventType::OpenUrls)
-            for (const std::string &s : e.strings)
-                if (str::startsWith(s, "msga://") || str::startsWith(s, "slack://"))
-                    accounts->handleUrl(s);
+        // OpenUrls is authoritative for the registered msga:// scheme (the OAuth
+        // callback, and the msga:// deep-link alias): the same URI is not
+        // processed again in InstanceActivated. Apple Events deliver slack://
+        // URLs independently of argv; Linux and Windows launch the executable
+        // with the URL (handled below).
+        if (e.type == plat::EventType::OpenUrls)
+            for (const std::string &url : e.strings) {
+                if (str::startsWith(url, "msga://")) {
+                    // The OAuth callback, or a link in MSGA's own scheme of
+                    // Slack links (msga://channel?…, msga://<team>.slack.com/…).
+                    if (accounts && accounts->handleUrl(url))
+                        continue;
+                    openSlack(url, e.activationToken);
+#if defined(__APPLE__) || defined(MSGA_PORT)
+                } else if (shell::isSlackUrl(url)) {
+                    openSlack(url, e.activationToken);
+#endif
+                }
+            }
         if (accounts && e.type == plat::EventType::NetworkChanged)
             accounts->networkChanged(e.online);
         sh.handleAppEvent(e);
@@ -565,11 +600,10 @@ int main(int argc, char **argv) {
                 std::string action;
                 if (parseNotificationClick(s, &id, &action))
                     sh.activateNotification(id, action, e.activationToken);
-                // slack:// deliberately is not globally registered: opt-in
-                // Linux handlers pass it as a plain second-instance argument.
-                else if (accounts && (str::startsWith(s, "slack://") ||
-                                      str::startsWith(s, "https://")))
-                    accounts->handleUrl(s);
+                else if (
+                    !str::startsWith(s, "msga://") && linkArg(s) && !openSlack(s, e.activationToken)
+                )
+                    pa.openUrl(s);
             }
     };
 
@@ -589,12 +623,13 @@ int main(int argc, char **argv) {
         );
         shell::Accounts &acc           = *accounts;
         sh.onAddWorkspace              = [&acc](ui::PointF at) { acc.promptAdd(at); };
+        sh.addChoices                  = [&acc] { return acc.addChoices(); };
+        sh.onAddService                = [&acc](int id) { acc.add(id); };
         sh.menus().hooks.signOut       = [&acc](const std::string &key) { acc.signOut(key); };
         sh.menus().hooks.muteWorkspace = [&acc](const std::string &key, bool on) {
             acc.setMuted(key, on);
         };
         sh.onSwitchWorkspace   = [&acc](const std::string &key) { acc.switchTo(key); };
-        sh.onNavigation = [&acc] { acc.cancelPendingLink(); };
 
         sh.onReorderWorkspaces = [&acc](const std::vector<std::string> &keys) {
             acc.reorder(keys);
@@ -603,8 +638,15 @@ int main(int argc, char **argv) {
         sh.onConvertToSession   = [&acc] { acc.convertToSession(); };
         sh.oauthSlackWorkspaces = [&acc] { return acc.oauthSlackWorkspaces(); };
         acc.start();
-        for (const std::string &u : urls)
-            acc.handleUrl(u);
+        for (const std::string &url : urls) {
+            // msga:// is the OAuth callback, or a link in MSGA's own scheme.
+            if (str::startsWith(url, "msga://") && acc.handleUrl(url))
+                continue;
+            // A link nobody could open goes to the browser, unless it is ours
+            // (which would launch msga again).
+            if (!openSlack(url) && str::startsWith(url, "http"))
+                pa.openUrl(url);
+        }
         // Whatever the probe above wasn't ready to handle yet (see
         // missedEvents), now that the real onEvent exists.
         for (const plat::Event &e : missedEvents)
@@ -671,7 +713,7 @@ int main(int argc, char **argv) {
 #endif
             if (browseAll) {
                 // Every conversation in turn (a frame or two each), then back.
-                auto step = std::make_shared<std::function<void(model::ConvRef)>>();
+                auto step = std::make_shared<prim::Fn<void(model::ConvRef)>>();
                 *step     = [&, step, start](model::ConvRef c) {
                     if (c >= store.conversationCount()) {
                         sh.open(start);
