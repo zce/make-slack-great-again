@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "prim/fn.h"
 
 namespace net {
 class Client;
@@ -36,21 +37,24 @@ struct Settings;
 class Accounts {
 public:
     Accounts(
-        screens::Context     &ctx,
-        Shell                &shell,
-        ui::Window           &win,
-        Settings             &settings,
-        std::function<void()> saveSettings,
-        model::Backend       &none, // the screens' backend while signed out
-        net::Client          &client,
-        std::string           storePath
+        screens::Context &ctx,
+        Shell            &shell,
+        ui::Window       &win,
+        Settings         &settings,
+        prim::Fn<void()>  saveSettings,
+        model::Backend   &none, // the screens' backend while signed out
+        net::Client      &client,
+        std::string       storePath
     );
     ~Accounts();
 
     // Opens the active workspace, or the signed-out page.
-    void start();
+    void                      start();
     // The rail's "+" / "Log in to workspace": the service menu at `anchor`.
-    void promptAdd(ui::PointF anchor);
+    void                      promptAdd(ui::PointF anchor);
+    // What that menu offers (ids for add()); the macOS app menu lists them too.
+    std::vector<ui::MenuItem> addChoices() const;
+    void                      add(int id); // sign in to that service
     // Slack's sign-in (the session-import dialog first).
     void connectSlack();
 #ifdef MSGA_MULTIBACKEND
@@ -61,7 +65,6 @@ public:
     void loginWithAppKeys();
     // A msga:// URL from the OS (the OAuth callback). True if consumed.
     bool handleUrl(std::string_view url);
-    void cancelPendingLink(); // a later in-app navigation replaces an unresolved external link
     // plat's NetworkChanged: the shared Socket Mode socket reconnects when
     // the network comes back.
     void networkChanged(bool online);
@@ -88,8 +91,6 @@ private:
     void     sessionDialog(bool appKeysLink);
     void     refreshRail(); // the store's workspaces to the shell
     void     activate(const std::string &key);
-    void tryOpenLink();
-    void clearLink();
     // The open workspace's last chat opens again, once its
     // Store lists it; false when it doesn't (yet).
     bool     restoreLast(Running &r);
@@ -110,6 +111,7 @@ private:
     void     restart(const std::string &key); // new credentials: a fresh backend
     void     startNext();                     // the background ones, one at a time
     void     connect(uint64_t serial);
+    void     updateLoadingConnection();
     void     authLost(uint64_t serial, const std::string &error);
     void     fetchIcon(Running &r);
     std::shared_ptr<slack::SocketMode> socketMode(); // null: session mode / no xapp
@@ -131,7 +133,7 @@ private:
     Shell                                &_shell;
     ui::Window                           &_win;
     Settings                             &_settings;
-    std::function<void()>                 _saveSettings;
+    prim::Fn<void()>                      _saveSettings;
     net::Client                          &_client;
     auth::WorkspaceStore                  _store;
     model::Backend                       &_none;  // main's: outlives the shell
@@ -139,17 +141,16 @@ private:
     std::vector<std::unique_ptr<Running>> _running;
     Running                              *_active = nullptr; // the one the screens show
     std::string                           _activeKey;
-    mrkdwn::MessageRef                    _link;
-    mrkdwn::NativeLink                     _nativeLink;
-    std::string                           _linkKey;
-    model::Store                         *_linkStore = nullptr;
-    model::Store::ObserverId              _linkObserver = 0;
+    bool                                  _networkOffline = false;
     std::vector<std::string>              _pending; // not started yet (startNext)
     uint64_t                              _serial = 0, _staggerTimer = 0;
+    // Deferred (next loop turn) owners: kept here too, so Accounts' own end
+    // releases them while the client they use is still alive.
+    std::shared_ptr<std::vector<std::shared_ptr<void>>> _dying =
+        std::make_shared<std::vector<std::shared_ptr<void>>>();
     std::unique_ptr<slack::OAuthFlow>     _oauth;
     std::unique_ptr<slack::TokenDeriver>  _remint;
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends
-    bool _networkOnline = true;
     bool _socketEverConnected = false;
     void updateConnectionNotice();
 };

@@ -3,6 +3,7 @@
 #include "base/str.h"
 
 #include <algorithm>
+#include "prim/fn.h"
 
 namespace model {
 
@@ -17,12 +18,12 @@ void Backend::setMuted(ConvRef, bool) {}
 void Backend::setNotifyLevel(ConvRef, NotifyLevel) {}
 void Backend::leave(ConvRef) {}
 
-void Backend::openDm(UserRef, std::function<void(ConvRef)> done) {
+void Backend::openDm(UserRef, prim::Fn<void(ConvRef)> done) {
     if (done)
         done(kNoConv);
 }
 
-void Backend::openDmGroup(const std::vector<UserRef> &users, std::function<void(ConvRef)> done) {
+void Backend::openDmGroup(const std::vector<UserRef> &users, prim::Fn<void(ConvRef)> done) {
     // A backend without group DMs still has DMs: one person is a DM, and a
     // list of nobody is nothing at all.
     if (users.size() == 1)
@@ -42,7 +43,7 @@ void Backend::searchPage(std::string, std::string, SearchPageDone done) {
         done({});
 }
 
-void Backend::loadConversationFiles(ConvRef conv, int page, std::function<void(FilesPage)> done) {
+void Backend::loadConversationFiles(ConvRef conv, int page, prim::Fn<void(FilesPage)> done) {
     FilesPage out;
     if (conv < _store.conversationCount() && page <= 1) {
         const Conversation &c    = _store.conversation(conv);

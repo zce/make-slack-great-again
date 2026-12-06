@@ -31,7 +31,9 @@ add_library(msga_screens_shell STATIC
     sidebar.cpp
     sidebar_footer.cpp
     sidebar_model.cpp
+    slack_deep_link.cpp
     workflow_form.cpp
+    pick_field.cpp
     overview_page.cpp
     saved_page.cpp
     scheduled_page.cpp

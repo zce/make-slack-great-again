@@ -2,6 +2,7 @@
 
 #include "base/i18n.h"
 #include "base/str.h"
+#include "prim/fn.h"
 
 namespace shell::shortcuts {
 
@@ -293,7 +294,7 @@ void setCtrlEnterSends(bool on) {
     g_ctrlEnterSends = on;
 }
 
-std::vector<int> install(ui::Window &w, Id id, std::function<void()> fn) {
+std::vector<int> install(ui::Window &w, Id id, prim::Fn<void()> fn) {
     Keys         b[2];
     const size_t n = bindings(id, b);
     std::vector<int> ids;

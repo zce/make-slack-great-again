@@ -18,7 +18,7 @@
 
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <string>
 #include <vector>
 
@@ -116,6 +116,6 @@ bool ctrlEnterSends();
 void setCtrlEnterSends(bool on);
 
 // A Window-scope binding: one window shortcut per key.
-std::vector<int> install(ui::Window &w, Id id, std::function<void()> fn);
+std::vector<int> install(ui::Window &w, Id id, prim::Fn<void()> fn);
 
 } // namespace shell::shortcuts

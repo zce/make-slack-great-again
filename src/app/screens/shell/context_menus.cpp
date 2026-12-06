@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <utility>
+#include "prim/fn.h"
 
 using gfx::Icon;
 using i18n::tr;
@@ -241,16 +242,16 @@ void Menus::runSection(int id, const std::string &section) {
 }
 
 void Menus::showSection(
-    const std::string               &section,
-    SectionSort                      sort,
-    ui::PointF                       at,
-    std::function<void(SectionSort)> onSort,
-    std::pair<bool, bool>            canMove,
-    std::function<void(int)>         onMove,
-    bool                             showUnreadWhenCollapsed,
-    std::function<void()>            onToggleCollapsedUnreads,
-    bool                             canResetOrder,
-    std::function<void()>            onResetOrder
+    const std::string          &section,
+    SectionSort                 sort,
+    ui::PointF                  at,
+    prim::Fn<void(SectionSort)> onSort,
+    std::pair<bool, bool>       canMove,
+    prim::Fn<void(int)>         onMove,
+    bool                        showUnreadWhenCollapsed,
+    prim::Fn<void()>            onToggleCollapsedUnreads,
+    bool                        canResetOrder,
+    prim::Fn<void()>            onResetOrder
 ) {
     ui::Menu::popupAt(
         _win,

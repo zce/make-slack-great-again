@@ -94,7 +94,7 @@ void SlackBackend::api(std::string_view method, std::string form, ApiDone done) 
 void SlackBackend::api(
     std::string_view                            method,
     std::string                                 form,
-    std::function<void(const json::Document &)> onOk,
+    prim::Fn<void(const json::Document &)>     onOk,
     Done                                        done
 ) {
     api(method,

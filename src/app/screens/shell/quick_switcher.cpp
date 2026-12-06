@@ -771,7 +771,6 @@ QuickSwitcher::~QuickSwitcher() {
     if (_searchTimer) _ctx.app.cancelTimer(_searchTimer);
 }
 
-
 void QuickSwitcher::refilter(Scored *scored) {
     if (_scope != model::kNoConv) {
         _results.clear();
@@ -1029,7 +1028,6 @@ void QuickSwitcher::highlight(int index) {
     }
 }
 
-
 void QuickSwitcher::choose(int index) {
     const size_t conversations = _results.size(), people = _people.size();
     const size_t messageStart = conversations + people;
@@ -1039,7 +1037,7 @@ void QuickSwitcher::choose(int index) {
     const bool here = tab.store == &_ctx.store();
     if (size_t(index) < conversations) {
         const ConvRef c = _results[size_t(index)];
-        const auto open = here ? _ctx.openConversation : std::function<void(ConvRef)>();
+    const auto            open = here ? _ctx.openConversation : prim::Fn<void(ConvRef)>();
         const auto in = onChooseIn;
         close();
         if (open) open(c);

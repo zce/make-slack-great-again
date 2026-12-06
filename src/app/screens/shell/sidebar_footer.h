@@ -15,7 +15,7 @@
 #include "screens/shell/avatars.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 
 namespace shell {
 
@@ -36,15 +36,15 @@ public:
     bool inRail() const { return _inRail; }
 
     // The avatar menu's items; unset ones show disabled.
-    std::function<void()>        onManageProfile, onManageStatus, onOpenSettings;
+    prim::Fn<void()>        onManageProfile, onManageStatus, onOpenSettings;
     // The rail item was picked; `shown` is the new state.
-    std::function<void(bool shown)> onRailToggled;
-    void                            setRailShown(bool shown) { _railShown = shown; }
-    bool                            railShown() const { return _railShown; }
-    void                            toggleRail();
+    prim::Fn<void(bool shown)> onRailToggled;
+    void                       setRailShown(bool shown) { _railShown = shown; }
+    bool                       railShown() const { return _railShown; }
+    void                       toggleRail();
 
     // The presence toggle's change failed: the message for the error banner.
-    std::function<void(const std::string &message)> onError;
+    prim::Fn<void(const std::string &message)> onError;
 
     void           showAvatarMenu();
     void           togglePresence();

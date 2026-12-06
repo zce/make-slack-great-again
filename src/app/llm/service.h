@@ -16,7 +16,7 @@
 #include "base/observers.h"
 #include "net/net.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,7 +26,6 @@ class App;
 }
 
 namespace llm {
-
 
 class Service {
 public:
@@ -47,8 +46,8 @@ public:
     const Provider *active() const;
     bool            available() const { return active() != nullptr; }
 
-    using ChatDone       = std::function<void(ChatResult)>;
-    using ModelsDone     = std::function<void(ModelsResult)>;
+    using ChatDone       = prim::Fn<void(ChatResult)>;
+    using ModelsDone     = prim::Fn<void(ModelsResult)>;
     // A completion on active() (req.model "" → its model).
     net::RequestId chat(Request req, ChatDone done);
     // …on this provider.
@@ -59,11 +58,10 @@ public:
     net::RequestId listModels(const Provider &p, ModelsDone done);
     void           cancel(net::RequestId id) { _net.cancel(id); }
 
-
     // A provider answered in-process by `answer` (given the request's text)
     // instead of a server; active() falls back to it while no real provider
     // is connected. It never transcribes.
-    void setStandIn(Provider p, std::function<std::string(std::string_view request)> answer);
+    void setStandIn(Provider p, prim::Fn<std::string(std::string_view request)> answer);
     bool isStandIn(const Provider *p) const { return _standInAnswer && p == &_standIn; }
 
 private:
@@ -75,7 +73,7 @@ private:
     std::vector<Provider>                        _providers;
     std::string                                  _defaultId, _language = "en";
     Provider                                     _standIn;
-    std::function<std::string(std::string_view)> _standInAnswer;
+    prim::Fn<std::string(std::string_view)> _standInAnswer;
     std::shared_ptr<char>                        _alive = std::make_shared<char>(0);
 };
 

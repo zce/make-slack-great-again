@@ -6,7 +6,7 @@
 #include "screens/shell/sidebar.h"
 #include "ui/ui.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <optional>
 #include <string>
 #include <utility>
@@ -30,9 +30,9 @@ public:
     // What the accounts controller does (unset: the items show disabled).
     // `key` is the workspace's; "" = the active one.
     struct Hooks {
-        std::function<void(const std::string &key)>             changeWorkspaceIcon;
-        std::function<void(const std::string &key)>             signOut;
-        std::function<void(const std::string &key, bool muted)> muteWorkspace; // saved
+        prim::Fn<void(const std::string &key)>             changeWorkspaceIcon;
+        prim::Fn<void(const std::string &key)>             signOut;
+        prim::Fn<void(const std::string &key, bool muted)> muteWorkspace; // saved
     };
 
     enum Id : int {
@@ -102,13 +102,13 @@ public:
         const std::string               &section,
         SectionSort                      sort,
         ui::PointF                       at,
-        std::function<void(SectionSort)> onSort,
+        prim::Fn<void(SectionSort)> onSort,
         std::pair<bool, bool>            canMove,
-        std::function<void(int)>         onMove,
+        prim::Fn<void(int)>         onMove,
         bool                             showUnreadWhenCollapsed,
-        std::function<void()>            onToggleCollapsedUnreads,
+        prim::Fn<void()>            onToggleCollapsedUnreads,
         bool                             canResetOrder,
-        std::function<void()>            onResetOrder
+        prim::Fn<void()>            onResetOrder
     );
 
 private:

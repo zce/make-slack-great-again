@@ -10,6 +10,7 @@
 #include "plat/plat.h"
 
 #include <algorithm>
+#include "prim/fn.h"
 
 namespace slack {
 
@@ -65,7 +66,7 @@ void RtmPresence::release() {
     }
 }
 
-void RtmPresence::whenActive(int timeoutMs, std::function<void(bool)> done) {
+void RtmPresence::whenActive(int timeoutMs, prim::Fn<void(bool)> done) {
     if (!done)
         return;
     if (_state == Link::Active && connected()) {
@@ -300,11 +301,12 @@ void RtmPresence::onClosed(int code, const std::string &reason) {
 void RtmPresence::onText(const std::string &text) {
     // The socket carries every event of the workspace; hello, pong, error,
     // presence_change, user_typing and the workflow frames are ours, and a
-    // frame without one of the words is none of them (no parse for the rest).
+    // frame without one of the quoted words is none of them (no parse for the
+    // rest: a chat message saying "hello" isn't one).
     const std::string_view t(text);
-    if (t.find("hello") == t.npos && t.find("pong") == t.npos && t.find("error") == t.npos &&
-        t.find("presence_change") == t.npos && t.find("user_typing") == t.npos &&
-        t.find("\"view_opened\"") == t.npos &&
+    if (t.find("\"hello\"") == t.npos && t.find("\"pong\"") == t.npos &&
+        t.find("\"error\"") == t.npos && t.find("\"presence_change\"") == t.npos &&
+        t.find("\"user_typing\"") == t.npos && t.find("\"view_opened\"") == t.npos &&
         t.find("\"workflow_execution_outcome_changed\"") == t.npos)
         return;
     json::Document doc;

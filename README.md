@@ -66,6 +66,7 @@ Implementation: [#2](https://github.com/zce/make-slack-great-again/pull/2), [#9]
 ### Linux desktop integration
 
 - Added Wayland window rounding and themed shadows.
+- On Wayland, `QT_WAYLAND_DISABLE_WINDOWDECORATION=1` hides the MSGA title strip and removes the content inset; keyboard navigation and search remain available.
 - Added auto-hiding overlay scrollbars.
 - Added selectable UI and code font families.
 - Corrected Linux XDG data/cache directory handling.
@@ -126,7 +127,7 @@ MSGA accepts Slack message permalinks and the native Slack URI routes for openin
 - **MSGA thread link:** `msga://thread/<channel>/<root-ts>`.
 - **Slack native routes:** `slack://open?team=<team-id>`, `slack://channel?team=<team-id>&id=<channel-id>`, and `slack://user?team=<team-id>&id=<user-id>`. A channel route may also include `message=<timestamp>` and `thread_ts=<root-ts>` to open a specific reply. The same `open`, `channel` and `user` routes are accepted under `msga://`.
 
-A specific reply is identified by its message timestamp; `thread_ts` identifies its parent thread. When a target is not cached, MSGA loads older channel history or the thread before applying the jump. It stops when the exact target is found or the available history is exhausted, and ignores stale navigation requests.
+A specific reply is identified by its message timestamp; `thread_ts` identifies its parent thread. When a target is not cached, MSGA loads older channel history or the thread before applying the jump, and a target the loaded pages never bring is fetched by its timestamp (an isolated old message opens in the thread viewer). Stale navigation requests are ignored.
 
 To open an official HTTPS permalink from a terminal, pass it directly to MSGA:
 
@@ -161,6 +162,8 @@ ALL_PROXY=http://127.0.0.1:7890 msga
 ```
 
 When started from a desktop launcher, MSGA inherits the desktop session's environment, which may differ from a terminal shell's environment. Environment variables are read per request; GNOME GSettings is read once per process, so restart MSGA after changing GNOME proxy settings. Automatic PAC/WPAD and proxy authentication are not implemented. Other platforms retain their native OS network proxy handling.
+
+Slack message and thread permalinks open in their signed-in workspace. Use **Settings → General → Open slack:// links in msga** on Linux or Windows to register msga as a handler. The macOS app bundle and Flatpak advertise the handler to the desktop.
 
 ## Coming from slk?
 

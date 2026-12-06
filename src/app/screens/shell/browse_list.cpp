@@ -159,7 +159,7 @@ View *addFinderBar(View *content, float bottom, const char *placeholder, TextFie
     return top;
 }
 
-Button *addFinderButton(Dialog &dialog, View *bar, const char *label, std::function<void()> then) {
+Button *addFinderButton(Dialog &dialog, View *bar, const char *label, prim::Fn<void()> then) {
     auto *b = bar->add<Button>(label, Button::Kind::Primary, Button::Form::Normal);
     b->setFocusable(false);
     b->onClick = [&dialog, then = std::move(then)] {
@@ -326,6 +326,5 @@ void BrowseList::paint(gfx::Painter &p) {
         p.fillRect(bounds(), color(_onContent ? C::Surface : C::FormBg));
     VirtualList::paint(p);
 }
-
 
 } // namespace shell

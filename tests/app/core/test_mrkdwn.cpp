@@ -367,7 +367,9 @@ TEST("mrkdwn: date token long and time formats") {
     CHECK_STR(r.text, "Sunday, March 15, 2020 2:34 PM");
     const int64_t now = base::nowSecs();
     r = mrkdwn::parse("<!date^" + std::to_string(now - 120) + "^{date_pretty}, {ago}|fb>");
-    CHECK_STR(r.text, "Today, 2 minutes ago");
+    // Yesterday in the first two minutes after midnight.
+    const bool today = base::localDay(now - 120) == base::localDay(now);
+    CHECK_STR(r.text, today ? "Today, 2 minutes ago" : "Yesterday, 2 minutes ago");
 }
 
 TEST("mrkdwn: resolveTokens expands a date token") {
@@ -552,52 +554,6 @@ TEST("mrkdwn: permalink parsing edge cases") {
     CHECK_FALSE(mrkdwn::refFromToken("a/b/c").valid());
 }
 
-TEST("deep links: browser permalinks, thread roots, replies, and native aliases") {
-    using namespace mrkdwn;
-    constexpr const char *root = "1792674458.384049";
-    constexpr const char *reply = "1793818271.076489";
-    const auto httpsReply = parseMessageLink(
-        "https://magicdoor-software.slack.com/archives/C0A4GKEUGGP/"
-        "p1793818271076489?thread_ts=1792674458.384049&cid=C0A4GKEUGGP"
-    );
-    REQUIRE(httpsReply.valid());
-    CHECK_STR(httpsReply.conv, "C0A4GKEUGGP");
-    CHECK_STR(httpsReply.ts, reply);
-    CHECK_STR(httpsReply.threadTs, root);
-    CHECK_STR(parseAppLink(
-        "msga://magicdoor-software.slack.com/archives/C0A4GKEUGGP/"
-        "p1793818271076489?thread_ts=1792674458.384049"
-    ).ts, reply);
-    const auto httpsRoot = parseMessageLink(
-        "https://magicdoor-software.slack.com/archives/C0A4GKEUGGP/"
-        "p1792674458384049?thread_ts=1792674458.384049"
-    );
-    REQUIRE(httpsRoot.valid());
-    CHECK_STR(httpsRoot.ts, root);
-    CHECK(httpsRoot.threadTs.empty()); // root is not itself a nested reply
-
-    for (const auto url : {
-        "slack://channel?team=T0A0PUXB7QD&id=C0A4GKEUGGP&message=1793818271.076489&thread_ts=1792674458.384049",
-        "msga://channel?team=T0A0PUXB7QD&id=C0A4GKEUGGP&message=1793818271.076489&thread_ts=1792674458.384049"
-    }) {
-        const auto native = parseNativeLink(url);
-        REQUIRE(native.valid());
-        CHECK_STR(native.team, "T0A0PUXB7QD");
-        CHECK_STR(native.id, "C0A4GKEUGGP");
-        CHECK_STR(native.messageTs, reply);
-        CHECK_STR(native.threadTs, root);
-    }
-    CHECK_FALSE(parseNativeLink(
-        "slack://channel?team=T0A0PUXB7QD&id=C0A4GKEUGGP&message=bad"
-    ).valid());
-    CHECK_FALSE(parseMessageLink(
-        "https://attacker.example/archives/C0A4GKEUGGP/p1793818271076489"
-    ).valid());
-    CHECK_FALSE(parseAppLink(
-        "msga://magicdoor-software.slack.com/archives/C0A4GKEUGGP/pBAD"
-    ).valid());
-}
-
 // ── Bare URLs (new: Slack wraps URLs in <>, but typed/fixture text may not) ──
 
 TEST("mrkdwn: bare URLs become links, trimmed of sentence punctuation") {
@@ -686,6 +642,69 @@ TEST("mrkdwn: blocks split paragraphs, code, quotes and list items") {
     CHECK_STR(text(bl[6]), "after");
 }
 
+TEST("mrkdwn: nested list levels and markers (issue #213)") {
+    auto marks = [](std::string_view text) {
+        const auto  r  = mrkdwn::parse(text);
+        const auto  bl = mrkdwn::blocks(r);
+        std::string s;
+        for (const auto &b : bl) {
+            if (b.kind != mrkdwn::BlockKind::ListItem) {
+                s += "|P";
+                continue;
+            }
+            s += "|" + std::to_string(b.indent) + mrkdwn::listMarkerText(b) +
+                 r.text.substr(b.markerEnd, b.end - b.markerEnd);
+        }
+        return s;
+    };
+    // The official client's fallback, as stored for a real 5-level message.
+    CHECK_STR(
+        marks(
+            "\xE2\x80\xA2 level A\n    \xE2\x97\xA6 level B\n        \xE2\x96\xAA\xEF\xB8\x8E "
+            "level "
+            "C\n            \xE2\x80\xA2 level D\n                \xE2\x97\xA6 level F"
+        ),
+        "|0\xE2\x80\xA2level A|1\xE2\x97\xA6level B|2\xE2\x96\xAAlevel C|3\xE2\x80\xA2level "
+        "D|4\xE2\x97\xA6level F"
+    );
+    // The official client's fallback: 4 spaces a level, ▪ with VS15.
+    CHECK_STR(
+        marks("\xE2\x80\xA2 a\n    \xE2\x97\xA6 b\n        \xE2\x96\xAA\xEF\xB8\x8E c"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c"
+    );
+    // msga's own fallback ("•" at every level) and 2-space Markdown nesting.
+    CHECK_STR(
+        marks("\xE2\x80\xA2 a\n    \xE2\x80\xA2 b\n        \xE2\x80\xA2 c\n\xE2\x80\xA2 d"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c|0\xE2\x80\xA2"
+        "d"
+    );
+    CHECK_STR(
+        marks("- a\n  - b\n    - c\n      - d"),
+        "|0\xE2\x80\xA2"
+        "a|1\xE2\x97\xA6"
+        "b|2\xE2\x96\xAA"
+        "c|3\xE2\x80\xA2"
+        "d"
+    );
+    // Numbers by level: 1. / a. / i., whether the text says digits or letters.
+    CHECK_STR(marks("1. a\n    1. b\n    2. c\n        3. d"), "|01.a|1a.b|1b.c|2iii.d");
+    CHECK_STR(marks("1. a\n    b. b\n        iv. c"), "|01.a|1b.b|2iv.c");
+    // Indented words ending in "." are not markers; a paragraph ends the run.
+    CHECK_STR(marks("1. a\n    note. x"), "|01.a|P");
+    CHECK_STR(
+        marks("    \xE2\x80\xA2 a\ntext\n\xE2\x80\xA2 b"),
+        "|0\xE2\x80\xA2"
+        "a|P|0\xE2\x80\xA2"
+        "b"
+    );
+}
+
 TEST("mrkdwn: the fixture's quote-in-the-middle message") {
     auto r = mrkdwn::parse(
         "Started on the new empty states. Sketch of the copy:\n> No projects yet. Create one."
@@ -762,163 +781,4 @@ TEST("mrkdwn: openers without a closer on their line are scanned once") {
     CHECK(base::monotonicMs() - t0 < 2000);
     CHECK(r.text.size() == line.size());
     CHECK(r.entities.empty());
-}
-
-TEST("mrkdwn: external msga message URLs") {
-    auto reply = mrkdwn::parseAppLink(
-        "msga://magicdoor-software.slack.com/archives/C0ABA5P80QY/"
-        "p1793583443622599?thread_ts=1792607345.839729&cid=C0ABA5P80QY"
-    );
-    REQUIRE(reply.valid());
-    CHECK_STR(reply.host, "magicdoor-software.slack.com");
-    CHECK_STR(reply.conv, "C0ABA5P80QY");
-    CHECK_STR(reply.ts, "1793583443.622599");
-    CHECK_STR(reply.threadTs, "1792607345.839729");
-
-    auto thread = mrkdwn::parseAppLink("msga://thread/C0ABA5P80QY/1792607345.839729");
-    REQUIRE(thread.valid());
-    CHECK_STR(thread.conv, "C0ABA5P80QY");
-    CHECK_STR(thread.ts, "1792607345.839729");
-    CHECK_STR(thread.threadTs, thread.ts);
-    CHECK(thread.host.empty());
-
-    CHECK_FALSE(mrkdwn::parseAppLink("msga://oauth/callback?code=abc").valid());
-    CHECK_FALSE(mrkdwn::parseAppLink("msga://evil.example/archives/C1/p1793583443622599").valid());
-    CHECK_FALSE(mrkdwn::parseAppLink("msga://team.slack.com/archives/no/p1793583443622599").valid());
-    CHECK_FALSE(mrkdwn::parseAppLink("https://team.slack.com/archives/C1/p1793583443622599").valid());
-}
-
-TEST("mrkdwn: official Slack native links") {
-    using mrkdwn::NativeLinkKind;
-
-    const auto open = mrkdwn::parseNativeLink("slack://open");
-    REQUIRE(open.valid());
-    CHECK(open.kind == NativeLinkKind::Open);
-    CHECK(open.team.empty());
-
-    const auto team = mrkdwn::parseNativeLink("slack://open?team=T123ABC456");
-    REQUIRE(team.valid());
-    CHECK(team.kind == NativeLinkKind::Open);
-    CHECK_STR(team.team, "T123ABC456");
-
-    const auto channel = mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0ABA5P80QY"
-    );
-    REQUIRE(channel.valid());
-    CHECK(channel.kind == NativeLinkKind::Channel);
-    CHECK_STR(channel.team, "T123ABC456");
-    CHECK_STR(channel.id, "C0ABA5P80QY");
-    CHECK(channel.messageTs.empty());
-    CHECK(channel.threadTs.empty());
-
-    // Slack's browser launch page forwards the message and its thread root
-    // in a slack://channel deep link, not in the original HTTP permalink.
-    const auto reply = mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP"
-        "&message=1793818271.076489&thread_ts=1792674458.384049"
-    );
-    REQUIRE(reply.valid());
-    CHECK_STR(reply.id, "C0A4GKEUGGP");
-    CHECK_STR(reply.messageTs, "1793818271.076489");
-    CHECK_STR(reply.threadTs, "1792674458.384049");
-
-    const auto actualBrowserLink = mrkdwn::parseNativeLink(
-        "slack://channel?team=T0A0PUXB7QD&id=C0A4GKEUGGP"
-        "&message=1793818271.076489&thread_ts=1792674458.384049&host=slack.com"
-    );
-    REQUIRE(actualBrowserLink.valid());
-    CHECK_STR(actualBrowserLink.team, "T0A0PUXB7QD");
-    CHECK_STR(actualBrowserLink.id, "C0A4GKEUGGP");
-    CHECK_STR(actualBrowserLink.messageTs, "1793818271.076489");
-    CHECK_STR(actualBrowserLink.threadTs, "1792674458.384049");
-
-    // Slack desktop adds a per-launch signal when it forwards a link. It
-    // picks no destination, so a link that carried it must still resolve.
-    const auto desktopForward = mrkdwn::parseNativeLink(
-        "slack://channel?team=T0A0PUXB7QD&id=C0A4GKEUGGP"
-        "&message=1795201537.461219&thread_ts=1795133749.875099&host=slack.com"
-        "&desktop_deeplink_signal_request=a5d44031-2a26-4f0d-ac78-6cbe0bc767c4"
-    );
-    REQUIRE(desktopForward.valid());
-    CHECK_STR(desktopForward.id, "C0A4GKEUGGP");
-    CHECK_STR(desktopForward.messageTs, "1795201537.461219");
-    CHECK_STR(desktopForward.threadTs, "1795133749.875099");
-    REQUIRE(mrkdwn::parseNativeLink(
-        "slack://open?team=T0A0PUXB7QD&desktop_deeplink_signal_request=s1"
-    ).valid());
-    REQUIRE(mrkdwn::parseNativeLink(
-        "slack://user?team=T0A0PUXB7QD&id=U1&desktop_deeplink_signal_request=s1"
-    ).valid());
-
-    const auto target = mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&message=1793818271%2E076489"
-    );
-    REQUIRE(target.valid());
-    CHECK_STR(target.messageTs, reply.messageTs);
-    CHECK(target.threadTs.empty());
-
-    const auto thread = mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&thread_ts=1792674458.384049"
-    );
-    REQUIRE(thread.valid());
-    CHECK(thread.messageTs.empty());
-    CHECK_STR(thread.threadTs, reply.threadTs);
-
-    const auto alias = mrkdwn::parseNativeLink(
-        "msga://channel?team=%54123ABC456&id=C0ABA5P80QY"
-    );
-    REQUIRE(alias.valid());
-    CHECK(alias.kind == NativeLinkKind::Channel);
-    CHECK_STR(alias.team, channel.team);
-    CHECK_STR(alias.id, channel.id);
-
-    const auto user = mrkdwn::parseNativeLink("slack://user?team=T123ABC456&id=U12345");
-    REQUIRE(user.valid());
-    CHECK(user.kind == NativeLinkKind::User);
-    CHECK_STR(user.id, "U12345");
-
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&message=bad"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&thread_ts=1792674458384049"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP"
-        "&message=1793818271.076489&message=1793818271.076490"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://channel?id=C12345").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://user?team=T12345&id=C12345").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://channel?team=T12345&id=invalid").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://open?team=").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://open?team=T1&team=T2").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://file?team=T1&id=F1").valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("msga://oauth/callback?code=abc").valid());
-    // Unknown parameters carry no routing meaning: ignore them rather than
-    // losing a destination we understand. Known ones stay strict below.
-    const auto noisy = mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP"
-        "&extra=1&tracking=%ZZ&flag"
-        "&desktop_deeplink_signal_request=s1&desktop_deeplink_signal_request=s2"
-    );
-    REQUIRE(noisy.valid());
-    CHECK_STR(noisy.id, "C0A4GKEUGGP");
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&host=evil.example"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&host=slack.com&host=slack.com"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&message=%ZZ"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://channel?team=T123ABC456&id=C0A4GKEUGGP&message="
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink(
-        "slack://open?team=T123ABC456&id=C0A4GKEUGGP"
-    ).valid());
-    CHECK_FALSE(mrkdwn::parseNativeLink("slack://channel?team=T1&id=C1&").valid());
-
-    CHECK_FALSE(mrkdwn::parseNativeLink("https://slack.com").valid());
 }

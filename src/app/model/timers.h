@@ -5,7 +5,7 @@
 
 #include "plat/plat.h"
 
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <vector>
 
@@ -21,7 +21,7 @@ public:
     OneShotTimers(const OneShotTimers &)            = delete;
     OneShotTimers &operator=(const OneShotTimers &) = delete;
 
-    void   after(int ms, std::function<void()> fn); // ms < 0 is 0
+    void   after(int ms, prim::Fn<void()> fn); // ms < 0 is 0
     void   cancelAll();
     size_t pending() const { return _ids.size(); }
 
@@ -34,7 +34,7 @@ private:
 // the owner's flag (set false as it goes), or a weak hold on something the
 // owner owns (expired once it went). Calls and flag updates belong to the
 // UI thread; a shared bool is not worker-thread synchronization.
-void postWhileAlive(plat::App &app, std::shared_ptr<bool> alive, std::function<void()> fn);
-void postWhileAlive(plat::App &app, std::weak_ptr<void> alive, std::function<void()> fn);
+void postWhileAlive(plat::App &app, std::shared_ptr<bool> alive, prim::Fn<void()> fn);
+void postWhileAlive(plat::App &app, std::weak_ptr<void> alive, prim::Fn<void()> fn);
 
 } // namespace model

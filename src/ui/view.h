@@ -8,7 +8,7 @@
 #include "ui/theme.h"
 
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +23,7 @@ class View;
 class Window;
 class App;
 class Popup;
+class ScrollArea;
 
 struct SizeF {
     float w = 0, h = 0;
@@ -400,6 +401,8 @@ protected:
         HoverRepaint   = 1u << 13,
         Ticking        = 1u << 14,
         WatchesHide    = 1u << 15,
+        ScrollKeys     = 1u << 16,
+        TextEditor     = 1u << 17,
         UserFlag0      = 1u << 24, // free for subclasses
         UserFlag1      = 1u << 25,
         UserFlag2      = 1u << 26,
@@ -469,16 +472,16 @@ public:
     // ── Shortcuts ───────────────────────────────────────────────────────────
     // Fires on an unhandled KeyDown with exactly these modifiers. kPrimary
     // means Cmd on macOS and Ctrl elsewhere. Returns an id for removeShortcut.
-    static constexpr uint32_t kPrimary = 1u << 16;
-    int                       addShortcut(plat::Key key, uint32_t mods, std::function<void()> fn);
-    void                      removeShortcut(int id);
+    static constexpr uint32_t     kPrimary = 1u << 16;
+    int                           addShortcut(plat::Key key, uint32_t mods, prim::Fn<void()> fn);
+    void                          removeShortcut(int id);
     // Sees every KeyDown before the focused view does (an app-wide key
     // filter): return true to consume it.
-    std::function<bool(const Event &)>       keyFilter;
+    prim::Fn<bool(const Event &)> keyFilter;
     // Sees every PointerDown/PointerUp, Scroll and touchpad gesture before
     // any view does (app-wide back/forward from side buttons and swipes):
     // return true to consume it.
-    std::function<bool(const plat::Event &)> inputFilter;
+    prim::Fn<bool(const plat::Event &)> inputFilter;
 
     // ── Popups ──────────────────────────────────────────────────────────────
     // Shows p in the overlay layer, positioned by its anchor (Popup::setAnchor).
@@ -489,7 +492,7 @@ public:
     void         closeAllPopups();
     Popup       *topPopup() const;
     // The topmost popup `accept` says yes to (null when none).
-    Popup       *topPopup(const std::function<bool(const Popup &)> &accept) const;
+    Popup       *topPopup(prim::FnRef<bool(const Popup &)> accept) const;
     // The tooltip currently shown (null when none).
     const Popup *tooltip() const { return _tooltip; }
     // The hovered view's tooltip changed (a different link under the
@@ -538,8 +541,8 @@ public:
 #endif
 
     // Callbacks. onCloseRequested defaults to App::quit() when unset.
-    std::function<void()>                    onCloseRequested;
-    std::function<void(const plat::Event &)> onEvent; // StateChanged, Moved, FocusIn/Out, …
+    prim::Fn<void()>                    onCloseRequested;
+    prim::Fn<void(const plat::Event &)> onEvent; // StateChanged, Moved, FocusIn/Out, …
 
     // Diagnostics (tests, perf numbers).
     struct Stats {
@@ -567,10 +570,10 @@ public:
 private:
     friend class View;
     struct Shortcut {
-        int                   id;
-        plat::Key             key;
-        uint32_t              mods;
-        std::function<void()> fn;
+        int              id;
+        plat::Key        key;
+        uint32_t         mods;
+        prim::Fn<void()> fn;
     };
     struct Blit {
         RectF rect;
@@ -605,8 +608,9 @@ private:
     float                              _scale = 1;
     View                              *_focus = nullptr, *_capture = nullptr, *_dropView = nullptr;
     View                              *_scrollLatch = nullptr, *_handled = nullptr;
-    std::vector<View *>                _hoverChain; // leaf first
-    std::vector<View *>                _hoverNext;  // updateHover's scratch
+    ScrollArea                        *_scrollKeys = nullptr; // wheel destination while editing
+    std::vector<View *>                _hoverChain;           // leaf first
+    std::vector<View *>                _hoverNext;            // updateHover's scratch
     std::vector<View *>                _ticking, _tickScratch;
     std::vector<View *>                _hideWatchers; // watchAncestorHide()
     std::vector<View *>                _focusStack;   // focus to restore per popup
@@ -663,7 +667,7 @@ public:
     void       quit() { _plat->quit(); }
     void       pump(int timeoutMs) { _plat->pump(timeoutMs); }
 
-    plat::TimerId addTimer(int ms, bool repeat, std::function<void()> fn);
+    plat::TimerId addTimer(int ms, bool repeat, prim::Fn<void()> fn);
     void          cancelTimer(plat::TimerId id);
     double        nowMs() const; // monotonic
 
@@ -681,7 +685,7 @@ public:
 
     // App-level plat events (tray, notifications, OpenUrls, …). Unset, a
     // QuitRequested quits.
-    std::function<void(const plat::Event &)> onEvent;
+    prim::Fn<void(const plat::Event &)> onEvent;
 
     // Internal.
     void addWindow(Window *w);

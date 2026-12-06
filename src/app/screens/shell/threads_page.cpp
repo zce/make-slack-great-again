@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include "prim/fn.h"
 
 using namespace ui;
 using i18n::arg;
@@ -198,7 +199,7 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
 
     _body = cardBody(this);
     auto *rootRow = _body->add<MessageRow>(ctx, page._avatars, _item.conv, _item.root);
-    rootRow->onClick = [this] { openThread(); };
+    rootRow->onClick = [this] { openThread(_item.root.ts); };
     rootRow->onAction = [this](Ts ts, int action, PointF at) { messageAction(ts, action, at); };
     // "Show N more replies": the rest lives in the thread panel.
     const int hidden = int(_item.root.replyCount) - int(_item.latestReplies.size());
@@ -237,7 +238,7 @@ void ThreadsPage::Card::rebuildReplies() {
     _replies->clearChildren();
     for (const model::Message &m : _item.latestReplies) {
         auto *row = _replies->add<MessageRow>(_page._ctx, _page._avatars, _item.conv, m);
-        row->onClick = [this] { openThread(); };
+        row->onClick = [this, ts = m.ts] { openThread(ts); };
         row->onAction = [this](Ts ts, int action, PointF at) { messageAction(ts, action, at); };
     }
 }
@@ -323,7 +324,7 @@ void ThreadsPage::Card::messageAction(Ts ts, int action, ui::PointF at) {
             }
         );
     } else if (action == kOpen) {
-        openThread();
+        openThread(ts);
     } else if (action == kCopyLink) {
         ctx.app.platform().setClipboardText(
             ctx.store().permalink(conv, ts, ts == _item.root.ts ? 0 : _item.root.ts)
@@ -344,10 +345,10 @@ void ThreadsPage::Card::markRead() {
     _newPill->setVisible(false);
 }
 
-void ThreadsPage::Card::openThread() {
+void ThreadsPage::Card::openThread(Ts message) {
     markRead();
     if (_page.onOpenThread)
-        _page.onOpenThread(_item.conv, _item.root.ts);
+        _page.onOpenThread(_item.conv, _item.root.ts, message);
 }
 
 // A real thread composer, made on first use (one per card up front would be
@@ -434,12 +435,11 @@ void ThreadsPage::Card::onChange(const model::Change &ch) {
 // ── Page ────────────────────────────────────────────────────────────────────
 
 ThreadsPage::ThreadsPage(
-    screens::Context               &ctx,
-    Avatars                        &avatars,
-    DraftStash                     &drafts,
-    std::function<void(Composer &)> setup
+    screens::Context &ctx, Avatars &avatars, DraftStash &drafts, prim::Fn<void(Composer &)> setup
 )
     : OverviewPage(ctx, avatars, tr("Threads")), _drafts(drafts), _setupComposer(std::move(setup)) {
+    // A card's reply box keeps its caret when one of its buttons is pressed.
+    _scroll->setClickFocus(false);
     _more = _scroll->content()->add<Button>(
         tr("Show more threads"), Button::Kind::Secondary, Button::Form::Small
     );
@@ -450,7 +450,9 @@ ThreadsPage::ThreadsPage(
 }
 
 void ThreadsPage::onChange(const model::Change &ch) {
-    if (!ch.thread || ch.conv == model::kNoConv)
+    // Hidden, nobody sees the cards, and showing the page again (open())
+    // loads the list anew.
+    if (!visible() || !ch.thread || ch.conv == model::kNoConv)
         return;
     for (Card *c : _cards)
         if (c->conv() == ch.conv && c->root() == ch.thread) {

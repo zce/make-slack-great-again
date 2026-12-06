@@ -107,39 +107,33 @@ std::string messagePermalink(const MessageRef &ref);
 // permalink behind it (an agent session's thread has none).
 std::string threadLink(std::string_view conv, std::string_view rootTs);
 MessageRef  parseThreadLink(std::string_view url);
-// External URL handler: msga://<team>.slack.com/archives/... or msga://thread/<conv>/<root>.
-// OAuth callbacks and unknown/unsafe hosts are not message links.
-MessageRef  parseAppLink(std::string_view url);
 
-// Slack's native deep links, including message/thread targets passed by its
-// browser launcher; also accepted under msga://.
-// App/file actions require UI that MSGA does not currently provide.
-enum class NativeLinkKind { Invalid, Open, Channel, User };
-struct NativeLink {
-    NativeLinkKind kind = NativeLinkKind::Invalid;
-    std::string team, id, messageTs, threadTs;
-    bool valid() const { return kind != NativeLinkKind::Invalid; }
-};
-NativeLink parseNativeLink(std::string_view url);
 
 // ── Layout view ─────────────────────────────────────────────────────────────
 enum class BlockKind : uint8_t {
     Paragraph, // one or more lines ('\n' inside is a hard line break)
     Code,      // a ``` block: monospace, own background, no wrapping of marks
-    ListItem,  // a line starting with "• ", "◦ ", "- " or "1. " / "1) "
+    ListItem,  // a line starting with "• ", "◦ ", "▪ ", "- " or "1. " / "1) "
+               // (nested: also "a. ", "ii. "), after any leading spaces
 };
 
 struct Block {
     BlockKind kind    = BlockKind::Paragraph;
-    bool      quoted  = false;    // inside a "> " quote (draw the bar)
-    uint8_t   indent  = 0;        // ListItem: nesting from leading spaces (0-3)
-    uint16_t  ordinal = 0;        // ListItem: 1.. for "1. ", 0 for bullets
+    bool      quoted  = false; // inside a "> " quote (draw the bar)
+    // ListItem: nesting level (0-7), the rank of the line's leading spaces
+    // among those of its run of list lines ("    ◦ b" under "• a" is 1,
+    // whether nested by 2, 3 or 4 spaces).
+    uint8_t   indent  = 0;
+    uint16_t  ordinal = 0;        // ListItem: 1.. for "1. " ("b. " / "ii. " = 2), 0 for bullets
     uint32_t  start = 0, end = 0; // byte range in Rich::text (trailing '\n' excluded)
     // ListItem: end of the marker ("  2. "); the UI hangs the text after it.
     uint32_t  markerEnd = 0;
 };
 
 std::vector<Block> blocks(const Rich &r);
+// The marker a ListItem draws, by level as the official client draws it:
+// bullets "•" "◦" "▪", numbers "1." "a." "i.", then round again.
+std::string        listMarkerText(const Block &b);
 
 enum Style : uint16_t {
     StyleBold      = 1,

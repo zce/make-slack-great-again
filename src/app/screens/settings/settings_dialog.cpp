@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 using namespace ui;
 using i18n::tr;
@@ -96,9 +97,9 @@ bool shell::Settings::*const kAppearanceBools[] = {
     &shell::Settings::animateEmoji,
     &shell::Settings::animateMedia,
 };
+// (The font size is not among them: it applies at once, like the menu bar's
+// View → Font size.)
 int shell::Settings::*const kAppearanceInts[] = {
-    &shell::Settings::fontSize,
-    &shell::Settings::fontPercent,
     &shell::Settings::relevantDays,
     &shell::Settings::names,
     &shell::Settings::quickReactions,
@@ -108,6 +109,9 @@ bool shell::Settings::*const kNotifyBools[] = {
     &shell::Settings::notifyHuddles,
     &shell::Settings::boldMentionsOnly,
     &shell::Settings::notifySound,
+    &shell::Settings::notifyPopups,
+    &shell::Settings::notifyOnceUntilRead,
+    &shell::Settings::notifyKeepInPlace,
 };
 
 // Language names stay in their own language, readable whatever the UI is.
@@ -274,6 +278,7 @@ SettingsDialog::SettingsDialog(screens::Context &ctx, shell::Settings &s, Hooks 
     panel->style().column();
 
     auto *head = panel->add<DialogHeader>();
+    _head      = head;
     head->style().row().height(kHeadH).padding(16, 0, 11, 1).items(Align::Center).noShrink();
     head->add<Label>(tr("Settings"), Font::DialogTitle, C::FormText)->style().flex(1);
     auto *close = head->add<IconButton>(gfx::Icon::X, tr("Close"));
@@ -292,6 +297,7 @@ SettingsDialog::SettingsDialog(screens::Context &ctx, shell::Settings &s, Hooks 
     _sections->style().width(kListW).padding(0, 8, 0, 8).noShrink();
     _sections->onChange = [this](int i) { showPage(Page(i)); };
     _scroll             = bodyRow->add<PageScroll>();
+    _scroll->setClickFocus(true);
     _scroll->style().flex(1);
     _content = _scroll->content();
     _content->style().padding(24, 16, 24, 16).spacing(16);
@@ -311,6 +317,15 @@ void SettingsDialog::stopPageActivity() {
         _updListener = 0;
     }
 #endif
+}
+
+void SettingsDialog::fillWindow() {
+    setFillsWindow(true);
+    _head->setVisible(false);
+}
+
+ui::SizeF SettingsDialog::panelSize() {
+    return {kPanelW, kPanelH};
 }
 
 SettingsDialog::~SettingsDialog() {
@@ -339,6 +354,16 @@ void SettingsDialog::showPage(Page p) {
 
 View *SettingsDialog::find(std::string_view name) const {
     return findIn(_content, name);
+}
+
+void SettingsDialog::fontSizeChanged() {
+    _draft.fontSize    = _s.fontSize;
+    _draft.fontPercent = _s.fontPercent;
+    if (!_p || !_p->fontSizes) // not on Appearance
+        return;
+    _p->fontSizes->setSelected(_s.fontSize);
+    _p->fontPct->setValue(_s.fontPercent);
+    _p->fontCustom->setVisible(_s.fontSize == 3);
 }
 
 void SettingsDialog::changed() {
@@ -513,9 +538,20 @@ void SettingsDialog::buildAppearance() {
         custom->style().padding(24, 0, 0, 0); // under its radio
         auto *pct = custom->add<SpinBox>(d.fontPercent, 50, 200, "%");
         pct->style().width(90);
-        pct->onChange = [this](int v) { _draft.fontPercent = v; };
+        // Applied at once (no Save), like the menu bar's View → Font size.
+        pct->onChange = [this](int v) {
+            _draft.fontPercent = _s.fontPercent = v;
+            changed();
+        };
         custom->setVisible(d.fontSize == 3);
-        andThen(sizes, [custom](int i) { custom->setVisible(i == 3); });
+        andThen(sizes, [this, custom](int i) {
+            custom->setVisible(i == 3);
+            _s.fontSize = i;
+            changed();
+        });
+        _p->fontSizes  = sizes;
+        _p->fontPct    = pct;
+        _p->fontCustom = custom;
     }
 
     heading(_content, tr("Language"));
@@ -904,7 +940,6 @@ void SettingsDialog::saveAppearance() {
     _s.quickReactionNames = _draft.quickReactionNames;
     if (_p && _p->smileys)
         _s.smileyMap = smileyMapText(_p->smileys->text());
-    _ctx.app.setUserTextScale(_s.fontScale());
     changed();
     close();
 }
@@ -1150,6 +1185,9 @@ void SettingsDialog::buildNotifications() {
     );
     _p->notifyHuddles =
         check(_content, tr("Notify me when a huddle starts"), &d.notifyHuddles, true);
+    _p->notifyOnce = check(
+        _content, tr("Notify once per conversation until it's read"), &d.notifyOnceUntilRead, true
+    );
     // Shapes the conversation list, not alerts: independent of the master switch.
     check(
         _content,
@@ -1157,6 +1195,22 @@ void SettingsDialog::buildNotifications() {
         &d.boldMentionsOnly,
         true
     );
+    _p->notifyPopups = check(_content, tr("Show notification pop-ups"), &d.notifyPopups, true);
+    // Wayland only: activate() recreates the toplevel to recover a minimised
+    // window, and the compositor opens that "new" window on the current
+    // workspace, so a click drags msga over (Window::activateInPlace).
+    if (std::strcmp(_ctx.app.platform().backendName(), "wayland") == 0) {
+        _p->notifyInPlace = check(
+            _content,
+            tr("Keep the window in place when a notification is clicked"),
+            &d.notifyKeepInPlace,
+            true
+        );
+        caption(
+            _content,
+            tr("Switch to msga on its own workspace instead of moving it to the current one.")
+        );
+    }
     _p->notifySound = check(_content, tr("Play a sound for notifications"), &d.notifySound, true);
 
     // The sound chooser: the bundled chime, then the OS's own sounds (listed
@@ -1235,6 +1289,7 @@ void SettingsDialog::buildNotifications() {
 
     andThen(master, [this](bool) { syncNotifyEnabled(); });
     andThen(_p->notifySound, [this](bool) { syncNotifyEnabled(); });
+    andThen(_p->notifyPopups, [this](bool) { syncNotifyEnabled(); });
     syncNotifyEnabled();
     saveButton(&SettingsDialog::saveNotifications);
 }
@@ -1243,10 +1298,15 @@ void SettingsDialog::syncNotifyEnabled() {
     const bool on = _draft.notifications;
     _p->notifyLevel->setEnabled(on);
     _p->notifyHuddles->setEnabled(on);
+    _p->notifyOnce->setEnabled(on);
+    _p->notifyPopups->setEnabled(on);
+    if (_p->notifyInPlace)
+        _p->notifyInPlace->setEnabled(on && _draft.notifyPopups);
     _p->notifySound->setEnabled(on);
     _p->soundRow->setEnabled(on && _draft.notifySound);
-    _p->sample->setEnabled(on);
-    _p->sampleTest->setEnabled(on);
+    // The samples are pop-ups: nothing to try with those off.
+    _p->sample->setEnabled(on && _draft.notifyPopups);
+    _p->sampleTest->setEnabled(on && _draft.notifyPopups);
 }
 
 void SettingsDialog::saveNotifications() {

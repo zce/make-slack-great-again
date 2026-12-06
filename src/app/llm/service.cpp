@@ -3,6 +3,7 @@
 
 #include "base/i18n.h"
 #include "plat/plat.h"
+#include "prim/fn.h"
 
 namespace llm {
 
@@ -28,7 +29,7 @@ const Provider *Service::active() const {
     return _standInAnswer ? &_standIn : nullptr;
 }
 
-void Service::setStandIn(Provider p, std::function<std::string(std::string_view)> answer) {
+void Service::setStandIn(Provider p, prim::Fn<std::string(std::string_view)> answer) {
     _standInAnswer = std::move(answer);
     _standIn       = std::move(p);
 }

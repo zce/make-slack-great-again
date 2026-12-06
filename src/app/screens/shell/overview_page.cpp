@@ -52,6 +52,7 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     // begins directly with tabs/filters (Activity) or the scrollable cards.
     (void)title;
     _scroll = add<ScrollView>();
+    _scroll->setClickFocus(true); // a click or the wheel, and its keys scroll it
     _scroll->style().flex(1);
     View *content = _scroll->content();
     content->style().padding(24).spacing(24);
@@ -115,9 +116,8 @@ void OverviewPage::setRefreshing(bool loading) {
 
 // ── Card parts ──────────────────────────────────────────────────────────────
 
-View *cardHeader(
-    View *parent, const model::Store &st, model::ConvRef conv, std::function<void()> onOpen
-) {
+View *
+cardHeader(View *parent, const model::Store &st, model::ConvRef conv, prim::Fn<void()> onOpen) {
     auto *row = parent->add<View>();
     row->style().row().spacing(4).items(Align::Center);
     row->add<IconView>(convIcon(st.conversation(conv)), 15, C::Text);

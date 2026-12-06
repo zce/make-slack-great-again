@@ -6,7 +6,8 @@
 // DMs); then the team's users, statuses and custom emoji, and the WebSocket.
 // Events (posted, edited, deleted, reactions, typing, statuses, channels
 // read elsewhere…) arrive over the socket; while it is down a poll every
-// 30 s keeps the counts and the open conversation fresh, and every
+// 30 s (2 min while the window is hidden) keeps the counts and the open
+// conversation fresh, and every
 // reconnect resyncs both.
 //
 // Ids: Mattermost names a post by a random id and gives it a millisecond
@@ -25,6 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "prim/fn.h"
 
 namespace plat {
 class App;
@@ -37,18 +39,29 @@ public:
     Backend(model::Store &store, plat::App &app, net::Client &client, Credentials creds);
     ~Backend() override; // cancels everything; no callback runs afterwards
 
-    const Credentials                            &credentials() const { return _creds; }
+    const Credentials                       &credentials() const { return _creds; }
     // Fired (UI thread) when a later call finds the token dead.
-    std::function<void(const std::string &error)> onAuthLost;
+    prim::Fn<void(const std::string &error)> onAuthLost;
     // A URL of this server, which needs this workspace's token.
-    bool                                          ownsUrl(std::string_view url) const;
-    void                                          addAuthHeader(std::vector<net::Header> &h) const;
+    bool                                     ownsUrl(std::string_view url) const;
+    void                                     addAuthHeader(std::vector<net::Header> &h) const;
 
     void         connect(Done done) override;
     void         loadHistory(model::ConvRef conv, model::Ts before, Done done) override;
     void         loadThread(model::ConvRef conv, model::Ts root, Done done) override;
     void         setActiveConversation(model::ConvRef conv, model::Ts thread) override;
     Capabilities capabilities() const override;
+    Service      service() const override { return Service::Mattermost; }
+
+    // Collapsed threads: the sidebar's Threads page and entry, read marks
+    // and following, all kept by the server per team.
+    void loadThreadsView(std::string cursor, ThreadsViewDone done) override;
+    void markThreadRead(model::ConvRef conv, model::Ts root, model::Ts ts) override;
+    bool canMarkThreadUnread(model::ConvRef conv, model::Ts root) const override;
+    void markThreadUnread(model::ConvRef conv, model::Ts root, model::Ts ts) override;
+    bool threadFollowed(model::ConvRef conv, model::Ts root) const override;
+    bool canFollowThread(model::ConvRef conv, model::Ts root) const override;
+    void setThreadFollowed(model::ConvRef conv, model::Ts root, bool follow) override;
 
     void send(model::ConvRef conv, std::string text, model::Ts threadTs, Done done) override;
     void sendWithFiles(
@@ -76,30 +89,52 @@ public:
     void setMuted(model::ConvRef conv, bool muted) override;
     void setNotifyLevel(model::ConvRef conv, model::NotifyLevel level) override;
     void leave(model::ConvRef conv) override;
-    void openDm(model::UserRef user, std::function<void(model::ConvRef)> done) override;
+    void openDm(model::UserRef user, prim::Fn<void(model::ConvRef)> done) override;
     void openDmGroup(
-        const std::vector<model::UserRef> &users, std::function<void(model::ConvRef)> done
+        const std::vector<model::UserRef> &users, prim::Fn<void(model::ConvRef)> done
     ) override;
-    void setPinned(model::ConvRef conv, model::Ts ts, bool pinned) override;
-    void deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) override;
-    void downloadFile(const std::string &url, std::string toPath, Done done) override;
-    void joinChannel(model::ConvRef conv, ConvDone done) override;
-    void createChannel(std::string name, bool isPrivate, ConvDone done) override;
-    void loadChannelDirectory() override;
-    void userTyping(model::ConvRef conv, model::Ts threadTs) override;
-    void setPresence(bool away, Done done) override;
-    void setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
-    void loadMembers(model::ConvRef conv, MembersDone done) override;
-    void searchPage(std::string query, std::string cursor, SearchPageDone done) override;
-    void loadMessage(model::ConvRef conv, model::Ts ts, MessageDone done) override;
-    void resolveUser(model::UserRef u) override;
-    void requestPresence(model::UserRef u) override;
-    void setWindowVisible(bool visible) override { _visible = visible; }
+    void         setPinned(model::ConvRef conv, model::Ts ts, bool pinned) override;
+    void         deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) override;
+    void         downloadFile(const std::string &url, std::string toPath, Done done) override;
+    void         joinChannel(model::ConvRef conv, ConvDone done) override;
+    void         createChannel(std::string name, bool isPrivate, ConvDone done) override;
+    void         loadChannelDirectory() override;
+    void         userTyping(model::ConvRef conv, model::Ts threadTs) override;
+    void         setPresence(bool away, Done done) override;
+    void         setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
+    void         loadMembers(model::ConvRef conv, MembersDone done) override;
+    void         searchPage(std::string query, std::string cursor, SearchPageDone done) override;
+    void         loadMessage(model::ConvRef conv, model::Ts ts, MessageDone done) override;
+    void         resolveUser(model::UserRef u) override;
+    void         requestPresence(model::UserRef u) override;
+    // Hidden: the poll that stands in for a dropped socket slows down.
+    void         setWindowVisible(bool visible) override;
+    // My own status (users/me/status): the footer's dot and presence toggle.
+    SelfPresence selfPresence() const override;
+    void         noteUserActivity() override;
+    // The server's slash commands (commands/autocomplete), run by the
+    // server (commands/execute); its answers only to me show in the chat.
+    std::vector<Command> commands(model::ConvRef conv) override;
+    uint64_t             commandsRevision(model::ConvRef conv) override;
+    LocalResult          runLocalCommand(
+        model::ConvRef conv, model::Ts thread, const std::string &name, const std::string &args
+    ) override;
 
     // The conversation open when the workspace was last shown (kNoConv:
     // none, or not listed yet): kept across restarts in
     // <cacheDir>/mattermost/<team>.last.
     model::ConvRef lastConversation() const;
+
+    // Opens this team's disk cache (app/cache/workspace_cache.h: the
+    // accounts controller does at activation) and fills the empty Store
+    // from it at once: channels, users, emoji. Messages are not kept.
+    // Before connect(), whose answers then merge in; a user or emoji list
+    // under a day old stands in (no /users, no /emoji at that boot). True
+    // if a snapshot was there.
+    bool openCache(std::string dir);
+    // Writes what is pending (keep) or drops it, and stops writing: before
+    // the Store is cleared (switch, sign-out) or the cache wiped.
+    void closeCache(bool keep);
 
     struct Impl; // backend.cpp
 

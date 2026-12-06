@@ -18,7 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include "prim/fn.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -95,13 +95,13 @@ public:
         std::string message;
         int         percent = 0;
     };
-    using Listener = std::function<void(const Event &)>;
+    using Listener = prim::Fn<void(const Event &)>;
     int  listen(Listener fn); // an id for unlisten
     void unlisten(int id);
     std::size_t listenerCountForTesting() const { return _listeners.size(); } // tests
 
     // A manifest was read (the "Last checked" time, epoch secs): persist it.
-    std::function<void(int64_t when)> onChecked;
+    prim::Fn<void(int64_t when)> onChecked;
 
     // Tests: where the update goes instead of the running binary / Downloads,
     // and the manifest / asset URLs instead of msga.app's.

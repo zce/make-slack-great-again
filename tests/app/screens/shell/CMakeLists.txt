@@ -17,6 +17,13 @@ msga_add_test(pages_tests COMMAND msga_app_tests test_pages TZ
 msga_add_test(shell_ui_tests COMMAND msga_app_tests test_shell_ui TZ
     HOME ${CMAKE_CURRENT_BINARY_DIR}/test-home-shell-ui LABELS shell COST 5.9)
 
+# Accounts owns app-lifetime workers. Exercise its startup in a fresh process.
+if(NOT WIN32 AND TARGET msga_screens_messages)
+    target_sources(msga_app_tests PRIVATE test_workspace_loading.cpp)
+    msga_add_test(workspace_loading_tests COMMAND msga_app_tests test_workspace_loading
+        HOME ${CMAKE_CURRENT_BINARY_DIR}/test-home-loading LABELS shell)
+endif()
+
 # sidebar_model.h's free functions: a bare model::Store, no plat/widget tree.
 target_sources(msga_app_tests PRIVATE test_sidebar_model.cpp)
 msga_add_test(sidebar_model_tests COMMAND msga_app_tests test_sidebar_model LABELS shell)

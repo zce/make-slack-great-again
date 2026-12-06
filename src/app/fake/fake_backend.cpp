@@ -26,7 +26,7 @@ void FakeBackend::setFixture(std::string path, int64_t nowSecs) {
     _now  = nowSecs;
 }
 
-void FakeBackend::later(int ms, std::function<void()> fn) {
+void FakeBackend::later(int ms, prim::Fn<void()> fn) {
     _timers.after(ms, std::move(fn));
 }
 
@@ -408,7 +408,7 @@ void FakeBackend::leave(ConvRef conv) {
     setConvFlag(conv, ConvFlag::Member, 0);
 }
 
-void FakeBackend::openDm(model::UserRef user, std::function<void(ConvRef)> done) {
+void FakeBackend::openDm(model::UserRef user, prim::Fn<void(ConvRef)> done) {
     later(kReadLatencyMs, [this, user, done = std::move(done)] {
         ConvRef found = model::kNoConv;
         if (user < _store.userCount()) {
@@ -436,7 +436,7 @@ void FakeBackend::openDm(model::UserRef user, std::function<void(ConvRef)> done)
 }
 
 void FakeBackend::openDmGroup(
-    const std::vector<model::UserRef> &users, std::function<void(ConvRef)> done
+    const std::vector<model::UserRef> &users, prim::Fn<void(ConvRef)> done
 ) {
     std::vector<model::UserRef> members;
     for (model::UserRef u : users)
@@ -568,7 +568,7 @@ void FakeBackend::loadBookmarks(ConvRef conv, BookmarksDone done) {
 }
 
 void FakeBackend::lookUpWorkflow(
-    const std::string &trigger, std::function<void(model::WorkflowLink)> done
+    const std::string &trigger, prim::Fn<void(model::WorkflowLink)> done
 ) {
     const Workflow     *w = _fx.workflow(trigger);
     model::WorkflowLink l = w ? w->link : model::WorkflowLink{trigger, {}, {}};
@@ -602,9 +602,7 @@ void FakeBackend::startWorkflow(ConvRef conv, const std::string &trigger, FormDo
 }
 
 void FakeBackend::submitForm(
-    const model::Form              &form,
-    std::vector<model::FormAnswer>  answers,
-    std::function<void(FormResult)> done
+    const model::Form &form, std::vector<model::FormAnswer> answers, prim::Fn<void(FormResult)> done
 ) {
     ConvRef     conv = model::kNoConv;
     std::string by;
@@ -692,7 +690,7 @@ int64_t FakeBackend::nowSecs() const {
     return _now ? _now : Backend::nowSecs();
 }
 
-void FakeBackend::loadMyProfile(std::function<void(MyProfile)> done) {
+void FakeBackend::loadMyProfile(prim::Fn<void(MyProfile)> done) {
     later(kReadLatencyMs, [this, done = std::move(done)] {
         const model::User &me = _store.user(_store.me);
         if (done)
@@ -732,7 +730,7 @@ void FakeBackend::setPhoto(std::string path, Done done) {
     });
 }
 
-void FakeBackend::searchGifs(std::string, std::function<void(std::vector<Gif>)> done) {
+void FakeBackend::searchGifs(std::string, prim::Fn<void(std::vector<Gif>)> done) {
     std::vector<Gif>            gifs;
     std::vector<file::DirEntry> entries;
     const std::string           dir = _fx.gifDir;

@@ -1494,6 +1494,7 @@ TEST("slack write: a Slack file download carries the token and d cookie") {
     std::string got;
     REQUIRE(file::readAll(to, &got));
     REQUIRE(got.size() == 1024);
+    CHECK_FALSE(file::exists(to + ".part")); // streamed there, then renamed
     for (size_t i = 0; i < got.size(); ++i)
         if (uint8_t(got[i]) != i % 256) {
             CHECK(false);
@@ -1514,6 +1515,7 @@ TEST("slack write: a Slack file download carries the token and d cookie") {
     CHECK_FALSE(miss.ok);
     CHECK_STR(miss.err, "http 404");
     CHECK_FALSE(file::exists(none));
+    CHECK_FALSE(file::exists(none + ".part"));
     // The backend gone before the answer: done still runs (the caller's
     // background job ends), as a failure.
     Result gone;
