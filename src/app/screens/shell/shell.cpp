@@ -2963,7 +2963,7 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                     showError(tr("This Slack file has no shareable link."));
                     return;
                 }
-                _forward = showSlackFileShareDialog(
+                auto *share = showSlackFileShareDialog(
                     _ctx,
                     _win,
                     file.name,
@@ -2984,6 +2984,12 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                             _ctx.backend().openDm(user, std::move(send));
                     }
                 );
+                // A workspace can go while it is open: forget it when it closes.
+                _forward        = share;
+                share->onClosed = [this, share] {
+                    if (_forward == share)
+                        _forward = nullptr;
+                };
                 return;
             }
 #ifdef MSGA_HAVE_MESSAGES

@@ -144,6 +144,10 @@ private:
     bool                                  _networkOffline = false;
     std::vector<std::string>              _pending; // not started yet (startNext)
     uint64_t                              _serial = 0, _staggerTimer = 0;
+    // Deferred (next loop turn) owners: kept here too, so Accounts' own end
+    // releases them while the client they use is still alive.
+    std::shared_ptr<std::vector<std::shared_ptr<void>>> _dying =
+        std::make_shared<std::vector<std::shared_ptr<void>>>();
     std::unique_ptr<slack::OAuthFlow>     _oauth;
     std::unique_ptr<slack::TokenDeriver>  _remint;
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends

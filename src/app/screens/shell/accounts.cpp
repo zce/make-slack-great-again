@@ -74,13 +74,21 @@ std::string iconCachePath(plat::App &app, const std::string &url) {
 }
 
 // Destroyed on the next loop turn: these are often dropped from inside one
-// of their own callbacks.
+// of their own callbacks. `held` keeps them until then, and Accounts' own end
+// drops it (before the client these backends hold a reference to goes).
 template <class T>
-void releaseLater(plat::App &app, std::unique_ptr<T> &p) {
+void releaseLater(
+    plat::App                                                 &app,
+    std::unique_ptr<T>                                        &p,
+    const std::shared_ptr<std::vector<std::shared_ptr<void>>> &held
+) {
     if (!p)
         return;
-    std::shared_ptr<T> dying(std::move(p));
-    app.post([dying] {});
+    held->emplace_back(std::shared_ptr<T>(std::move(p)));
+    app.post([keep = std::weak_ptr<std::vector<std::shared_ptr<void>>>(held)] {
+        if (auto v = keep.lock())
+            v->clear();
+    });
 }
 
 // Legacy Claude and unknown records may still exist in the workspace store.
@@ -150,6 +158,7 @@ Accounts::~Accounts() {
     if (_migration && _migration->req)
         _client.cancel(_migration->req);
     _running.clear();
+    _dying->clear(); // before the client these deferred backends hold
 }
 
 void Accounts::start() {
@@ -304,7 +313,7 @@ void Accounts::addSessionWorkspaces(std::vector<slack::Credentials> creds) {
                 _store.save(std::move(rec));
                 restart(key);
             }
-            releaseLater(_ctx.app.platform(), _remint);
+            releaseLater(_ctx.app.platform(), _remint, _dying);
             activate(first);
         }
     );
@@ -314,10 +323,10 @@ void Accounts::loginWithAppKeys() {
     const slack::AppConfig cfg = slack::appConfig(
         _settings.slackClientId, _settings.slackClientSecret, _settings.slackAppToken
     );
-    releaseLater(_ctx.app.platform(), _oauth);
+    releaseLater(_ctx.app.platform(), _oauth, _dying);
     _oauth = std::make_unique<slack::OAuthFlow>(_ctx.app.platform(), _client, cfg);
     _oauth->start([this](slack::Credentials c, std::string error) {
-        releaseLater(_ctx.app.platform(), _oauth);
+        releaseLater(_ctx.app.platform(), _oauth, _dying);
         if (!error.empty()) {
             // A user's cancel is not an error.
             if (error != "cancelled")
@@ -548,7 +557,7 @@ void Accounts::drop(Running *r, bool keepCache) {
         if (it->get() == r) {
             std::unique_ptr<Running> dying = std::move(*it);
             _running.erase(it);
-            releaseLater(pa, dying); // often from inside one of its own callbacks
+            releaseLater(pa, dying, _dying); // often from inside one of its own callbacks
             return;
         }
 }
@@ -841,7 +850,7 @@ void Accounts::migrateNext() {
             m.cookie,
             std::move(m.resolved),
             [this](std::vector<slack::Credentials> valid, std::string error) {
-                releaseLater(_ctx.app.platform(), _remint);
+                releaseLater(_ctx.app.platform(), _remint, _dying);
                 migrateDone(std::move(valid), error);
             }
         );
