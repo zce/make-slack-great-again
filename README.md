@@ -163,7 +163,7 @@ ALL_PROXY=http://127.0.0.1:7890 msga
 
 When started from a desktop launcher, MSGA inherits the desktop session's environment, which may differ from a terminal shell's environment. Environment variables are read per request; GNOME GSettings is read once per process, so restart MSGA after changing GNOME proxy settings. Automatic PAC/WPAD and proxy authentication are not implemented. Other platforms retain their native OS network proxy handling.
 
-Slack message and thread permalinks open in their signed-in workspace. Use **Settings → System → Open slack:// links in msga** on Linux or Windows to register msga as a handler. The macOS app bundle and Flatpak advertise the handler to the desktop.
+Slack message and thread permalinks open in their signed-in workspace. Use **Settings → General → Open slack:// links in msga** on Linux or Windows to register msga as a handler. The macOS app bundle and Flatpak advertise the handler to the desktop.
 
 ## Coming from slk?
 
