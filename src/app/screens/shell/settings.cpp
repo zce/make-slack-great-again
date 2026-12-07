@@ -76,6 +76,7 @@ const struct {
     {"quickReactions", &Settings::quickReactions, 0, 2},
     {"notifyLevel", &Settings::notifyLevel, 0, 1},
     {"badgeLevel", &Settings::badgeLevel, 0, 1},
+    {"railDotLevel", &Settings::railDotLevel, 0, 1},
     {"cacheLimitMb", &Settings::cacheLimitMb, 50, 10240},
     {"historyProfile", &Settings::historyProfile, 0, 2},
     {"presence", &Settings::presence, 0, 2},

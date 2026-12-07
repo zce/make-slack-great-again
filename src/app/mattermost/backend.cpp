@@ -51,6 +51,9 @@ constexpr int     kUploadTimeoutMs      = 300000;
 constexpr int     kThreadsPageSize      = 10;
 constexpr int     kThreadCardReplies    = 2;
 constexpr int     kThreadsTotalsDelayMs = 500;
+// A view arriving this soon after "Mark unread" here is our own from
+// before it, echoed back.
+constexpr int64_t kUnreadEchoMs         = 5000;
 
 std::string own(json::Value v) {
     return std::string(v.str());
@@ -151,6 +154,8 @@ struct Backend::Impl {
     // Posts: id ↔ Ts (one Ts per id, unique across the workspace).
     std::unordered_map<std::string, Ts>      tsOf;
     std::unordered_map<Ts, std::string>      idOf;
+    // Where each ephemeral post is (its deletion doesn't say).
+    std::unordered_map<std::string, ConvRef> ephemeralConv;
     // Conversations: the URL name (~mentions), by ref; users by username.
     std::unordered_map<ConvRef, std::string> slug;
     std::unordered_map<std::string, UserRef> byName;
@@ -267,6 +272,9 @@ struct Backend::Impl {
     std::vector<TypingMark>              typing;
     std::unordered_map<ConvRef, int64_t> typingSent;
     std::unordered_map<ConvRef, bool>    readPending; // conv → a view to send
+    // conv → when (monotonic ms) it was marked unread here: the server's
+    // echo of a view sent before that must not read it again (viewedElsewhere).
+    std::unordered_map<ConvRef, int64_t> markedUnreadAt;
 
     Impl(Backend &owner, model::Store &st, plat::App &a, net::Client &c)
         : b(owner), store(st), app(a), client(c) {
@@ -520,6 +528,30 @@ struct Backend::Impl {
             for (json::Value f : a["fields"])
                 at.fields.push_back({own(f["title"]), toMrkdwn(f["value"].str(), names)});
             m.extras().attachments.push_back(std::move(at));
+            // Its buttons (interactive message actions), drawn in its card.
+            // Menus aren't: their options can't be shown yet.
+            const int32_t index = int32_t(m.extra->attachments.size());
+            for (json::Value act : a["actions"]) {
+                const std::string_view type = act["type"].str(), id = act["id"].str();
+                // Only ids the server routes: the id goes into the action's
+                // path, so another would reach a different endpoint.
+                if ((!type.empty() && type != "button") || id.empty() ||
+                    id.find_first_not_of(
+                        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+                    ) != id.npos)
+                    continue;
+                model::Button bt;
+                bt.id                        = std::string(id);
+                bt.label                     = own(act["name"]);
+                bt.value                     = own(act["cookie"]); // an ephemeral post's
+                bt.attachment                = index;
+                const std::string_view style = act["style"].str();
+                if (style == "primary" || style == "good" || style == "success")
+                    bt.style = model::Button::Style::Primary;
+                else if (style == "danger")
+                    bt.style = model::Button::Style::Danger;
+                m.extras().buttons.push_back(std::move(bt));
+            }
         }
         const json::Value meta = p["metadata"];
         // Reactions, grouped by emoji in arrival order.
@@ -1125,23 +1157,68 @@ struct Backend::Impl {
         return fallback;
     }
 
-    // What the server says only to me (a command's answer, an "ephemeral"
-    // post): shown in the conversation, kept nowhere (gone after a restart,
-    // as in Mattermost's own apps).
-    void showEphemeral(ConvRef c, Ts thread, std::string_view markdown) {
-        if (c >= store.conversationCount() || str::trim(markdown).empty())
+    // What the server says only to me (a command's answer, a plugin's
+    // prompt): an "ephemeral" post, shown in the conversation and kept
+    // nowhere (gone after a restart, as in Mattermost's own apps). Its id is
+    // kept: a button on it is pressed by it, and the plugin edits or deletes
+    // it by it (post_edited, post_deleted).
+    static bool isEphemeral(json::Value p) { return p["type"].str() == "system_ephemeral"; }
+    void        showEphemeral(json::Value p) {
+        const ConvRef c = convOfPost(p);
+        if (c == kNoConv)
             return;
-        model::Message m;
-        m.ts               = nextLocalTs(c);
-        m.threadTs         = thread;
-        m.text             = toMrkdwn(markdown, names);
-        m.extras().subtype = "bot_message";
-        m.extras().botName = "Mattermost";
-        const bool reply   = m.isReply();
-        const Ts   ts      = m.ts;
+        const std::string id = own(p["id"]);
+        const Ts          ts = knownTs(id);
+        if (ts && store.findMessage(c, ts)) // sent again: as an edit
+            return updateEphemeral(c, ts, p);
+        if (!id.empty()) {
+            if (!ts) {
+                const Ts local = nextLocalTs(c);
+                tsOf.emplace(id, local);
+                idOf.emplace(local, id);
+            }
+            ephemeralConv[id] = c;
+        }
+        model::Message m = ephemeralMessage(p);
+        if (m.ts == 0)
+            m.ts = nextLocalTs(c);
+        if (blank(m))
+            return;
+        const bool reply = m.isReply();
+        const Ts   at    = m.ts;
         store.addMessage(c, std::move(m));
         if (!reply) // seen as it appears: no unread badge for it
-            store.markRead(c, ts);
+            store.markRead(c, at);
+    }
+    // An ephemeral post as a message from the app (or from Mattermost, when
+    // the server says it as me or as no one).
+    model::Message ephemeralMessage(json::Value p) {
+        model::Message         m    = toMessage(p);
+        const std::string_view user = p["user_id"].str();
+        if (user.empty() || user == meId())
+            m.user = model::kNoUser;
+        m.edited           = false;
+        m.extras().subtype = "bot_message";
+        if (m.extra->botName.empty() && m.user == model::kNoUser)
+            m.extra->botName = "Mattermost";
+        return m;
+    }
+    void updateEphemeral(ConvRef c, Ts ts, json::Value p) {
+        model::Message m = ephemeralMessage(p);
+        if (blank(m)) {
+            store.removeMessage(c, ts);
+            ephemeralConv.erase(std::string(p["id"].str()));
+            return;
+        }
+        store.updateMessage(c, ts, [&](model::Message &x) {
+            m.ts       = x.ts;
+            m.threadTs = x.threadTs;
+            x          = std::move(m);
+        });
+    }
+    static bool blank(const model::Message &m) {
+        return str::trim(m.text).empty() &&
+               (!m.extra || (m.extra->attachments.empty() && m.extra->files.empty()));
     }
 
     // ── History ─────────────────────────────────────────────────────────────
@@ -1274,8 +1351,10 @@ struct Backend::Impl {
         store.capabilitiesChanged();
         if (on)
             refreshUnreadThreads();
-        else
+        else {
             store.setUnreadThreads(0);
+            store.setUnreadThreadMentions(0);
+        }
     }
 
     void noteFollowing(std::string_view rootId, bool on) {
@@ -1290,18 +1369,25 @@ struct Backend::Impl {
 
     // The Threads entry's unread state: the server's count of followed
     // threads with unread replies, asked for again shortly after anything
-    // that may change it (several changes, one request).
+    // that may change it (several changes, one request). totalsOnly alone:
+    // with threadsOnly too the server answers 400 ("mutually exclusive").
     void refreshUnreadThreads() {
         if (threadsTimer || !crtOn())
             return;
         threadsTimer = app.addTimer(kThreadsTotalsDelayMs, false, [this] {
             threadsTimer = 0;
             api("GET",
-                str::concat({threadsPath(), "?totalsOnly=true&threadsOnly=true", dmFilter()}),
+                str::concat({threadsPath(), "?totalsOnly=true", dmFilter()}),
                 {},
                 [this](const json::Document &doc, const std::string &err) {
-                    if (err.empty() && crtOn()) // still on when it answered
-                        store.setUnreadThreads(int(doc.root()["total_unread_threads"].integer()));
+                    if (!err.empty() || !crtOn()) // still on when it answered
+                        return;
+                    // Mentions in threads: not in the channels' counts
+                    // (mention_count_root), so counted here.
+                    store.setUnreadThreads(int(doc.root()["total_unread_threads"].integer()));
+                    store.setUnreadThreadMentions(
+                        int(doc.root()["total_unread_mentions"].integer())
+                    );
                 });
         });
     }
@@ -1478,6 +1564,26 @@ struct Backend::Impl {
             });
     }
 
+    // One call for all of them; the Threads entry and its mentions go dark
+    // before the answer, and the server's totals settle it after.
+    void markAllThreadsRead(prim::Fn<void(bool ok)> done) {
+        if (!crtOn()) {
+            if (done)
+                done(false);
+            return;
+        }
+        store.setUnreadThreads(0);
+        store.setUnreadThreadMentions(0);
+        api("PUT",
+            str::concat({threadsPath(), "/read"}),
+            {},
+            [this, done = std::move(done)](const json::Document &, const std::string &err) {
+                refreshUnreadThreads();
+                if (done)
+                    done(err.empty());
+            });
+    }
+
     void markThreadUnread(ConvRef conv, Ts root, Ts ts) {
         const std::string &rootId = postId(root), &replyId = postId(ts);
         if (conv >= store.conversationCount() || ts <= root || rootId.empty() || replyId.empty())
@@ -1642,6 +1748,10 @@ struct Backend::Impl {
             setStatus(data["user_id"].str(), data["status"].str(), true);
         else if (ev == "channel_viewed")
             viewedElsewhere(data["channel_id"].str(), 0);
+        else if (ev == "post_unread")
+            unreadElsewhere(
+                chId.empty() ? data["channel_id"].str() : chId, data["last_viewed_at"].integer()
+            );
         else if (ev == "multiple_channels_viewed") {
             for (json::Value t : data["channel_times"])
                 viewedElsewhere(t.key(), t.integer());
@@ -1703,14 +1813,8 @@ struct Backend::Impl {
                 addEmoji(e.root());
         } else if (ev == "ephemeral_message") { // a post only I see (a bot's, a plugin's)
             json::Document e;
-            if (e.parse(std::string(data["post"].str()), nullptr)) {
-                const json::Value p = e.root();
-                showEphemeral(
-                    store.findConversation(p["channel_id"].str()),
-                    knownTs(p["root_id"].str()),
-                    p["message"].str()
-                );
-            }
+            if (e.parse(std::string(data["post"].str()), nullptr))
+                showEphemeral(e.root());
         }
     }
 
@@ -1742,10 +1846,41 @@ struct Backend::Impl {
         const ConvRef c = store.findConversation(id);
         if (c == kNoConv)
             return;
+        // Marked unread here just now: a view arriving this soon is our own
+        // from before the mark, echoed back (by arrival, not the server's
+        // time: its clock isn't ours), and doesn't undo it.
+        if (const auto it = markedUnreadAt.find(c); it != markedUnreadAt.end()) {
+            if (base::monotonicMs() - it->second < kUnreadEchoMs) {
+                LOG_INFO("mattermost", "ignored a view of a channel marked unread here");
+                return;
+            }
+            markedUnreadAt.erase(it);
+        }
         const Ts upTo =
             ms ? ms * 1000 + 999 : std::max(store.conversation(c).latest, base::nowMicros());
         if (upTo > store.conversation(c).lastRead)
             store.markRead(c, upTo);
+    }
+
+    // Marked unread on the server (here, or another client): the cursor
+    // goes back to just after `ms`.
+    void unreadElsewhere(std::string_view id, int64_t ms) {
+        const ConvRef c = store.findConversation(id);
+        if (c != kNoConv && ms > 0 && ms * 1000 + 999 < store.conversation(c).lastRead)
+            store.markUnread(c, (ms + 1) * 1000);
+    }
+
+    // "Mark unread": the cursor goes back here at once, then on the server.
+    // A view still waiting to go out would read it again: it's dropped.
+    void markUnread(ConvRef c, Ts ts) {
+        readPending.erase(c);
+        markedUnreadAt[c]     = base::monotonicMs();
+        const std::string &id = postId(ts);
+        if (!id.empty()) // a failure is logged with the others (api)
+            fire("POST", str::concat({"/users/", meId(), "/posts/", id, "/set_unread"}));
+        else
+            LOG_WARN("mattermost", "mark unread: no post id for the message, only marked here");
+        store.markUnread(c, ts);
     }
 
     // A live post: parsed from its JSON string, its channel loaded first
@@ -1831,6 +1966,8 @@ struct Backend::Impl {
         const Ts          ts = knownTs(p["id"].str());
         if (c == kNoConv || !ts)
             return;
+        if (isEphemeral(p))
+            return updateEphemeral(c, ts, p);
         model::Message m = toMessage(p);
         store.updateMessage(c, ts, [&](model::Message &x) {
             m.threadTs = x.threadTs;
@@ -1843,8 +1980,15 @@ struct Backend::Impl {
         json::Document doc;
         if (!doc.parse(std::string(data["post"].str()), nullptr))
             return;
-        const ConvRef c  = convOfPost(doc.root());
-        const Ts      ts = knownTs(doc.root()["id"].str());
+        const std::string id = own(doc.root()["id"]);
+        ConvRef           c  = convOfPost(doc.root());
+        // An ephemeral post's deletion names no channel.
+        if (const auto it = ephemeralConv.find(id); it != ephemeralConv.end()) {
+            if (c == kNoConv)
+                c = it->second;
+            ephemeralConv.erase(it);
+        }
+        const Ts ts = knownTs(id);
         if (c != kNoConv && ts)
             store.removeMessage(c, ts);
     }
@@ -2070,6 +2214,7 @@ struct Backend::Impl {
     // ── Read marks ──────────────────────────────────────────────────────────
     void markRead(ConvRef c) {
         readPending[c] = true;
+        markedUnreadAt.erase(c); // read here again: views count once more
         if (readTimer)
             return;
         readTimer = app.addTimer(kReadDelayMs, false, [this] {
@@ -2218,6 +2363,10 @@ void Backend::loadThreadsView(std::string cursor, ThreadsViewDone done) {
 
 void Backend::markThreadRead(model::ConvRef conv, model::Ts root, model::Ts ts) {
     _impl->markThreadRead(conv, root, ts);
+}
+
+void Backend::markAllThreadsRead(prim::Fn<void(bool ok)> done) {
+    _impl->markAllThreadsRead(std::move(done));
 }
 
 bool Backend::canMarkThreadUnread(model::ConvRef conv, model::Ts root) const {
@@ -2430,10 +2579,7 @@ void Backend::markRead(model::ConvRef conv, model::Ts ts) {
 }
 
 void Backend::markUnread(model::ConvRef conv, model::Ts ts) {
-    const std::string &id = _impl->postId(ts);
-    if (!id.empty())
-        _impl->fire("POST", str::concat({"/users/", _creds.userId, "/posts/", id, "/set_unread"}));
-    _store.markUnread(conv, ts);
+    _impl->markUnread(conv, ts);
 }
 
 void Backend::setStarred(model::ConvRef conv, bool starred) {
@@ -2508,6 +2654,48 @@ void Backend::setPinned(model::ConvRef conv, model::Ts ts, bool pinned) {
         m.pinned   = pinned;
         m.pinnedBy = pinned ? _store.me : kNoUser;
     });
+}
+
+void Backend::socketFrameForTest(std::string text) {
+    _impl->frame(std::move(text));
+}
+
+// An interactive message's button: the server asks its integration (a
+// plugin's URL) and passes on what it answers (an edit of the post, a
+// message only to me) over the socket. An ephemeral post's button carries
+// its cookie: the server has no copy of that post to look the button up in.
+void Backend::pressButton(
+    model::ConvRef conv, model::Ts ts, const std::string &buttonId, Done done
+) {
+    const model::Message *m  = _store.findMessage(conv, ts);
+    const model::Button  *bt = nullptr;
+    if (m && m->extra)
+        for (const model::Button &x : m->extra->buttons)
+            if (x.id == buttonId) {
+                bt = &x;
+                break;
+            }
+    const std::string &post = _impl->postId(ts);
+    if (!bt || buttonId.empty() || post.empty()) {
+        _impl->later(std::move(done), false, "message_not_found");
+        return;
+    }
+    json::Writer w;
+    w.beginObject();
+    if (!bt->value.empty())
+        w.key("cookie").value(bt->value);
+    w.endObject();
+    _impl->api(
+        "POST",
+        str::concat({"/posts/", post, "/actions/", buttonId}),
+        w.take(),
+        [done = std::move(done)](const json::Document &doc, const std::string &err) {
+            if (!done)
+                return;
+            const std::string_view why = doc.root()["message"].str();
+            done(err.empty(), err.empty() || why.empty() ? err : std::string(why));
+        }
+    );
 }
 
 void Backend::deleteFile(model::ConvRef conv, model::Ts ts, const std::string &fileId) {

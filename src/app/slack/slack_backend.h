@@ -176,6 +176,7 @@ public:
     void loadMembers(model::ConvRef conv, MembersDone done) override;
     void searchPage(std::string query, std::string cursor, SearchPageDone done) override;
     void markThreadRead(model::ConvRef conv, model::Ts root, model::Ts ts) override;
+    void markAllThreadsRead(prim::Fn<void(bool ok)> done) override;
     bool canMarkThreadUnread(model::ConvRef conv, model::Ts root) const override;
     void markThreadUnread(model::ConvRef conv, model::Ts root, model::Ts ts) override;
     void loadBookmarks(model::ConvRef conv, BookmarksDone done) override;
@@ -332,6 +333,9 @@ private:
     // Merges a conversation the server just described (channel_created,
     // conversations.info) keeping what only this client knows.
     model::ConvRef       mergeConversation(model::Conversation fresh);
+    // A DM or group DM closed here (on), or Slack refused it (off): a
+    // reload keeps it closed until something newer comes.
+    void                 closedHere(model::ConvRef c, bool on);
     // Merges a user the server just described (users.list, users.info,
     // user_change) keeping presence and DND: polled separately, never in
     // the user object. The caller notifies (usersChanged).

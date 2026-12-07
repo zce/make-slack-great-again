@@ -331,10 +331,11 @@ void Store::clear() {
     _linkedAuthors.clear();
     ++_localRev;
     ++_groupRev;
-    _unreadThreads     = 0;
+    _unreadThreads        = 0;
     _unreadThreadCounts.clear();
     _unreadThreadLatest.clear();
-    _unreadActivity    = 0;
+    _unreadThreadMentions = 0;
+    _unreadActivity       = 0;
     workspaceMuted     = false;
     me                 = kNoUser;
     ++_textRev;
@@ -2076,6 +2077,14 @@ void Store::setUnreadThreadCounts(
     _unreadThreadCounts = std::move(next);
     _unreadThreadLatest = std::move(nextLatest);
     _unreadThreads      = total;
+    emit({ChangeKind::Meta, kNoConv});
+}
+
+void Store::setUnreadThreadMentions(int n) {
+    n = std::max(n, 0);
+    if (n == _unreadThreadMentions)
+        return;
+    _unreadThreadMentions = n;
     emit({ChangeKind::Meta, kNoConv});
 }
 

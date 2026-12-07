@@ -1854,7 +1854,21 @@ TEST("menus: channel, DM, group DM and workspace menus, item by item") {
         labels(m.chatItems(h.conv("C0GENERAL"))).rfind("Unstar channel|Move to section|-|", 0) == 0
     );
     // showDmContextMenu (not an agent session)
-    CHECK_STR(labels(m.chatItems(h.conv("D0MIRA"))), "Star conversation|Move to section|-|Mute");
+    CHECK_STR(
+        labels(m.chatItems(h.conv("D0MIRA"))),
+        "Star conversation|Move to section|-|Mute|-|Close conversation"
+    );
+    // Not red: its next message brings it back (Store::addMessage).
+    CHECK_FALSE(m.chatItems(h.conv("D0MIRA")).back().danger);
+    // An app's DM (Agents & apps): that list is shown or hidden as a whole.
+    {
+        const model::UserRef u = h.store.conversation(h.conv("D0MIRA")).dmUser;
+        h.store.user(u).bot    = true;
+        CHECK_STR(
+            labels(m.chatItems(h.conv("D0MIRA"))), "Star conversation|Move to section|-|Mute"
+        );
+        h.store.user(u).bot = false;
+    }
     // showMpdmContextMenu
     CHECK_STR(
         labels(m.chatItems(h.conv("G0TRIO"))),
@@ -1874,7 +1888,10 @@ TEST("menus: channel, DM, group DM and workspace menus, item by item") {
     h.backend.setMuted(h.conv("C0ENG"), true);
     CHECK(m.chatItems(h.conv("C0ENG"))[6].checked);
     h.backend.setMuted(h.conv("D0MIRA"), true);
-    CHECK_STR(labels(m.chatItems(h.conv("D0MIRA"))), "Star conversation|Move to section|-|Unmute");
+    CHECK_STR(
+        labels(m.chatItems(h.conv("D0MIRA"))),
+        "Star conversation|Move to section|-|Unmute|-|Close conversation"
+    );
 }
 
 TEST("menus: conversation actions go through the backend") {
@@ -1911,6 +1928,11 @@ TEST("menus: conversation actions go through the backend") {
     CHECK_FALSE(h.store.conversation(design).member);
     CHECK_FALSE(h.sh->sidebar().rowState(design).exists);
     CHECK(h.sh->current() == next);
+    // "Close conversation" on a DM: off the list.
+    m.run(shell::Menus::kLeave, mira);
+    pump();
+    CHECK_FALSE(h.store.conversation(mira).member);
+    CHECK_FALSE(h.sh->sidebar().rowState(mira).exists);
     // A group DM's local name ("Name conversation…"): the dialog saves it.
     const ConvRef trio = h.conv("G0TRIO");
     m.run(shell::Menus::kRename, trio);
@@ -4069,9 +4091,12 @@ TEST("navigation: parsed permalinks enter the correct channel and thread") {
 
 namespace {
 
-// Pumps until the Threads page has answered (its status is no longer "Loading").
+// Pumps until the Threads page has answered. A reload over existing cards
+// keeps them on screen, so the loading flag is the reliable signal.
 void waitForThreads(shell::ThreadsPage &page) {
-    for (int i = 0; i < 200 && page.statusText() == "Loading threads…"; ++i)
+    for (int i = 0; i < 200 &&
+                    (page.refreshing() || page.statusText() == "Loading threads…");
+         ++i)
         app().pump(5);
 }
 
@@ -4264,6 +4289,79 @@ TEST("threads page: participants, and a feed that can't be loaded") {
     CHECK_STR(
         page2.statusText(), "Couldn't load threads. Try again later. (enterprise_is_restricted)"
     );
+}
+
+TEST("threads page: Unread only filters the cards; Mark all as read reads them all") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const size_t all = page.cardCount();
+    // All read: nothing to mark, and the filter shows nothing.
+    CHECK(!page.markAllButton()->enabled());
+    page.setUnreadOnly(true);
+    CHECK(page.shownCount() == 0);
+    CHECK_STR(page.statusText(), "You're all caught up.");
+    page.setUnreadOnly(false);
+    CHECK(page.shownCount() == all);
+    CHECK_STR(page.statusText(), "");
+
+    // The first card's thread unread again from its last reply.
+    const ConvRef conv    = page.card(0).conv();
+    const Ts      root    = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, replies->back().ts);
+    CHECK(h.store.unreadThreads() == 1);
+    CHECK(page.markAllButton()->enabled()); // the entry's count, before any reload
+
+    // Kept across a reload; only the unread card.
+    page.setUnreadOnly(true);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() == all);
+    CHECK(page.unreadOnly());
+    CHECK(page.shownCount() == 1);
+    size_t unreadAt = all;
+    for (size_t i = 0; i < all; ++i)
+        if (page.card(i).visible())
+            unreadAt = i;
+    REQUIRE(unreadAt < all);
+    CHECK(page.card(unreadAt).conv() == conv && page.card(unreadAt).root() == root);
+    CHECK(page.card(unreadAt).newPill()->visible());
+    CHECK_STR(page.statusText(), "");
+
+    // All of it read at once: the cards, the Threads entry, the filter empty.
+    page.markAllRead();
+    CHECK(h.store.unreadThreads() == 0);
+    CHECK(!page.card(unreadAt).unread());
+    CHECK(!page.card(unreadAt).newPill()->visible());
+    CHECK(page.shownCount() == 0);
+    CHECK_STR(page.statusText(), "You're all caught up.");
+    pump();
+    CHECK(!page.markAllButton()->enabled());
+    page.setUnreadOnly(false);
+    CHECK(page.shownCount() == all);
+}
+
+TEST("threads page: Mark all as read refused says so") {
+    struct Refusing : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            app().platform().post([done] { done(false); });
+        }
+    };
+    Harness            h;
+    Refusing           rb{h.store, app().platform()};
+    screens::Context   ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    page.markAllRead();
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
 }
 
 // ── The Activity page ───────────────────────────────────────────────────────
@@ -5827,6 +5925,32 @@ TEST("window: full screen drops the title bar strip and puts the header over the
 }
 #endif
 
+TEST("title strip: every desktop keeps it and its buttons; a single surface (PEOS) has none") {
+    Harness h;
+    pump();
+    const bool windows = app().platform().hasWindows();
+    CHECK(h.sh->titleStripShown() == windows);
+    // The rail and the sidebar start under the strip, or at the top without it.
+    if (windows)
+        CHECK(h.sh->sidebar().windowRect().y > 0);
+    else
+        CHECK(h.sh->sidebar().windowRect().y == 0);
+#ifndef __APPLE__ // macOS draws its own traffic lights
+    // MSGA's strip has its Close control (the tray menu owns Minimize).
+    prim::Fn<bool(const ui::View &, const char *)> shown = [&](const ui::View &v, const char *tip) {
+        if (!v.visible())
+            return false;
+        if (v.tooltip() == tip)
+            return true;
+        for (size_t i = 0; i < v.childCount(); ++i)
+            if (shown(*v.child(i), tip))
+                return true;
+        return false;
+    };
+    CHECK(shown(h.win->root(), "Close") == windows);
+#endif
+}
+
 TEST("window: fit to screen — shrink to the work area, pull back, refit (issue #45)") {
     Harness       h;
     plat::Window &w = h.win->native();
@@ -7244,6 +7368,8 @@ TEST("quit: an app-level quit request (Cmd+Q, the Dock's Quit) quits like the tr
 }
 
 TEST("title bar: controls take their presses, empty space drags the window") {
+    if (!app().platform().hasWindows())
+        return; // a single surface has no title strip ("title strip" case)
     Harness h;
     using H                   = plat::HitArea;
     shell::ConvHeader &hd     = h.sh->header();

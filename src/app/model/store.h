@@ -326,6 +326,11 @@ public:
                   std::vector<std::pair<ConvRef, int>> counts,
                   std::vector<std::pair<ConvRef, Ts>>  latest = {}
               );
+    // Unread mentions of me in those threads, where the service counts them
+    // apart from its channels' (Mattermost with collapsed threads): red on
+    // the rail, tray and app badge. Fires Meta (kNoConv).
+    int            unreadThreadMentions() const { return _unreadThreadMentions; }
+    void           setUnreadThreadMentions(int n);
     // Unread items in the service's activity feed (the sidebar's Activity
     // entry is bright while > 0). Fires Meta (kNoConv).
     int            unreadActivity() const { return _unreadActivity; }
@@ -531,11 +536,12 @@ private:
     Ts                                           _visibleThread     = 0;
     bool                                         _historyRetention  = false;
     std::vector<uint64_t>                        _historyAccess;
-    int                                          _unreadThreads  = 0;
+    int                                          _unreadThreads        = 0;
     std::unordered_map<ConvRef, int>             _unreadThreadCounts;
     std::unordered_map<ConvRef, Ts>              _unreadThreadLatest;
-    int                                          _unreadActivity = 0;
-    bool                                         _realNames      = true;
+    int                                          _unreadThreadMentions = 0;
+    int                                          _unreadActivity       = 0;
+    bool                                         _realNames            = true;
 
     // noteUserRevisions' memory: per user, the hashes last seen and the
     // profile revision of its last change.

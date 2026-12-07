@@ -725,6 +725,10 @@ msgid "Custom…"
 msgstr "カスタム…"
 
 #: src/app/screens/messages/message_list.cpp
+msgid "Copy link address"
+msgstr "リンクのアドレスをコピー"
+
+#: src/app/screens/messages/message_list.cpp
 msgid "image"
 msgstr "画像"
 
@@ -1522,6 +1526,14 @@ msgid "All unread messages"
 msgstr "すべての未読メッセージ"
 
 #: src/app/screens/settings/settings_dialog.cpp
+msgid "Workspace icon dots"
+msgstr "ワークスペースアイコンのドット"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Follow each channel's notification level"
+msgstr "各チャンネルの通知レベルに従う"
+
+#: src/app/screens/settings/settings_dialog.cpp
 msgid "Sample notifications"
 msgstr "通知のサンプル"
 
@@ -2131,7 +2143,7 @@ msgstr "DM"
 msgid "Mentions"
 msgstr "メンション"
 
-#: src/app/screens/shell/activity_page.cpp
+#: src/app/screens/shell/activity_page.cpp src/app/screens/shell/threads_page.cpp
 msgid "Unread only"
 msgstr "未読のみ"
 
@@ -2143,7 +2155,7 @@ msgstr "アクティビティを読み込み中…"
 msgid "Couldn't load activity. Try again later."
 msgstr "アクティビティを読み込めませんでした。後でもう一度お試しください。"
 
-#: src/app/screens/shell/activity_page.cpp
+#: src/app/screens/shell/activity_page.cpp src/app/screens/shell/threads_page.cpp
 msgid "You're all caught up."
 msgstr "すべて確認済みです。"
 
@@ -2610,6 +2622,10 @@ msgstr "セクションに移動"
 #: src/app/screens/shell/context_menus.cpp
 msgid "Rename conversation…"
 msgstr "会話の名前を変更…"
+
+#: src/app/screens/shell/context_menus.cpp
+msgid "Close conversation"
+msgstr "会話を閉じる"
 
 #: src/app/screens/shell/context_menus.cpp
 msgid "Log out from %1"
@@ -3685,8 +3701,20 @@ msgid "Show %1 more replies"
 msgstr "他%1件の返信を表示"
 
 #: src/app/screens/shell/threads_page.cpp
+msgid "Mark all as read"
+msgstr "すべて既読にする"
+
+#: src/app/screens/shell/threads_page.cpp
 msgid "Show more threads"
 msgstr "さらにスレッドを表示"
+
+#: src/app/screens/shell/threads_page.cpp
+msgid "Threads you're following will appear here."
+msgstr "フォロー中のスレッドがここに表示されます。"
+
+#: src/app/screens/shell/threads_page.cpp
+msgid "Couldn't mark threads as read. Try again later."
+msgstr "スレッドを既読にできませんでした。後でもう一度お試しください。"
 
 #: src/app/screens/shell/threads_page.cpp
 msgid "Loading threads…"
@@ -3695,10 +3723,6 @@ msgstr "スレッドを読み込み中…"
 #: src/app/screens/shell/threads_page.cpp
 msgid "Couldn't load threads. Try again later."
 msgstr "スレッドを読み込めませんでした。後でもう一度お試しください。"
-
-#: src/app/screens/shell/threads_page.cpp
-msgid "Threads you're following will appear here."
-msgstr "フォロー中のスレッドがここに表示されます。"
 
 #: src/app/screens/shell/typing_indicator.cpp
 msgid "<b>You</b> are typing on another device…"
@@ -4371,9 +4395,6 @@ msgstr "ダウンロードした更新ファイルが破損しています（チ
 
 #~ msgid "Unlink agent"
 #~ msgstr "エージェントのリンクを解除"
-
-#~ msgid "Copy link address"
-#~ msgstr "リンクのアドレスをコピー"
 
 #~ msgid "Open as session"
 #~ msgstr "セッションとして開く"
