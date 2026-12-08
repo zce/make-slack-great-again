@@ -235,8 +235,13 @@ Attention workspaceAttention(
     const model::Store &st, model::NotifyLevel fallback, int64_t nowSecs, bool highlightMentionsOnly
 ) {
     Attention a;
+    // Thread counts some services keep per conversation (Slack): the
+    // per-conversation union below already covers them. A service that
+    // reports only a total (Mattermost) falls back to it after the loop.
+    int threadsInConversations = 0;
     for (ConvRef c = 0; c < st.conversationCount(); ++c) {
         const auto &cv = st.conversation(c);
+        threadsInConversations += st.unreadThreads(c);
         if (!cv.member)
             continue; // left or closed
         const bool conversationFresh =
@@ -262,6 +267,15 @@ Attention workspaceAttention(
         a.anyUnread = a.anyUnread || (conversationFresh && level != model::NotifyLevel::Nothing &&
                                       sidebarPaintsUnread(cv, fallback, highlightMentionsOnly));
     }
+    // Replies in threads I follow: collapsed threads keep them out of their
+    // channel's counts, so only the Threads entry (and this) shows them.
+    // Slack reports them per conversation (the union above); Mattermost
+    // reports only totals, and keeps mentions in threads out of the
+    // channels' counts. Count the larger total as important so the rail,
+    // tray and app badge go red, without counting a thread twice.
+    if (threadsInConversations == 0 &&
+        (st.unreadThreads() > 0 || st.unreadThreadMentions() > 0))
+        a.important += std::max(st.unreadThreads(), st.unreadThreadMentions());
     return a;
 }
 
@@ -277,6 +291,11 @@ Attention sumAttention(const std::vector<Attention> &atts) {
 
 AppBadge appBadge(const Attention &sum, bool allUnread) {
     return {sum.important, sum.important == 0 && allUnread && sum.anyUnread};
+}
+
+int railDot(const Attention &a, bool allUnread) {
+    const int d = a.dot();
+    return d == 0 && allUnread && a.anyUnread ? 1 : d;
 }
 
 } // namespace shell

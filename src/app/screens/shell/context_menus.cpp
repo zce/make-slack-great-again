@@ -5,6 +5,7 @@
 #include "gfx/icons_generated.h"
 #include "screens/shell/shell.h"
 #include "screens/shell/shell_dialogs.h"
+#include "screens/shell/sidebar_model.h"
 
 #include <algorithm>
 #include <utility>
@@ -125,6 +126,15 @@ std::vector<ui::MenuItem> Menus::chatItems(ConvRef c) const {
     ui::addMenuSeparator(items);
     if (cv.kind == ConvKind::Dm) { // showDmContextMenu
         add(items, cv.muted ? kUnmute : kMute);
+        if (!sidebarIsApp(cv, _ctx.store())) {
+            // Off the list until a new message opens it again (or + opens it).
+            // Not an app's: Agents & apps is shown or hidden as a whole
+            // (Settings), not per conversation.
+            ui::addMenuSeparator(items);
+            ui::MenuItem &close = add(items, kLeave);
+            close.label         = tr("Close conversation");
+            close.danger        = false;
+        }
         return items;
     }
     notifySection(items, _shell.sidebar().level(cv));

@@ -270,6 +270,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(def.notifyPopups); // pop-ups on unless turned off
     CHECK_FALSE(def.notifyOnceUntilRead);
     CHECK(def.badgeLevel == 1);
+    CHECK(def.railDotLevel == 1);
     CHECK(def.fontFamily.empty());
     CHECK_FALSE(def.notifyKeepInPlace);
     CHECK(def.fontSize == 1);
@@ -307,6 +308,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.animateMedia                       = false;
     s.notifyLevel                        = 1;
     s.badgeLevel                         = 0;
+    s.railDotLevel                       = 0;
     s.notifySound                        = false;
     s.notifyPopups                       = false;
     s.notifyOnceUntilRead                = true;
@@ -357,6 +359,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(r.names == 2);
     CHECK(r.notifyLevel == 1);
     CHECK(r.badgeLevel == 0);
+    CHECK(r.railDotLevel == 0);
     CHECK_FALSE(r.notifySound);
     CHECK_FALSE(r.notifyPopups);
     CHECK(r.notifyOnceUntilRead);
@@ -391,16 +394,18 @@ TEST("settings: every value survives the file, which is owner-only") {
     REQUIRE(file::writeAtomic(
         path,
         R"({"relevantDays":0,"paletteDark":99,"notifyLevel":7,"badgeLevel":-7,)"
-        R"("historyProfile":99})"
+        R"("railDotLevel":9,"historyProfile":99})"
     ));
     const shell::Settings c = shell::Settings::load(path);
     CHECK(c.relevantDays == 1);
     CHECK(c.paletteDark == int(ui::Palette::Count) - 1);
     CHECK(c.notifyLevel == 1);
     CHECK(c.badgeLevel == 0);
+    CHECK(c.railDotLevel == 1);
     CHECK(c.historyProfile == 2);
     REQUIRE(file::writeAtomic(path, R"({"notifyLevel":0})")); // before badgeLevel existed
     CHECK(shell::Settings::load(path).badgeLevel == 1);
+    CHECK(shell::Settings::load(path).railDotLevel == 1);
     file::remove(path);
 }
 

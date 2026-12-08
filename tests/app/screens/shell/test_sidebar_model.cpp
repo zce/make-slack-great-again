@@ -404,6 +404,27 @@ TEST("sidebar_model: workspaceAttention sums mentions/unread, skips muted and st
     CHECK(att.dot() == 2);     // important > 0 -> red
 }
 
+TEST("sidebar_model: workspaceAttention — Mattermost thread-only totals count as important") {
+    Store   s;
+    ConvRef a                = addChannel(s, "C1");
+    s.conversation(a).unread = 0; // the reply is in a thread: the channel stays read
+    Attention att            = workspaceAttention(s, NotifyLevel::All, 1'000'000);
+    CHECK(att.dot() == 0 && !att.anyUnread);
+    // Only a global total (Mattermost): the service keeps the reply out of
+    // the channel's count, but MSGA's rail/tray/app badge show it as
+    // attention, not as a bare blue dot.
+    s.setUnreadThreads(1);
+    att = workspaceAttention(s, NotifyLevel::All, 1'000'000);
+    CHECK(att.important == 1);
+    CHECK(att.dot() == 2);
+    // Thread mentions counted apart (Mattermost): the larger of the two
+    // totals, so a mention is not counted twice.
+    s.setUnreadThreadMentions(2);
+    att = workspaceAttention(s, NotifyLevel::All, 1'000'000);
+    CHECK(att.important == 2);
+    CHECK(att.dot() == 2);
+}
+
 TEST("sidebar_model: sumAttention — important adds, unread ORs, empty is quiet") {
     CHECK(sumAttention({}).dot() == 0);
     CHECK(sumAttention({{0, false}, {0, false}}).dot() == 0);
@@ -454,6 +475,32 @@ TEST("sidebar_model: appBadge — DMs and mentions count; the dot only for \"All
     const Attention sum = sumAttention({{0, false, false}, {0, false, true}});
     CHECK(sum.anyUnread && appBadge(sum, true).dot);
     CHECK_FALSE(appBadge(sumAttention({}), true).dot);
+}
+
+TEST("sidebar_model: railDot — blue for any sidebar-bold channel only with \"All unread\"") {
+    Store   s;
+    ConvRef quiet                = addChannel(s, "C1");
+    s.conversation(quiet).unread = 4;
+    s.conversation(quiet).notify = NotifyLevel::Mentions; // mentions only, no mention
+
+    // Bold in the sidebar, but not at "All new messages": no dot by level.
+    Attention att = workspaceAttention(s, NotifyLevel::All, 1'000'000);
+    CHECK(railDot(att, false) == 0);
+    CHECK(railDot(att, true) == 1);
+    // Not bold in the sidebar (highlighting mentions-only channels off): none either way.
+    att = workspaceAttention(s, NotifyLevel::All, 1'000'000, false);
+    CHECK(railDot(att, true) == 0);
+    // A mention is red either way.
+    s.conversation(quiet).mentions = 1;
+    att                            = workspaceAttention(s, NotifyLevel::All, 1'000'000);
+    CHECK(railDot(att, false) == 2);
+    CHECK(railDot(att, true) == 2);
+    // A channel at "All new messages" is blue either way.
+    s.conversation(quiet).mentions = 0;
+    s.conversation(quiet).notify   = NotifyLevel::All;
+    att                            = workspaceAttention(s, NotifyLevel::Mentions, 1'000'000);
+    CHECK(railDot(att, false) == 1);
+    CHECK(railDot(att, true) == 1);
 }
 
 TEST("sidebar_model: redCount — stale is 0, mute keeps important counts") {

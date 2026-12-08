@@ -2229,9 +2229,12 @@ bool MessageList::openMenu(Ts ts, ui::PointF at, const std::string &link) {
     if (items.empty())
         return false;
     if (!link.empty()) {
+        // "Copy link address" copies the clicked link; the message's first
+        // link would only duplicate or contradict it.
+        std::erase_if(items, [](const ui::MenuItem &m) { return m.id == kCopyLinkInText; });
         ui::addMenuSeparator(items);
         addItem(items, kOpenLink);
-        addItem(items, kCopyLinkUrl);
+        addItem(items, kCopyLinkUrl).label = tr("Copy link address");
     }
     std::weak_ptr<char> alive = _alive;
     const ConvRef       conv  = _conv;
