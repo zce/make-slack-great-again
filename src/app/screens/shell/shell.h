@@ -339,6 +339,8 @@ private:
     static constexpr int kStateSaveDelayMs = 500;      // coalesce settings and notification writes
 
     void        openSlackFile(const std::string &id, bool share);
+    // Holds p as _forward until it closes (detachWorkspace closes it).
+    void        trackForward(ui::Popup *p);
     std::string _pendingSlackLink;
     void        cancelMessageJump();
     uint64_t    _messageJump = 0;
@@ -430,6 +432,7 @@ private:
     void       resetWindowGeometry();
     uint64_t   _fitMonitor = 0; // the monitor the window was last fitted on
     ui::Popup *topDialog() const;
+    bool       moveInSidebar(const ui::Event &e);     // the key filter too
     void       typeIntoComposer(const ui::Event &e);  // the key filter too
     bool       navInput(const plat::Event &e);        // the window's input filter
     // A workspace's tray item is kTrayWorkspace + its index on the rail.

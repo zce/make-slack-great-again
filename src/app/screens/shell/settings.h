@@ -132,8 +132,9 @@ struct Settings {
     std::string             aiLanguage;    // "" = follow the app language
 
     // ── Storage / System ────────────────────────────────────────────────────
-    int         cacheLimitMb    = 250;
-    int         historyProfile  = 1; // 0 compact, 1 balanced, 2 generous
+    int         cacheLimitMb   = 250;
+    int         historyProfile = 1; // 0 compact, 1 balanced, 2 generous
+    std::string downloadsDir;       // save dialogs start here; "" = the system's Downloads
     bool        autoUpdates     = true;
     int64_t     lastUpdateCheck = 0; // unix seconds, 0 = never
     bool        minimizeToTray  = false;

@@ -254,6 +254,8 @@ public:
         readCall(std::move(method), std::move(form), std::move(done), background);
     }
     void reloadConversationsForTest() { reloadConversations(); }
+    // A users.info lookup as a sweep (background) or the screen asks for it.
+    void resolveUserForTest(model::UserRef u, bool background);
 
     // ── Shared request and model helpers ────────────────────────────────────
     // A Web API call with this workspace's auth; tracked so the destructor

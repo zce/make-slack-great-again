@@ -138,6 +138,7 @@ private:
     void probeAiEditor(bool fillModels); // "Test connection" / "Fetch models"
     // Storage / General / About.
     void refreshCache();
+    void refreshDownloads(); // the Downloads folder row
     void refreshRam();
 
     struct Parts; // the current page's live widgets (settings_dialog.cpp)
