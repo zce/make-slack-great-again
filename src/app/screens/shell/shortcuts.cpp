@@ -16,6 +16,22 @@ constexpr Keys kNone{};
 const Def kDefs[] = {
     {Id::OpenSettings, Scope::Window, true, N_("Open settings"), {{K::Comma, Ctrl}, kNone}},
     {Id::QuickSwitch, Scope::Window, true, N_("Search"), {{K::K, Ctrl}, kNone}},
+    // The sidebar's rows, as Slack: Alt+Up/Down walk them; Alt+Shift+Up/Down
+    // remain MSGA's existing unread shortcuts below.
+    {Id::PrevConversation,
+     Scope::Documented,
+     true,
+     N_("Previous channel or DM"),
+     {{K::Up, Alt}, kNone}},
+    {Id::NextConversation,
+     Scope::Documented,
+     true,
+     N_("Next channel or DM"),
+     {{K::Down, Alt}, kNone}},
+    {Id::OpenThreads, Scope::Window, true, N_("Threads"), {{K::T, Ctrl | Shift}, kNone}},
+    // Slack's Cmd+. (Ctrl+. elsewhere): the right-hand panel closes wherever
+    // the focus is, unlike Escape, which only closes it from inside.
+    {Id::CloseRightPanel, Scope::Window, true, N_("Close right panel"), {{K::Period, Ctrl}, kNone}},
     // Cmd/Ctrl+1..9: switch to the Nth workspace on the rail, like Slack.
     {Id::SwitchWorkspace1,
      Scope::Window,

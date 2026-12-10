@@ -644,7 +644,7 @@ void MessageList::toggleSaved(Ts ts) {
 }
 
 void MessageList::downloadFile(Ts ts, const std::string &path) {
-    // "Save file" at ~/<name>, then the
+    // "Save file" in the downloads folder, then the
     // original (source(): for audio, path is Slack's transcode) to it, the
     // footer's cog running from the choice until the bytes are on disk.
     const model::Message *m = message(ts);
@@ -654,30 +654,25 @@ void MessageList::downloadFile(Ts ts, const std::string &path) {
     const std::string name   = f->name.empty() ? std::string(tr("file")) : f->name;
     const std::string source = f->source();
     Context          &ctx    = _ctx; // outlives the list; the download may outlive it
-    screens::saveFile(
-        _ctx,
-        name,
-        [&ctx, name, source](std::string to) {
-            if (to.empty())
-                return;
-            const int  job     = model::jobs().begin(arg(tr("Downloading %1"), name));
-            const auto onError = ctx.backend.onError;
-            fetchFile(
-                ctx.app.platform(),
-                ctx.backend,
-                source,
-                std::move(to),
-                [job, onError](bool ok, const std::string &err) {
-                    if (!ok) {
-                        LOG_WARN("messages", "File download failed: %s", err.c_str());
-                        reportDownloadFailure(onError, err);
-                    }
-                    model::jobs().end(job);
+    screens::saveFile(_ctx, name, [&ctx, name, source](std::string to) {
+        if (to.empty())
+            return;
+        const int  job     = model::jobs().begin(arg(tr("Downloading %1"), name));
+        const auto onError = ctx.backend.onError;
+        fetchFile(
+            ctx.app.platform(),
+            ctx.backend,
+            source,
+            std::move(to),
+            [job, onError](bool ok, const std::string &err) {
+                if (!ok) {
+                    LOG_WARN("messages", "File download failed: %s", err.c_str());
+                    reportDownloadFailure(onError, err);
                 }
-            );
-        },
-        _ctx.app.platform().standardDir(plat::StandardDir::Home)
-    );
+                model::jobs().end(job);
+            }
+        );
+    });
 }
 
 void MessageList::fileHovered(ui::View *v, Ts ts, const std::string &path, bool on) {
@@ -1574,12 +1569,15 @@ void MessageList::placeToolbar() {
     const bool saved = m->saved || _ctx.store().reminderAt(_conv, m->ts) != 0;
     _tbSave->setIcon(saved ? gfx::Icon::BookmarkFilled : gfx::Icon::Bookmark);
     _tbSave->setTooltip(saved ? tr("Remove from saved") : tr("Save for later"));
-    const ui::SizeF  sz = _toolbar->measure(ui::kInf, ui::kInf);
-    const ui::RectF  rr = _toolbarRow->windowRect();
-    const ui::PointF o  = mapFromWindow({rr.x, rr.y});
-    // cardTop = message top − cardH/2 (straddling the row's top edge),
-    // 12 px from the right; clipped at the viewport's top.
-    _toolbar->setFrame({std::floor(width() - 12 - sz.w), std::floor(o.y - sz.h / 2), sz.w, sz.h});
+    const ui::SizeF  sz  = _toolbar->measure(ui::kInf, ui::kInf);
+    const ui::RectF  rr  = _toolbarRow->windowRect();
+    const ui::PointF o   = mapFromWindow({rr.x, rr.y});
+    // Above the message, 12 px from the right: its bottom tenth over the
+    // row's top edge (so the pointer goes from the row onto it), the rest
+    // over the message before, leaving this one's text clear. At the
+    // viewport's top it comes down to stay whole.
+    const float      top = std::max(0.f, std::floor(o.y - sz.h * 0.9f));
+    _toolbar->setFrame({std::floor(width() - 12 - sz.w), top, sz.w, sz.h});
     _toolbar->setVisible(o.y < height() - _typingH);
 }
 

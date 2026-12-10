@@ -73,6 +73,8 @@ struct SettingsDialog::Parts {
     ui::Label     *modeRestart = nullptr, *credStatus = nullptr, *giphyStatus = nullptr;
     ui::View      *sessionBox = nullptr, *appKeysBox = nullptr;
     ui::TextField *credId = nullptr, *credSecret = nullptr, *credXapp = nullptr, *giphy = nullptr;
+    ui::Label     *dlFolder = nullptr; // Storage → Downloads: the folder
+    ui::Button    *dlReset  = nullptr; // …and "Use default", while one is chosen
     // AI: the editor's "Test connection" / "Fetch models" (probeAiEditor). A
     // probe's answer counts only for the edit it was started for, and only
     // while these parts (the page) exist.

@@ -1163,7 +1163,7 @@ Shell::Shell(
                      return r && r->store == st;
                  }}
             );
-        _forward = showForwardDialog(
+        trackForward(showForwardDialog(
             _ctx,
             _win,
             c,
@@ -1171,12 +1171,7 @@ Shell::Shell(
             file,
             [this](const std::string &message) { showError(message); },
             std::move(targets)
-        );
-        if (_forward)
-            _forward->onClosed = [this, f = _forward] {
-                if (_forward == f)
-                    _forward = nullptr;
-            };
+        ));
     };
     ctx.openAiSettings = [this] { openAiSettings(); };
     // What the screens report through the backend they hold (main's proxy:
@@ -1274,8 +1269,16 @@ Shell::Shell(
     installShortcut(Id::NavForward, [this] { navigateHistory(false); });
     installShortcut(Id::CloseFrontmost, [this] { closeFrontmost(); });
     installShortcut(Id::CloseThread, [this] { closeThreadOnEscape(); });
+    installShortcut(Id::CloseRightPanel, [this] {
+        if (!topDialog() && !settingsOverWindow())
+            closeThread();
+    });
     installShortcut(Id::SearchMessages, [this] { showQuickSwitcher(true); });
     installShortcut(Id::QuickSwitch, [this] { showQuickSwitcher(); });
+    installShortcut(Id::OpenThreads, [this] {
+        if (!topDialog() && !settingsOverWindow() && pageAvailable(Page::Threads))
+            showPage(Page::Threads);
+    });
     // Cmd/Ctrl+1..9: jump to the Nth workspace on the rail, like Slack.
     for (size_t i = 0; i < 9; ++i)
         installShortcut(Id(size_t(Id::SwitchWorkspace1) + i), [this, i] {
@@ -1286,6 +1289,8 @@ Shell::Shell(
     installShortcut(Id::JumpToUnread, [this] { jumpToUnread(); });
     win.keyFilter = [this](const Event &e) {
         noteActivity();
+        if (moveInSidebar(e))
+            return true;
         typeIntoComposer(e);
         return false;
     };
@@ -2595,6 +2600,34 @@ void Shell::typeIntoComposer(const Event &e) {
         c->edit().focus();
 }
 
+bool Shell::moveInSidebar(const Event &e) {
+    using shortcuts::Id;
+    const bool prev = shortcuts::matches(Id::PrevConversation, e);
+    const bool next = !prev && shortcuts::matches(Id::NextConversation, e);
+    // A menu, a picker, the @ list or a dialog keeps its arrows.
+    if ((!prev && !next) || !_signedIn || _win.topPopup() || settingsOverWindow())
+        return false;
+    // A text field outside the composers keeps its own arrows.
+    if (View *f = _win.focusView(); f && f->role() == Role::TextInput &&
+        !_composer->isAncestorOf(f) && !_thread->composer->isAncestorOf(f))
+        return false;
+    const std::vector<ConvRef> order = _sidebar->order();
+    if (order.empty())
+        return true;
+    const int n    = int(order.size());
+    const int at   = int(std::find(order.begin(), order.end(), _current) - order.begin());
+    const int dir  = prev ? -1 : 1;
+    const int from = at < n ? at : prev ? n : -1; // a page open: _current is none
+    for (int step = 1; step <= n; ++step) {
+        const int i = from + dir * step;
+        if (i < 0 || i >= n)
+            break;
+        open(order[size_t(i)]);
+        break;
+    }
+    return true;
+}
+
 void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
     cancelMessageJump();
     _pendingSlackLink.clear();
@@ -2967,7 +3000,7 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                     showError(tr("This Slack file has no shareable link."));
                     return;
                 }
-                auto *share = showSlackFileShareDialog(
+                trackForward(showSlackFileShareDialog(
                     _ctx,
                     _win,
                     file.name,
@@ -2987,13 +3020,7 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                         else if (user != model::kNoUser)
                             _ctx.backend().openDm(user, std::move(send));
                     }
-                );
-                // A workspace can go while it is open: forget it when it closes.
-                _forward        = share;
-                share->onClosed = [this, share] {
-                    if (_forward == share)
-                        _forward = nullptr;
-                };
+                ));
                 return;
             }
 #ifdef MSGA_HAVE_MESSAGES
@@ -3005,6 +3032,15 @@ void Shell::openSlackFile(const std::string &id, bool share) {
             screens::openFileContent(_ctx, file, alive, true);
         }
     );
+}
+
+void Shell::trackForward(ui::Popup *p) {
+    _forward = p;
+    if (p)
+        p->onClosed = [this, p] {
+            if (_forward == p)
+                _forward = nullptr;
+        };
 }
 
 void Shell::cancelMessageJump() {
@@ -4833,6 +4869,8 @@ void Shell::applySettings() {
     // …and the downloaded pictures on disk (the cache cap).
     if (_ctx.remote)
         _ctx.remote->setLimitMb(_settings.cacheLimitMb);
+    // Settings → Storage → Downloads folder: where save dialogs start.
+    screens::setDownloadsFolder(_settings.downloadsDir);
     // Changing the profile applies a lower budget immediately; unrelated
     // settings changes do not trigger another full history walk.
     if (_appliedHistoryProfile != _settings.historyProfile) {

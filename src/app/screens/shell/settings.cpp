@@ -103,6 +103,7 @@ const struct {
     {"slackAppToken", &Settings::slackAppToken, "credentials/slackXapp"},
     {"giphyKey", &Settings::giphyKey, "gif/giphy/apiKey"},
     {"lastAttachDir", &Settings::lastAttachDir},
+    {"downloadsDir", &Settings::downloadsDir},
 };
 
 // Lists of strings (JSON arrays).
