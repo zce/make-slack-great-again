@@ -499,6 +499,53 @@ TEST("image: animations decode at the asked size, frame by frame") {
         CHECK(a.frame.width() == 80 && a.frame.height() == 60);
 }
 
+TEST("image: a GIF too long to keep plays from its file, a frame at a time") {
+    Env e(false);
+    // Room for two 80×60 frames at most: the confetti GIF has more.
+    e.images.setBudget(size_t(80) * 60 * 4 * 2 * 2);
+    e.images.setPlayLarge(true); // off by default
+    auto *img = e.win->root().add<CachedImage>(
+        e.images, asset("gifs/party-confetti.gif"), ImageCache::Shape::Square
+    );
+    img->setAnimated(true);
+    img->style().size(80, 60).alignSelf(ui::Align::Start);
+    pump();
+    REQUIRE(until([&] { return e.images.pending() == 0; }));
+    pump();
+    // The cache kept the first frame only; the view streams the rest.
+    REQUIRE(img->stream() != nullptr);
+    const size_t one = e.images.bytes();
+    // Frames come one after another (the clock's steps, each decoded ahead).
+    CHECK(until([&] { return img->stream() && img->stream()->shown() >= 4; }, 5000));
+    CHECK(e.images.bytes() == one); // none of them held by the cache
+    // Play large GIFs off: the first frame, still, as before.
+    e.images.setPlayLarge(false);
+    auto *off = e.win->root().add<CachedImage>(
+        e.images, asset("gifs/party-confetti.gif"), ImageCache::Shape::Square
+    );
+    off->setAnimated(true);
+    off->style().size(80, 60).alignSelf(ui::Align::Start);
+    pump();
+    REQUIRE(until([&] { return e.images.pending() == 0; }));
+    pump();
+    CHECK(off->stream() == nullptr);
+    // …and says why; the one playing doesn't.
+    CHECK_STR(off->stillNote(), "Large GIF: turn on Play large GIFs to play it");
+    CHECK(img->stillNote().empty());
+    // A cache with room for it all keeps the frames: no stream.
+    Env   roomy(false);
+    auto *whole = roomy.win->root().add<CachedImage>(
+        roomy.images, asset("gifs/party-confetti.gif"), ImageCache::Shape::Square
+    );
+    whole->setAnimated(true);
+    whole->style().size(80, 60).alignSelf(ui::Align::Start);
+    pump();
+    REQUIRE(until([&] { return roomy.images.pending() == 0; }));
+    pump();
+    CHECK(whole->stream() == nullptr);
+    CHECK(roomy.images.bytes() > one);
+}
+
 TEST("image: animation off paints a still and holds one frame, not all of them") {
     Env e(false);
     e.images.setAnimate(false);
@@ -2225,6 +2272,22 @@ TEST("actions: a message link is a chip; a click jumps there or opens the browse
     CHECK_STR(messageLinkLabel(e.store, ref("D1", "1.000001")), "Mira");
     CHECK_STR(messageLinkLabel(e.store, ref("G1", "1.000001")), "group message");
     CHECK_STR(messageLinkLabel(e.store, ref("C9", "1.000001")), "message");
+    // A channel this workspace doesn't have, named by its service (a
+    // Mattermost post of another team): that name, not "message"; one it
+    // has keeps its own.
+    mrkdwn::MessageRef named = ref("C9", "1.000001");
+    named.place              = "#off-topic";
+    CHECK_STR(messageLinkLabel(e.store, named), "#off-topic");
+    named.conv = "C1";
+    CHECK_STR(messageLinkLabel(e.store, named), "#design");
+    // The place rides the chip's token.
+    named.url = "https://chat.example.com/team/pl/abc";
+    CHECK_STR(mrkdwn::refFromToken(mrkdwn::refToToken(named)).place, "#off-topic");
+    CHECK_STR(mrkdwn::refFromToken(mrkdwn::refToToken(named)).url, named.url);
+    // A backend's chip opens its url: a web link only.
+    CHECK(mrkdwn::parseServiceMessageLink(mrkdwn::serviceMessageLink(named)).valid());
+    named.url = "file:///etc/passwd";
+    CHECK_FALSE(mrkdwn::parseServiceMessageLink(mrkdwn::serviceMessageLink(named)).valid());
     e.store.setLinkedAuthor("C1", "2.000002", joRef);
     CHECK_STR(messageLinkLabel(e.store, ref("C1", "2.000002")), "Jo in #design");
     CHECK_STR(messageLinkLabel(e.store, ref("C9", "2.000002")), "message");
@@ -2510,8 +2573,20 @@ TEST("actions: the viewer plays a GIF, not a still copy of it over it (issue #20
     still.id          = "FSTILL";
     still.path        = asset("avatars/mira.png");
     still.original    = asset("gifs/bouncing-ball.gif");
-    model::Message m  = msg(0, t0, "look");
-    m.extras().files  = {gif, still};
+    // Mattermost's GIF: one URL, the file itself, with no .gif to go by.
+    model::File bare  = gif;
+    bare.id           = "FBARE";
+    bare.path         = "/api/v4/files/FBARE";
+    bare.original.clear();
+    // Mattermost's WebP: a still preview over the file, neither with an
+    // extension; the file is typed a WebP and plays.
+    model::File webp = gif;
+    webp.id          = "FWEBP";
+    webp.mime        = "image/webp";
+    webp.path        = "/api/v4/files/FWEBP/preview";
+    webp.original    = "/api/v4/files/FWEBP";
+    model::Message m = msg(0, t0, "look");
+    m.extras().files = {gif, still, bare, webp};
     std::vector<model::Message> ms;
     ms.push_back(std::move(m));
     e.list->showConversation(addConv(e.store, std::move(ms)));
@@ -2545,6 +2620,63 @@ TEST("actions: the viewer plays a GIF, not a still copy of it over it (issue #20
     CHECK(shown[1]->animated());
     viewer->close();
     pump(2);
+    e.list->openFileViewer(ts, bare.path);
+    pump(2);
+    viewer = e.win->topPopup();
+    REQUIRE(viewer != nullptr);
+    shown = images(viewer);
+    REQUIRE(shown.size() == 1);
+    CHECK_STR(shown[0]->path(), bare.path);
+    CHECK(shown[0]->animated());
+    viewer->close();
+    pump(2);
+    e.list->openFileViewer(ts, webp.path);
+    pump(2);
+    viewer = e.win->topPopup();
+    REQUIRE(viewer != nullptr);
+    shown = images(viewer);
+    REQUIRE(shown.size() == 2);
+    CHECK_FALSE(shown[0]->animated());
+    CHECK_STR(shown[1]->path(), webp.original);
+    CHECK(shown[1]->animated());
+    viewer->close();
+    pump(2);
+}
+
+TEST("actions: an uploaded GIF plays inline by its type, its URL with no .gif") {
+    // Mattermost's shape: the file at /api/v4/files/{id}, no extension. The
+    // same bytes typed a GIF play (every frame held), typed a PNG don't.
+    const std::string dir = base::test::makeTempDir("msga-upload-gif");
+    std::string       bytes;
+    REQUIRE(file::readAll(asset("gifs/bouncing-ball.gif"), &bytes));
+    const std::string upload = dir + "/FGIF";
+    REQUIRE(file::writeAtomic(upload, bytes));
+    const auto held = [&](const char *mime, int files) {
+        Env           e(false);
+        const int64_t t0 = sameDayStart(3600);
+        model::File   f;
+        f.id             = "FGIF";
+        f.name           = "C2567F6B-73145.gif";
+        f.mime           = mime;
+        f.path           = upload;
+        f.width          = 240;
+        f.height         = 160;
+        model::Message m = msg(0, t0, "look");
+        for (int i = 0; i < files; ++i) // two or more: the gallery's tiles
+            m.extras().files.push_back(f);
+        std::vector<model::Message> ms;
+        ms.push_back(std::move(m));
+        e.list->showConversation(addConv(e.store, std::move(ms)));
+        pump(8);
+        CHECK(until([&] { return e.images.pending() == 0; }));
+        pump(2);
+        return e.images.bytes();
+    };
+    for (int files : {1, 2}) {
+        const size_t still = held("image/png", files);
+        REQUIRE(still > 0);
+        CHECK(held("image/gif", files) > still);
+    }
 }
 
 TEST("actions: a remote CSV's Preview downloads it to a temporary file, removed once read") {
@@ -3146,6 +3278,28 @@ struct FakeNet {
 };
 
 } // namespace
+
+TEST("image: a streamed GIF whose file goes stops on its last frame and says so") {
+    const std::string dir  = tempDir("gifgone");
+    const std::string path = file::join(dir, "big.gif");
+    REQUIRE(file::copy(asset("gifs/party-confetti.gif"), path));
+    {
+        Env e(false);
+        e.images.setBudget(size_t(80) * 60 * 4 * 2 * 2); // too small for it all
+        e.images.setPlayLarge(true);
+        auto *img = e.win->root().add<CachedImage>(e.images, path, ImageCache::Shape::Square);
+        img->setAnimated(true);
+        img->style().size(80, 60).alignSelf(ui::Align::Start);
+        pump();
+        REQUIRE(until([&] { return img->stream() && img->stream()->shown() >= 2; }, 5000));
+        file::remove(path);
+        // Round again from the start, there's no file: it stops, and the label
+        // is painted without anything else asking for a paint.
+        CHECK(until([&] { return img->stream() && img->stream()->failed(); }, 10000));
+        CHECK(until([&] { return img->stillNote() == "Couldn't play this GIF"; }));
+    }
+    wipe(dir);
+}
 
 TEST("image: URLs download once through RemoteImages, auth per URL, and stay on disk") {
     const std::string         dir = tempDir("img");
