@@ -327,7 +327,7 @@ void ThreadsPage::Card::messageAction(Ts ts, int action, ui::PointF at) {
         openThread(ts);
     } else if (action == kCopyLink) {
         ctx.app.platform().setClipboardText(
-            ctx.store().permalink(conv, ts, ts == _item.root.ts ? 0 : _item.root.ts)
+            ctx.backend().messageLink(conv, ts, ts == _item.root.ts ? 0 : _item.root.ts)
         );
     } else if (action == kCopyText) {
         ctx.app.platform().setClipboardText(screens::plainText(ctx.store(), m->text, true));

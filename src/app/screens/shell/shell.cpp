@@ -4741,7 +4741,7 @@ void Shell::openBrowseDialog(int tab) {
         _avatars,
         tab,
         [this](ConvRef c) { openJoining(c); },
-        [this](model::UserRef u) {
+        [this, alive](model::UserRef u) {
             // The DM, created by conversations.open if never messaged.
             _ctx.backend().openDm(u, [this, alive](ConvRef c) {
                 if (!alive.expired() && c != kNoConv)
