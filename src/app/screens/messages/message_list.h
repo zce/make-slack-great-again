@@ -94,8 +94,7 @@ public:
     void setOpenThreadRoot(Ts root);
     // Reading: off while the window is unfocused, hidden or
     // minimized, so the open conversation builds up unreads; back on, its
-    // newest message is marked read once on screen. A thread reads itself
-    // either way.
+    // newest message is marked read once on screen. Threads follow the same rule.
     void setReading(bool on);
 
     // ── Selection ───────────────────────────────────────────────────────────
@@ -277,6 +276,7 @@ public:
     void refreshToolbar() { placeToolbar(); }
 
     void      layout() override;
+    void      visibilityChanged(bool on) override;
     bool      onEvent(ui::Event &e) override;
     ui::SizeF measureContent(float, float) override { return {0, 0}; }
 

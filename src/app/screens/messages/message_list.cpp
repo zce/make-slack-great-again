@@ -837,6 +837,7 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _root = root;
     _markedTs = 0; // shown again: it reads itself again (unless held)
     _ctx.store().setVisibleRange(conv, 0, root);
+    cancelJump();
     _jumpTs = jumpTarget;
     _unreadJump = false;
     const bool haveReplies =
@@ -1431,6 +1432,11 @@ void MessageList::setReading(bool on) {
         scheduleEdgeCheck();
 }
 
+void MessageList::visibilityChanged(bool on) {
+    if (on && _reading && _conv != model::kNoConv)
+        scheduleEdgeCheck();
+}
+
 void MessageList::scheduleEdgeCheck() {
     if (_edgeTimer)
         return;
@@ -1468,7 +1474,7 @@ void MessageList::checkEdges() {
     const model::Conversation &c = _ctx.store().conversation(_conv);
     // Marked unread here: it stays so, new messages and all, until opened
     // again.
-    if (_reading && !_jumpTs && !_openPending && !c.messages.empty() &&
+    if (visible() && _reading && !_jumpTs && !_openPending && !c.messages.empty() &&
         !_ctx.unreadHeld(_conv, 0) && _list->lastVisible() >= int(_items.size()) - 1) {
         const Ts newest = c.messages.back().ts;
         if (newest > c.lastRead && newest != _markedTs && !c.messages.back().pending) {
@@ -2559,6 +2565,7 @@ void MessageList::jumpToUnread() {
 }
 
 void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
+    cancelJump();
     _jumpTs      = ts;
     _jumpMissing = std::move(onMissing);
     if (applyJump() || _conv == model::kNoConv || itemIndex(ts) >= 0)
@@ -2583,6 +2590,16 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
 void MessageList::cancelJump() {
     _jumpTs      = 0;
     _jumpMissing = {};
+    // A message timestamp is conversation-scoped: its highlight cannot
+    // outlive the jump or leak into another conversation.
+    if (_flashTs) {
+        const int i = itemIndex(_flashTs);
+        _flashTs    = 0;
+        if (ui::View *v = i >= 0 ? _list->viewFor(i) : nullptr)
+            v->update();
+    }
+    _ctx.app.cancelTimer(_flashTimer);
+    _flashTimer = 0;
 }
 
 void MessageList::finishJumpPage() {

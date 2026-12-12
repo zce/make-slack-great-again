@@ -292,6 +292,84 @@ TEST("sidebar: the open chat isn't read while the window is in the background") 
     CHECK(h.store.conversation(mira).unread == 0);
 }
 
+#ifdef MSGA_HAVE_MESSAGES
+TEST("reading: an off-screen arrival stays unread until the list returns to the bottom") {
+    Harness h;
+    h.sh->setLive(true);
+    const ConvRef design = h.conv("C0DESIGN");
+    h.sh->open(design);
+    auto &messages = *static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(until([&] {
+        const auto &c = h.store.conversation(design);
+        return !c.messages.empty() && c.lastRead == c.messages.back().ts;
+    }));
+    REQUIRE(messages.list().canScroll());
+    messages.list().scrollBy(-250);
+    pump(10);
+    REQUIRE(!messages.list().pinned());
+    REQUIRE(messages.list().lastVisible() < int(messages.items().size()) - 1);
+
+    const Ts before = h.store.conversation(design).lastRead;
+    const Ts incoming =
+        h.backend.postAs(design, h.store.findUser("U0MIRA"), "arrives below the viewport");
+    REQUIRE(incoming > before);
+    pump(40);
+    CHECK(h.store.conversation(design).lastRead == before);
+    CHECK(h.store.conversation(design).unread > 0);
+
+    messages.list().scrollToBottom();
+    REQUIRE(until([&] { return h.store.conversation(design).lastRead == incoming; }));
+}
+
+TEST("reading: hidden and covered message lists wait until they are shown") {
+    Harness h;
+    h.sh->setLive(true);
+    const ConvRef design = h.conv("C0DESIGN");
+    h.sh->open(design);
+    auto &messages = *static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(until([&] {
+        const auto &c = h.store.conversation(design);
+        return !c.messages.empty() && c.lastRead == c.messages.back().ts;
+    }));
+
+    // Another conversation tab covers the list even though the window is focused.
+    h.sh->showTab(shell::ConvTabs::kFiles);
+    REQUIRE(!messages.visible());
+    const Ts beforeFiles = h.store.conversation(design).lastRead;
+    const Ts inFiles =
+        h.backend.postAs(design, h.store.findUser("U0MIRA"), "behind the Files tab");
+    pump(40);
+    CHECK(h.store.conversation(design).lastRead == beforeFiles);
+    h.sh->showTab(shell::ConvTabs::kMessages);
+    REQUIRE(messages.visible());
+    REQUIRE(until([&] { return h.store.conversation(design).lastRead == inFiles; }));
+
+    // A narrow, open thread covers the message pane through an ancestor.
+    Ts root = 0;
+    for (const model::Message &m : h.store.conversation(design).messages)
+        if (m.replyCount > 0) {
+            root = m.ts;
+            break;
+        }
+    REQUIRE(root != 0);
+    h.win->native().setSize({640, 600});
+    h.sh->openThread(design, root);
+    pump(10);
+    bool shown = true;
+    for (ui::View *v = &messages; v; v = v->parent())
+        shown = shown && v->visible();
+    REQUIRE(!shown);
+    const Ts beforeCovered = h.store.conversation(design).lastRead;
+    const Ts covered =
+        h.backend.postAs(design, h.store.findUser("U0MIRA"), "behind the full thread");
+    pump(40);
+    CHECK(h.store.conversation(design).lastRead == beforeCovered);
+
+    h.sh->closeThread();
+    REQUIRE(until([&] { return h.store.conversation(design).lastRead == covered; }));
+}
+#endif
+
 TEST("thread: an unfocused thread does not read new replies; focus does") {
     Harness       h;
     const ConvRef design = h.conv("C0DESIGN");
@@ -6428,6 +6506,32 @@ TEST("message jumps: a permalink without thread metadata can still reach a cold 
     auto &list = static_cast<screens::ThreadPanel *>(w.sh->threadPanel())->list();
     CHECK(list.threadRoot() == root);
     REQUIRE(until([&] { return showsJump(list, target); }));
+}
+
+TEST("message jumps: a late permalink lookup cannot redirect a later conversation open") {
+    TwoWorkspaces w;
+    const ConvRef conv   = w.a.findConversation("C0DESIGN");
+    const ConvRef other  = w.a.findConversation("C0ENG");
+    const Ts      target = w.a.conversation(conv).latest + 1500000;
+    w.a.workspaceUrl     = "https://lumen.slack.com/";
+    model::Backend::MessageDone pending;
+    w.fa.onLookupMessage = [&](ConvRef got, Ts ts, model::Backend::MessageDone done) {
+        CHECK(got == conv && ts == target);
+        pending = std::move(done);
+    };
+    REQUIRE(w.sh->openSlackLink(w.a.permalink(conv, target)));
+    REQUIRE(pending);
+
+    w.sh->open(other);
+    pump();
+    Message late;
+    late.ts   = target;
+    late.user = w.a.me;
+    late.text = "A response for the link that is no longer active";
+    pending(true, std::move(late));
+    pump();
+    CHECK(w.sh->current() == other);
+    CHECK(!w.sh->threadOpen());
 }
 
 TEST("message jumps: Saved and Threads reveal the selected reply") {

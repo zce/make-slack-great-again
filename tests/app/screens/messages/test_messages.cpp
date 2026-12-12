@@ -146,9 +146,18 @@ struct DownloadingBackend : fake::FakeBackend {
         std::string url, to;
     };
     std::vector<Asked>       asked;
-    std::vector<std::string> resolved;         // resolveChannel ids
-    bool                     reminders = true; // Capabilities::messageReminders
+    std::vector<std::string> resolved; // resolveChannel ids
+    bool                     immediateThreadLoads = false;
+    bool                     reminders            = true; // Capabilities::messageReminders
     void         resolveChannel(const std::string &id) override { resolved.push_back(id); }
+    void         loadThread(ConvRef conv, Ts root, Done done) override {
+        if (!immediateThreadLoads) {
+            fake::FakeBackend::loadThread(conv, root, std::move(done));
+            return;
+        }
+        if (done)
+            done(true, {});
+    }
     Capabilities capabilities() const override {
         Capabilities c     = FakeBackend::capabilities();
         c.messageReminders = reminders;
@@ -1177,6 +1186,64 @@ TEST("anchoring: a thread permalink waits for a reply missing from cached messag
     CHECK_FALSE(e.list->flashing(target));
     e.store.addMessage(design, std::move(reply));
     REQUIRE(until([&] { return e.list->flashing(target); }));
+}
+
+TEST("anchoring: a cached thread target survives a refresh before the first layout") {
+    Env e(false);
+    e.backend.immediateThreadLoads = true;
+    const int64_t start  = sameDayStart(3600);
+    const Ts      rootTs = start * 1000000;
+    std::vector<model::Message> roots;
+    roots.push_back(msg(0, start, "thread root"));
+    const ConvRef conv = addConv(e.store, std::move(roots));
+    std::vector<model::Message> replies;
+    for (int i = 1; i <= 60; ++i) {
+        model::Message reply = msg(0, start + i, "cached reply");
+        reply.threadTs       = rootTs;
+        replies.push_back(std::move(reply));
+    }
+    e.store.addPage(conv, std::move(replies));
+    const Ts target = (start + 40) * 1000000;
+
+    // The cached target is available immediately, but the first layout is not.
+    // A synchronous refresh completion must not consume the only apply attempt.
+    e.list->setVisible(false);
+    auto *list = e.win->root().add<MessageList>(e.ctx);
+    list->showThread(conv, rootTs, target);
+    REQUIRE(until([&] {
+        if (!list->flashing(target))
+            return false;
+        for (int i = std::max(0, list->list().firstVisible()); i <= list->list().lastVisible(); ++i)
+            if (list->items()[size_t(i)].ts == target)
+                return true;
+        return false;
+    }));
+}
+
+TEST("anchoring: changing conversations clears the previous message flash") {
+    Env            e(false);
+    const int64_t start = sameDayStart(3600);
+    std::vector<model::Message> initial;
+    initial.push_back(msg(0, start, "the linked message"));
+    const ConvRef first = addConv(e.store, std::move(initial));
+    model::Conversation other;
+    other.id            = "C2";
+    other.name          = "other";
+    other.hasMoreBefore = false;
+    const ConvRef second = e.store.addConversation(std::move(other));
+    std::vector<model::Message> otherMessages;
+    otherMessages.push_back(msg(0, start, "same timestamp in another conversation"));
+    e.store.addPage(second, std::move(otherMessages));
+    const Ts target = start * 1000000;
+
+    e.list->showConversation(first);
+    pump(8);
+    e.list->jumpTo(target);
+    pump(4);
+    REQUIRE(e.list->flashing(target));
+    e.list->showConversation(second);
+    pump(4);
+    CHECK_FALSE(e.list->flashing(target));
 }
 
 TEST("anchoring: a jump before the first layout takes priority over the saved position") {
