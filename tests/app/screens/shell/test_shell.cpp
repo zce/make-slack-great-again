@@ -125,7 +125,7 @@ struct Harness {
     std::unique_ptr<shell::Shell> sh;
 
     // ai: the LLM layer the shell's composers see from the start (main's).
-    explicit Harness(llm::Service *ai = nullptr) {
+    explicit Harness(llm::Service *ai = nullptr, bool pumpFirst = true) {
         ctx.ai = ai;
         backend.setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
         bool done = false;
@@ -138,7 +138,8 @@ struct Harness {
         win           = std::make_unique<ui::Window>(d);
         sh            = std::make_unique<shell::Shell>(ctx, *win, settings, std::string());
         sh->open(store.findConversation("C0DESIGN"));
-        pump();
+        if (pumpFirst)
+            pump();
     }
     ConvRef conv(const char *id) const { return store.findConversation(id); }
 };
@@ -367,6 +368,55 @@ TEST("reading: hidden and covered message lists wait until they are shown") {
 
     h.sh->closeThread();
     REQUIRE(until([&] { return h.store.conversation(design).lastRead == covered; }));
+}
+
+TEST("reading: arrivals at a visible bottom are read before the next frame") {
+    Harness h;
+    h.sh->setLive(true);
+    for (const char *id : {"C0DESIGN", "D0MIRA"}) {
+        const ConvRef conv = h.conv(id);
+        h.sh->open(conv);
+        REQUIRE(until([&] {
+            const auto &c = h.store.conversation(conv);
+            return !c.messages.empty() && c.lastRead == c.messages.back().ts;
+        }));
+        const auto    &c      = h.store.conversation(conv);
+        const UserRef  author = c.isDirect() ? c.dmUser : h.store.findUser("U0MIRA");
+        const Ts       before = c.lastRead;
+        const Ts incoming = h.backend.postAs(conv, author, "visible without an unread flicker");
+        REQUIRE(incoming > before);
+        CHECK(h.store.conversation(conv).lastRead == incoming);
+        CHECK(h.store.conversation(conv).unread == 0);
+    }
+}
+
+TEST("reading: a thread opened before the first wide layout leaves the channel reading") {
+    Harness h(nullptr, false);
+    h.sh->setLive(true);
+    const ConvRef design = h.conv("C0DESIGN");
+    Ts            root   = 0;
+    for (const model::Message &m : h.store.conversation(design).messages)
+        if (m.replyCount > 0) {
+            root = m.ts;
+            break;
+        }
+    REQUIRE(root != 0);
+
+    // No window layout has happened yet: ThreadBody still has zero width.
+    h.sh->openThread(design, root);
+    pump(10);
+    auto &messages = *static_cast<screens::MessageList *>(h.sh->messagesView());
+    bool  shown    = true;
+    for (ui::View *v = &messages; v; v = v->parent())
+        shown = shown && v->visible();
+    REQUIRE(shown); // a wide window settles side by side, not covered
+    REQUIRE(until([&] {
+        const auto &c = h.store.conversation(design);
+        return !c.messages.empty() && c.lastRead == c.messages.back().ts;
+    }));
+    const Ts incoming =
+        h.backend.postAs(design, h.store.findUser("U0MIRA"), "beside the early thread");
+    CHECK(until([&] { return h.store.conversation(design).lastRead == incoming; }));
 }
 #endif
 

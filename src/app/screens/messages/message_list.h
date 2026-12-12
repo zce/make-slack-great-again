@@ -295,6 +295,7 @@ private:
     void updateTyping();
     void scheduleEdgeCheck();
     void checkEdges();
+    void markNewestRead();
     void placeToolbar();
     void syncQuickReactions(bool shown);
     void toggleQuickReaction(const std::string &name);

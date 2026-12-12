@@ -4788,6 +4788,25 @@ TEST("selection: in a message taller than the list, its end scrolled out") {
     CHECK(sel.rfind("paragraph ", 0) == 0);
 }
 
+TEST("opening: hiding and showing a list suspends and resumes reading") {
+    Env           e(true);
+    const ConvRef design = e.conv("C0DESIGN");
+    e.list->showConversation(design);
+    REQUIRE(until([&] {
+        const auto &c = e.store.conversation(design);
+        return !c.messages.empty() && c.lastRead == c.messages.back().ts;
+    }));
+
+    e.list->setVisible(false);
+    const Ts before = e.store.conversation(design).lastRead;
+    const Ts incoming =
+        e.backend.postAs(design, e.store.findUser("U0MIRA"), "while the list is hidden");
+    pump(40);
+    CHECK(e.store.conversation(design).lastRead == before);
+    e.list->setVisible(true);
+    REQUIRE(until([&] { return e.store.conversation(design).lastRead == incoming; }));
+}
+
 TEST("opening: the first unread a third down, the saved position on return") {
     Env                         e(false);
     const int64_t               t0 = sameDayStart(7200);

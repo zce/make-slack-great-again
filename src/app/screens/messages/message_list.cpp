@@ -1134,6 +1134,13 @@ void MessageList::onChange(const model::Change &ch) {
         refreshPreviews();
         return;
     }
+    // A live append to a list already at its visible bottom is read in this
+    // dispatch, avoiding a transient sidebar unread until the edge timer.
+    // Other arrivals wait for the post-layout visibility check.
+    const bool readOnArrival = _root == 0 && ch.kind == CK::Append && ch.live && visible() &&
+                               _reading && !_openPending && !_jumpTs &&
+                               !_ctx.unreadHeld(_conv, 0) &&
+                               (_list->pinned() || _list->atEnd());
     if (ch.kind == CK::Reset) {
         // A history-budget eviction may rebuild the model while this list is
         // visible. Preserve the same message/offset (or bottom pin) across
@@ -1182,6 +1189,8 @@ void MessageList::onChange(const model::Change &ch) {
     refreshPreviews();
     if (!applyJump())
         applyOpenTarget();
+    if (readOnArrival)
+        markNewestRead();
     scheduleEdgeCheck();
 }
 
@@ -1447,6 +1456,23 @@ void MessageList::scheduleEdgeCheck() {
     });
 }
 
+void MessageList::markNewestRead() {
+    const model::Conversation &c = _ctx.store().conversation(_conv);
+    if (c.messages.empty())
+        return;
+    const Ts newest = c.messages.back().ts;
+    if (newest > c.lastRead && newest != _markedTs && !c.messages.back().pending) {
+        _markedTs = newest;
+        _ctx.backend().markRead(_conv, newest);
+    } else if (newest <= c.lastRead) {
+        _markedTs = newest; // seen read: a later "mark unread" must stick
+        // Read, yet still badged (thread replies counted on the channel,
+        // a cursor moved elsewhere): the backend recounts.
+        if (c.unread || c.mentions)
+            _ctx.backend().markRead(_conv, newest);
+    }
+}
+
 void MessageList::checkEdges() {
     if (_conv == model::kNoConv)
         return;
@@ -1475,19 +1501,8 @@ void MessageList::checkEdges() {
     // Marked unread here: it stays so, new messages and all, until opened
     // again.
     if (visible() && _reading && !_jumpTs && !_openPending && !c.messages.empty() &&
-        !_ctx.unreadHeld(_conv, 0) && _list->lastVisible() >= int(_items.size()) - 1) {
-        const Ts newest = c.messages.back().ts;
-        if (newest > c.lastRead && newest != _markedTs && !c.messages.back().pending) {
-            _markedTs = newest;
-            _ctx.backend().markRead(_conv, newest);
-        } else if (newest <= c.lastRead) {
-            _markedTs = newest; // seen read: a later "mark unread" must stick
-            // Read, yet still badged (thread replies counted on the channel,
-            // a cursor moved elsewhere): the backend recounts.
-            if (c.unread || c.mentions)
-                _ctx.backend().markRead(_conv, newest);
-        }
-    }
+        !_ctx.unreadHeld(_conv, 0) && _list->lastVisible() >= int(_items.size()) - 1)
+        markNewestRead();
     const int first = _list->firstVisible();
     if (_unreadJump && !c.messages.empty() &&
         (!c.hasMoreBefore || c.messages.front().ts <= _unreadCursor)) {

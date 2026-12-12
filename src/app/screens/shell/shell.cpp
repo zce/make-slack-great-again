@@ -3806,8 +3806,10 @@ void Shell::updateReading() {
     if (_thread) {
         const auto *body = static_cast<const ThreadBody *>(_thread->parent());
         // A thread dragged over the messages hides their ancestor, not the
-        // MessageList itself. Anticipate the same covering before its layout.
-        messagesOn = messagesOn && !body->full() && !body->narrow();
+        // MessageList itself. Anticipate covering once its width is known;
+        // zero before the first layout is not a narrow window.
+        const bool covered = body->width() > 0 && (body->full() || body->narrow());
+        messagesOn         = messagesOn && !covered;
     }
     static_cast<screens::MessageList *>(_messages)->setReading(messagesOn);
     // A closed panel stays hidden; it must not keep reading in the background.
