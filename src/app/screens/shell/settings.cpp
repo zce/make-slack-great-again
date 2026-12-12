@@ -46,6 +46,7 @@ const struct {
     {"unreadsOnlyAppliesToStarred", &Settings::unreadsOnlyAppliesToStarred},
     {"animateEmoji", &Settings::animateEmoji},
     {"animateMedia", &Settings::animateMedia},
+    {"playLargeGifs", &Settings::playLargeGifs},
     {"customTrayIcon", &Settings::customTrayIcon},
     {"notifications", &Settings::notifications},
     {"notifyHuddles", &Settings::notifyHuddles},
@@ -56,6 +57,7 @@ const struct {
     {"notifyKeepInPlace", &Settings::notifyKeepInPlace},
     {"autoUpdates", &Settings::autoUpdates},
     {"minimizeToTray", &Settings::minimizeToTray},
+    {"startInTray", &Settings::startInTray},
     {"slackSession", &Settings::slackSession},
     {"trayMonochrome", &Settings::trayMonochrome},
 };
