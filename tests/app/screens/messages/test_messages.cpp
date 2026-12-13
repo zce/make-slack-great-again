@@ -4799,9 +4799,13 @@ TEST("opening: hiding and showing a list suspends and resumes reading") {
 
     e.list->setVisible(false);
     const Ts before = e.store.conversation(design).lastRead;
-    const Ts incoming =
-        e.backend.postAs(design, e.store.findUser("U0MIRA"), "while the list is hidden");
-    pump(40);
+    // The fixture can contain future-dated messages; make this a real append
+    // instead of letting postAs() insert a current-time message before them.
+    const Ts incoming = before + 1;
+    e.store.addMessage(
+        design, msgAt(e.store.findUser("U0MIRA"), incoming, "while the list is hidden")
+    );
+    pump(100); // beyond the edge-check delay: hiding itself must suppress reading
     CHECK(e.store.conversation(design).lastRead == before);
     e.list->setVisible(true);
     REQUIRE(until([&] { return e.store.conversation(design).lastRead == incoming; }));
