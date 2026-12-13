@@ -2048,6 +2048,7 @@ void Shell::buildMain(View *parent, bool flushEdges) {
 
     body->onCoveringChanged = [this](bool on) {
         _thread->setCovering(on);
+        updateReading();
         if (!on)
             return;
         // When the message pane is covered, move focus to the thread composer.
@@ -2661,6 +2662,7 @@ void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _thread->setVisible(true); // ThreadBody fits the saved width to the window
     _thread->setReading(reading()); // the reopened panel reads like any other visible one
     _splitter->setVisible(true);
+    updateReading();
 #ifndef MSGA_HAVE_MESSAGES
     _ctx.backend().loadThread(conv, root, nullptr);
 #endif
@@ -2686,6 +2688,7 @@ void Shell::closeThread() {
 #endif
     _splitter->setVisible(false);
     _ctx.backend().setActiveConversation(_current, 0);
+    updateReading();
     _composer->edit().focus();
 }
 
@@ -3268,6 +3271,7 @@ void Shell::showTab(int tab) {
         _canvas->open(_current);
     else if (tab == ConvTabs::kFiles)
         _files->open(_current);
+    updateReading();
 }
 
 // While the open conversation (its header on
@@ -3616,17 +3620,10 @@ void Shell::onChange(const model::Change &ch) {
     }
     if (!ch.isArrival() || !_live || ch.conv == kNoConv)
         return;
-    // New messages on screen are read; the others notify (an attached
-    // workspace's own observer does that, open or not).
+    // The visible MessageList owns read-cursor advancement: only it knows
+    // whether the newest row is actually on screen. Arrivals notify through
+    // the attached workspace's observer (or this one for an unattached Store).
     model::Store &st = _ctx.store();
-    if (const std::vector<model::Message> *list =
-            ch.thread ? st.replies(ch.conv, ch.thread) : &st.conversation(ch.conv).messages;
-        ch.kind == K::Append && ch.live && list && reading() && ch.conv == _current && !ch.thread &&
-        !_ctx.unreadHeld(ch.conv, 0)) // marked unread: it stays so until opened again
-        for (size_t i = list->size() - std::min<size_t>(ch.count, list->size()); i < list->size();
-             ++i)
-            if (const model::Message &m = (*list)[i]; m.user != st.me && !m.pending)
-                _ctx.backend().markRead(ch.conv, m.ts);
     if (!attached)
         messagesArrived(st, {}, ch);
 }
@@ -3805,7 +3802,16 @@ bool Shell::reading() const {
 void Shell::updateReading() {
 #ifdef MSGA_HAVE_MESSAGES
     const bool on = reading();
-    static_cast<screens::MessageList *>(_messages)->setReading(on);
+    bool       messagesOn = on && _messages->visible();
+    if (_thread) {
+        const auto *body = static_cast<const ThreadBody *>(_thread->parent());
+        // A thread dragged over the messages hides their ancestor, not the
+        // MessageList itself. Anticipate covering once its width is known;
+        // zero before the first layout is not a narrow window.
+        const bool covered = body->width() > 0 && (body->full() || body->narrow());
+        messagesOn         = messagesOn && !covered;
+    }
+    static_cast<screens::MessageList *>(_messages)->setReading(messagesOn);
     // A closed panel stays hidden; it must not keep reading in the background.
     if (_thread)
         _thread->setReading(on && threadOpen());

@@ -837,6 +837,7 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _root = root;
     _markedTs = 0; // shown again: it reads itself again (unless held)
     _ctx.store().setVisibleRange(conv, 0, root);
+    cancelJump();
     _jumpTs = jumpTarget;
     _unreadJump = false;
     const bool haveReplies =
@@ -1133,6 +1134,13 @@ void MessageList::onChange(const model::Change &ch) {
         refreshPreviews();
         return;
     }
+    // A live append to a list already at its visible bottom is read in this
+    // dispatch, avoiding a transient sidebar unread until the edge timer.
+    // Other arrivals wait for the post-layout visibility check.
+    const bool readOnArrival = _root == 0 && ch.kind == CK::Append && ch.live && visible() &&
+                               _reading && !_openPending && !_jumpTs &&
+                               !_ctx.unreadHeld(_conv, 0) &&
+                               (_list->pinned() || _list->atEnd());
     if (ch.kind == CK::Reset) {
         // A history-budget eviction may rebuild the model while this list is
         // visible. Preserve the same message/offset (or bottom pin) across
@@ -1181,6 +1189,8 @@ void MessageList::onChange(const model::Change &ch) {
     refreshPreviews();
     if (!applyJump())
         applyOpenTarget();
+    if (readOnArrival)
+        markNewestRead();
     scheduleEdgeCheck();
 }
 
@@ -1431,6 +1441,11 @@ void MessageList::setReading(bool on) {
         scheduleEdgeCheck();
 }
 
+void MessageList::visibilityChanged(bool on) {
+    if (on && _reading && _conv != model::kNoConv)
+        scheduleEdgeCheck();
+}
+
 void MessageList::scheduleEdgeCheck() {
     if (_edgeTimer)
         return;
@@ -1439,6 +1454,23 @@ void MessageList::scheduleEdgeCheck() {
         _edgeTimer = 0;
         checkEdges();
     });
+}
+
+void MessageList::markNewestRead() {
+    const model::Conversation &c = _ctx.store().conversation(_conv);
+    if (c.messages.empty())
+        return;
+    const Ts newest = c.messages.back().ts;
+    if (newest > c.lastRead && newest != _markedTs && !c.messages.back().pending) {
+        _markedTs = newest;
+        _ctx.backend().markRead(_conv, newest);
+    } else if (newest <= c.lastRead) {
+        _markedTs = newest; // seen read: a later "mark unread" must stick
+        // Read, yet still badged (thread replies counted on the channel,
+        // a cursor moved elsewhere): the backend recounts.
+        if (c.unread || c.mentions)
+            _ctx.backend().markRead(_conv, newest);
+    }
 }
 
 void MessageList::checkEdges() {
@@ -1468,20 +1500,9 @@ void MessageList::checkEdges() {
     const model::Conversation &c = _ctx.store().conversation(_conv);
     // Marked unread here: it stays so, new messages and all, until opened
     // again.
-    if (_reading && !_jumpTs && !_openPending && !c.messages.empty() &&
-        !_ctx.unreadHeld(_conv, 0) && _list->lastVisible() >= int(_items.size()) - 1) {
-        const Ts newest = c.messages.back().ts;
-        if (newest > c.lastRead && newest != _markedTs && !c.messages.back().pending) {
-            _markedTs = newest;
-            _ctx.backend().markRead(_conv, newest);
-        } else if (newest <= c.lastRead) {
-            _markedTs = newest; // seen read: a later "mark unread" must stick
-            // Read, yet still badged (thread replies counted on the channel,
-            // a cursor moved elsewhere): the backend recounts.
-            if (c.unread || c.mentions)
-                _ctx.backend().markRead(_conv, newest);
-        }
-    }
+    if (visible() && _reading && !_jumpTs && !_openPending && !c.messages.empty() &&
+        !_ctx.unreadHeld(_conv, 0) && _list->lastVisible() >= int(_items.size()) - 1)
+        markNewestRead();
     const int first = _list->firstVisible();
     if (_unreadJump && !c.messages.empty() &&
         (!c.hasMoreBefore || c.messages.front().ts <= _unreadCursor)) {
@@ -2559,6 +2580,7 @@ void MessageList::jumpToUnread() {
 }
 
 void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
+    cancelJump();
     _jumpTs      = ts;
     _jumpMissing = std::move(onMissing);
     if (applyJump() || _conv == model::kNoConv || itemIndex(ts) >= 0)
@@ -2583,6 +2605,16 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
 void MessageList::cancelJump() {
     _jumpTs      = 0;
     _jumpMissing = {};
+    // A message timestamp is conversation-scoped: its highlight cannot
+    // outlive the jump or leak into another conversation.
+    if (_flashTs) {
+        const int i = itemIndex(_flashTs);
+        _flashTs    = 0;
+        if (ui::View *v = i >= 0 ? _list->viewFor(i) : nullptr)
+            v->update();
+    }
+    _ctx.app.cancelTimer(_flashTimer);
+    _flashTimer = 0;
 }
 
 void MessageList::finishJumpPage() {
