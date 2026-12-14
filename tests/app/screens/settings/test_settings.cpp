@@ -16,6 +16,7 @@
 #include "app/spell/spell.h"
 #include "base/json.h"
 #include "base/file.h"
+#include "base/str.h"
 #include "support/test.h"
 #include "base/time.h"
 #include "plat/testing.h"
@@ -936,6 +937,22 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     auto *fontInput = static_cast<ui::TextField *>(d.find("Default"));
     REQUIRE(fontInput != nullptr);
     CHECK(fontInput->text().empty());
+    // The family list keeps each name as the font spells it; availability
+    // ignores case, and only an actually missing family warns.
+    const auto families = text::uiFontFamilies();
+    if (!families.empty()) {
+        std::string cased = families.front();
+        for (char &c : cased)
+            if (c >= 'a' && c <= 'z')
+                c = char(c - 'a' + 'A');
+        fontInput->setText(cased);
+        pump();
+        CHECK(d.find(str::concat({"Unavailable: ", cased})) == nullptr);
+    }
+    const std::string missing = "__no_such_msga_font__";
+    fontInput->setText(missing);
+    pump();
+    CHECK(d.find(str::concat({"Unavailable: ", missing})) != nullptr);
     fontInput->setText("Maple Mono NF CN");
     CHECK_STR(fontInput->text(), "Maple Mono NF CN");
     CHECK_STR(d.draft().fontFamily, "Maple Mono NF CN");

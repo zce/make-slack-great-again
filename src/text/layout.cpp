@@ -1374,6 +1374,10 @@ std::vector<std::string> uiFontFamilies() {
     return fonts::uiFamilies();
 }
 
+std::string defaultUiFamily() {
+    return fonts::defaultUiFamily();
+}
+
 bool setUiFontFamily(std::string_view family) {
     return fonts::setUiFamily(family);
 }

@@ -72,6 +72,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -577,6 +578,9 @@ class Handler(BaseHTTPRequestHandler):
                 if at >= 0:
                     form['filename'] = text[at + 10:text.find('"', at + 10)]
                 form['field'] = 'image' if 'name="image"' in text else ''
+                # The plain fields too (emoji.add's name and mode), by name.
+                for m in re.finditer(r'name="([^"]+)"\r\n\r\n([^\r]*)\r\n', text):
+                    form.setdefault(m.group(1), m.group(2))
             if path.startswith('/upload/'):
                 method = 'upload'
                 form['file_id'] = path[len('/upload/'):]

@@ -508,16 +508,21 @@ void SettingsDialog::buildAppearance() {
         field->style().width(340);
         field->setText(value);
 
-        // One editable value, no separate search/select step. The font index
-        // uses ASCII-lowercase keys; never rewrite the name the user typed.
-        const auto families = text::uiFontFamilies();
+        // One editable value, no separate search/select step. The index keeps
+        // each family as the font spells it; compare without case and never
+        // rewrite the name the user typed.
+        const auto               families = text::uiFontFamilies();
+        std::vector<std::string> keys;
+        keys.reserve(families.size());
+        for (const std::string &f : families)
+            keys.push_back(str::asciiLower(f));
+        std::sort(keys.begin(), keys.end());
         auto *warning = caption(g, {});
         warning->setVisible(false);
-        auto update = [&value, field, warning, families] {
+        auto update = [&value, field, warning, keys] {
             value = field->text();
             const std::string key = str::asciiLower(str::trim(value));
-            const bool available = key.empty() ||
-                                   std::binary_search(families.begin(), families.end(), key);
+            const bool available = key.empty() || std::binary_search(keys.begin(), keys.end(), key);
             warning->setText(available ? std::string{}
                                        : str::concat({tr("Unavailable: "), value}));
             warning->setVisible(!available);

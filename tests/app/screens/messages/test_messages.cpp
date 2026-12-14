@@ -14,6 +14,7 @@
 #include "app/screens/common/message_text.h"
 #include "app/screens/common/remote_images.h"
 #include "app/screens/messages/audio_card.h"
+#include "app/screens/messages/add_emoji.h"
 #include "app/screens/messages/emoji_picker.h"
 #include "app/screens/messages/image_cache.h"
 #include "app/screens/messages/message_dialogs.h"
@@ -1459,7 +1460,7 @@ struct ServiceBackend : fake::FakeBackend {
     Service service() const override { return svc; }
 };
 
-TEST("emoji picker: custom emoji sit under the workspace's service mark") {
+TEST("emoji: in the picker, custom emoji sit under the workspace's service mark") {
     model::Store   store;
     ServiceBackend backend{store, app().platform()};
     ImageCache     images{app().platform()};
@@ -1479,6 +1480,27 @@ TEST("emoji picker: custom emoji sit under the workspace's service mark") {
     CHECK(customTab() == gfx::Icon::Sparkles);
 }
 
+TEST("emoji: in the picker, an animated custom emoji plays in the grid and as a glyph") {
+    Env               e(false);
+    const std::string gif = asset("gifs/party-confetti.gif");
+    e.store.setCustomEmoji("confetti", gif);
+    auto *picker = EmojiPicker::show(*e.win, {400, 500, 20, 20}, e.ctx, [](const std::string &) {});
+    picker->filter("confetti");
+    REQUIRE(until([&] {
+        pump(1);
+        return e.images.pending() == 0;
+    }));
+    // The grid asked for its frames, not only the still: they are in already.
+    const int                px = int(std::lround(24 * e.win->root().windowScale()));
+    const ImageCache::Frames f  = e.images.frames({gif, px, px});
+    REQUIRE(f != nullptr);
+    CHECK(f->size() > 1);
+    picker->close();
+    pump(2);
+    auto *glyph =
+        static_cast<CachedImage *>(EmojiPicker::addGlyph(&e.win->root(), e.ctx, "confetti", 18));
+    CHECK(glyph->animated());
+}
 TEST("rich: a list item's bullet sits on its first line, however many lines it wraps to") {
     Env   e(false);
     auto *col = e.win->root().add<ui::View>();
@@ -2659,11 +2681,13 @@ TEST("actions: the viewer plays a GIF, not a still copy of it over it (issue #20
     e.list->showConversation(addConv(e.store, std::move(ms)));
     pump(8);
     const Ts ts     = t0 * 1000000;
-    // The viewer's children: the bar, then its picture layers.
+    // The viewer's children: the bar, its picture layers, then Previous /
+    // Next (this message has two pictures).
     auto     images = [](ui::View *v) {
         std::vector<CachedImage *> out;
         for (size_t i = 1; i < v->childCount(); ++i)
-            out.push_back(static_cast<CachedImage *>(v->child(i)));
+            if (v->child(i)->tooltip() != "Previous" && v->child(i)->tooltip() != "Next")
+                out.push_back(static_cast<CachedImage *>(v->child(i)));
         return out;
     };
     e.list->openFileViewer(ts, gif.path);
@@ -2744,6 +2768,90 @@ TEST("actions: an uploaded GIF plays inline by its type, its URL with no .gif") 
         REQUIRE(still > 0);
         CHECK(held("image/gif", files) > still);
     }
+}
+
+TEST("actions: the viewer goes through a message's pictures, looping, by button and arrow key") {
+    Env           e(false);
+    const int64_t t0 = sameDayStart(3600);
+    // Two pictures and a file with no preview between them (skipped).
+    model::File   a;
+    a.id     = "FA";
+    a.name   = "alex.png";
+    a.mime   = "image/png";
+    a.path   = asset("avatars/alex.png");
+    a.width  = 256;
+    a.height = 256;
+    model::File zip;
+    zip.id             = "FZ";
+    zip.name           = "notes.zip";
+    zip.mime           = "application/zip";
+    zip.path           = "/files/FZ";
+    model::File b      = a;
+    b.id               = "FB";
+    b.name             = "mira.png";
+    b.path             = asset("avatars/mira.png");
+    model::File c      = a;
+    c.id               = "FC";
+    c.name             = "deploybot.png";
+    c.path             = asset("avatars/deploybot.png");
+    model::Message m   = msg(0, t0, "pics");
+    m.extras().files   = {a, zip, b};
+    model::Message one = msg(0, t0 + 60, "one pic");
+    one.extras().files = {c};
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    ms.push_back(std::move(one));
+    e.list->showConversation(addConv(e.store, std::move(ms)));
+    pump(8);
+    const Ts ts        = t0 * 1000000;
+    auto     shownPath = [&]() -> std::string {
+        ui::Popup *v = e.win->topPopup();
+        return v && v->childCount() > 1 ? static_cast<CachedImage *>(v->child(1))->path() : "";
+    };
+    auto *h     = app().platform().testHooks();
+    // A real click: the button takes the press, the backdrop doesn't close.
+    auto  click = [&](const char *tip) {
+        ui::View *btn = findByTooltip(e.win->topPopup(), tip);
+        REQUIRE(btn != nullptr);
+        const ui::RectF br = btn->windowRect();
+        h->injectPointerMove(e.win->native(), {br.x + br.w / 2, br.y + br.h / 2});
+        pump(2);
+        h->injectButton(e.win->native(), plat::Button::Left, true);
+        h->injectButton(e.win->native(), plat::Button::Left, false);
+        pump(2);
+    };
+    auto key = [&](plat::Key k) {
+        h->injectKey(e.win->native(), k, true);
+        h->injectKey(e.win->native(), k, false);
+        pump(2);
+    };
+    e.list->openFileViewer(ts, a.path);
+    pump(2);
+    REQUIRE(e.win->topPopup() != nullptr);
+    CHECK_STR(shownPath(), a.path);
+    click("Next");
+    CHECK_STR(shownPath(), b.path); // the zip has no picture to show
+    click("Next");
+    CHECK_STR(shownPath(), a.path); // looped round
+    click("Previous");
+    CHECK_STR(shownPath(), b.path); // and back the other way
+    key(plat::Key::Left);
+    CHECK_STR(shownPath(), a.path);
+    key(plat::Key::Right);
+    CHECK_STR(shownPath(), b.path);
+    // One viewer at a time: each step replaced the last.
+    e.win->topPopup()->close();
+    pump(2);
+    CHECK(e.win->topPopup() == nullptr);
+    // A message with one picture has nothing to go through.
+    e.list->openFileViewer(ts + 60 * 1000000, c.path);
+    pump(2);
+    REQUIRE(e.win->topPopup() != nullptr);
+    CHECK(findByTooltip(e.win->topPopup(), "Next") == nullptr);
+    key(plat::Key::Right);
+    CHECK_STR(shownPath(), c.path);
+    e.win->topPopup()->close();
+    pump(2);
 }
 
 TEST("actions: a remote CSV's Preview downloads it to a temporary file, removed once read") {
@@ -6050,4 +6158,202 @@ TEST("image: a GIPHY .webp rendition falls back to the .gif at the same path") {
         screens::decodableImageUrl("https://notgiphy.com/media/a.webp"),
         "https://notgiphy.com/media/a.webp"
     );
+}
+
+TEST("emoji: a new one's name is one both services take, not one already in use") {
+    model::Store st;
+    st.setCustomEmoji("partyparrot", "https://x/p.gif");
+    CHECK(emojiNameProblem(st, "party_cat").empty());
+    CHECK(emojiNameProblem(st, "a-b_c9").empty());
+    CHECK_FALSE(emojiNameProblem(st, "").empty());
+    CHECK_FALSE(emojiNameProblem(st, "Party").empty());     // upper case
+    CHECK_FALSE(emojiNameProblem(st, "party cat").empty()); // a space
+    CHECK_FALSE(emojiNameProblem(st, "parté").empty());     // not ASCII
+    CHECK_FALSE(emojiNameProblem(st, std::string(65, 'a')).empty());
+    CHECK(emojiNameProblem(st, std::string(64, 'a')).empty());
+    CHECK_FALSE(emojiNameProblem(st, "partyparrot").empty()); // the workspace's
+    CHECK_FALSE(emojiNameProblem(st, "tada").empty());        // a standard one
+    // From a file's name: lower case, spaces as "-", the rest dropped.
+    CHECK_STR(emojiNameFromFile("/tmp/Party Cat!.GIF"), "party-cat");
+    CHECK_STR(emojiNameFromFile("C:/pics/blob_dance.png"), "blob_dance");
+    CHECK_STR(emojiNameFromFile("/tmp/.hidden"), "hidden");
+    CHECK(emojiNameFromFile("/tmp/" + std::string(80, 'x') + ".png").size() == 64);
+    // A refusal in words, whichever service's shape it comes in.
+    const std::string big = emojiUploadError("api.emoji.create.too_large.app_error");
+    CHECK(big.find("too big") != std::string::npos);
+    CHECK_STR(emojiUploadError("resized_but_still_too_large"), big); // Slack
+    const std::string taken = emojiUploadError("error_name_taken");
+    CHECK_STR(taken, "That name is already taken.");
+    CHECK_STR(emojiUploadError("api.emoji.create.duplicate.app_error"), taken);
+    CHECK(
+        emojiUploadError("api.context.permissions.app_error").find("permission") !=
+        std::string::npos
+    );
+    CHECK(emojiUploadError("api.emoji.disabled.app_error").find("turned off") != std::string::npos);
+    CHECK(emojiUploadError("model.emoji.name.app_error").find("lowercase") != std::string::npos);
+    // Not one it knows: the raw error, so it can still be looked up.
+    CHECK(emojiUploadError("something_new").find("something_new") != std::string::npos);
+}
+
+TEST("emoji: a new one is a picture of a kind msga shows, its bytes as its name says") {
+    CHECK(emojiFileProblem(asset("gifs/bouncing-ball.gif")).empty());
+    CHECK(emojiFileProblem(asset("avatars/mira.png")).empty());
+    CHECK_FALSE(emojiFileProblem(asset("fixture.json")).empty()); // not a picture
+    CHECK_FALSE(emojiFileProblem("/no/such/file.png").empty());
+    // Far past what either service takes: refused before it's read whole.
+    const std::string dir = base::test::makeTempDir("emoji-file");
+    std::string       huge;
+    REQUIRE(file::readAll(asset("avatars/mira.png"), &huge));
+    huge.resize(17u << 20);
+    const std::string big = file::join(dir, "big.png");
+    REQUIRE(file::writeAtomic(big, huge));
+    CHECK(emojiFileProblem(big).find("too big") != std::string::npos);
+    // A GIF named .png: its bytes say otherwise.
+    std::string gif;
+    REQUIRE(file::readAll(asset("gifs/bouncing-ball.gif"), &gif));
+    const std::string renamed = file::join(dir, "ball.png");
+    REQUIRE(file::writeAtomic(renamed, gif));
+    CHECK_FALSE(emojiFileProblem(renamed).empty());
+    // WebP: only where this build decodes it.
+#ifdef MSGA_GFX_WEBP
+    CHECK(emojiFileProblem(asset("webp/two-frame-anim.webp")).empty());
+#else
+    CHECK_FALSE(emojiFileProblem(asset("webp/two-frame-anim.webp")).empty());
+#endif
+    // The dialog says why in place of the preview; Upload stays off.
+    Env        e(false);
+    ui::Popup *d = showAddEmojiDialog(e.ctx, *e.win, renamed);
+    pump(2);
+    auto *upload = static_cast<ui::Clickable *>(findNamed(d, "Upload"));
+    REQUIRE(upload != nullptr);
+    CHECK_FALSE(upload->enabled());
+    d->close();
+    pump(2);
+    file::removeTree(dir);
+}
+
+TEST("emoji: the picker offers adding one where the workspace can take one") {
+    struct Hidden : fake::FakeBackend {
+        using fake::FakeBackend::FakeBackend;
+        EmojiUpload emojiUpload() const override { return {}; }
+    };
+    struct Blocked : fake::FakeBackend {
+        using fake::FakeBackend::FakeBackend;
+        EmojiUpload emojiUpload() const override { return {true, "turned off here"}; }
+    };
+    model::Store st;
+    ImageCache   images{app().platform()};
+    {
+        Hidden      be{st, app().platform()};
+        Context     ctx{app(), st, be, images};
+        EmojiPicker p(ctx, [](const std::string &) {});
+        CHECK(p.addEmojiButton() == nullptr);
+    }
+    {
+        Blocked     be{st, app().platform()};
+        Context     ctx{app(), st, be, images};
+        EmojiPicker p(ctx, [](const std::string &) {});
+        REQUIRE(p.addEmojiButton() != nullptr);
+        CHECK_FALSE(p.addEmojiButton()->enabled());
+        CHECK_STR(p.addEmojiButton()->tooltip(), "turned off here"); // why
+    }
+    {
+        fake::FakeBackend be{st, app().platform()};
+        Context           ctx{app(), st, be, images};
+        EmojiPicker       p(ctx, [](const std::string &) {});
+        REQUIRE(p.addEmojiButton() != nullptr);
+        CHECK(p.addEmojiButton()->enabled());
+        // An emoji that arrives while the picker is searched for it (Slack's
+        // list read again after an upload) shows, selected, as it lands.
+        p.search("late_one");
+        CHECK(p.cellCount() == 0);
+        st.setCustomEmoji("late_one", asset("avatars/mira.png"));
+        st.usersChanged(); // what a list reload says
+        REQUIRE(p.cellCount() == 1);
+        CHECK_STR(p.cellName(0), "late_one");
+        CHECK(p.selected() == 0);
+    }
+}
+
+TEST("emoji: the add dialog names the picture from its file and uploads it") {
+    Env               e(false);
+    const std::string gif = asset("gifs/bouncing-ball.gif");
+    ui::Popup        *d   = showAddEmojiDialog(e.ctx, *e.win, gif);
+    pump(2);
+    REQUIRE(e.win->topPopup() == d);
+    auto *upload = static_cast<ui::Clickable *>(findNamed(d, "Upload"));
+    REQUIRE(upload != nullptr);
+    CHECK(upload->enabled()); // "bouncing-ball", free
+    // Shown as Slack does, ":name:", the colons only around it.
+    const auto findEdit = [](auto &&self, ui::View *v) -> ui::TextEdit * {
+        // The innermost: the TextField around the edit has the role too.
+        for (size_t i = 0; i < v->childCount(); ++i)
+            if (ui::TextEdit *t = self(self, v->child(i)))
+                return t;
+        return v->role() == ui::Role::TextInput ? static_cast<ui::TextEdit *>(v) : nullptr;
+    };
+    ui::TextEdit *field = findEdit(findEdit, d);
+    REQUIRE(field != nullptr);
+    CHECK_STR(field->text(), ":bouncing-ball:");
+    // The colons stay: one deleted comes back, one typed inside goes, and
+    // text typed before the first moves in.
+    const auto edited = [&](const char *t) {
+        field->setText(t);
+        if (field->onChange)
+            field->onChange();
+        return field->text();
+    };
+    CHECK_STR(edited(":sdss"), ":sdss:");
+    CHECK(field->caret() == 5); // after the name, not past the colon
+    CHECK_STR(edited("sdss:"), ":sdss:");
+    CHECK_STR(edited(":sd:ss:"), ":sdss:");
+    CHECK_STR(edited("x:sdss:"), ":xsdss:");
+    CHECK_STR(edited(""), "::");
+    CHECK_FALSE(upload->enabled()); // no name yet
+    CHECK_STR(edited(":bouncing-ball:"), ":bouncing-ball:");
+    upload->activate();
+    REQUIRE(until([&] { return !e.store.emojiFor("bouncing-ball").image.empty(); }));
+    CHECK_STR(e.store.emojiFor("bouncing-ball").image, gif);
+    pump(2);
+    CHECK(e.win->topPopup() != d); // closed once added
+    // The same name again: taken, so Upload waits for another.
+    ui::Popup *again = showAddEmojiDialog(e.ctx, *e.win, gif);
+    pump(2);
+    auto *up2 = static_cast<ui::Clickable *>(findNamed(again, "Upload"));
+    REQUIRE(up2 != nullptr);
+    CHECK_FALSE(up2->enabled());
+    CHECK(findNamed(again, "That name is already taken.") != nullptr);
+    // Another name typed with its colons: they're not part of it.
+    ui::TextEdit *field2 = findEdit(findEdit, again);
+    REQUIRE(field2 != nullptr);
+    field2->setText(":ball_two:");
+    if (field2->onChange)
+        field2->onChange();
+    CHECK(up2->enabled());
+    up2->activate();
+    REQUIRE(until([&] { return !e.store.emojiFor("ball_two").image.empty(); }));
+    CHECK(e.store.emojiFor(":ball_two:").image.empty());
+    pump(2);
+    // Opened from a picker (a message's reactions, say): once added, the
+    // picker is back, the new emoji selected, and picking it reacts.
+    std::string  picked;
+    PickerReturn back{{200, 300, 30, 30}, [&](const std::string &n) { picked = n; }};
+    ui::Popup   *third = showAddEmojiDialog(e.ctx, *e.win, gif, back);
+    pump(2);
+    ui::TextEdit *field3 = findEdit(findEdit, third);
+    REQUIRE(field3 != nullptr);
+    field3->setText(":ball_three:");
+    if (field3->onChange)
+        field3->onChange();
+    static_cast<ui::Clickable *>(findNamed(third, "Upload"))->activate();
+    REQUIRE(until([&] { return !e.store.emojiFor("ball_three").image.empty(); }));
+    pump(4);
+    auto *picker = static_cast<EmojiPicker *>(e.win->topPopup());
+    REQUIRE(picker != nullptr);
+    REQUIRE(picker != third);
+    REQUIRE(picker->selected() >= 0);
+    CHECK_STR(picker->cellName(size_t(picker->selected())), "ball_three");
+    picker->pick(picker->cellName(size_t(picker->selected())));
+    pump(2);
+    CHECK_STR(picked, "ball_three");
 }
