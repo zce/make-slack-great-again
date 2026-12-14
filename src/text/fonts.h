@@ -46,9 +46,12 @@ bool init(std::string *error);
 // Frees every loaded face and file mapping (text::shutdown).
 void shutdown();
 
-// Installed non-colour families in stable alphabetical order (lowercase keys).
+// Installed non-colour families, as the fonts spell them, in stable
+// case-insensitive alphabetical order.
 std::vector<std::string> uiFamilies();
-// Empty selects the default; an unavailable family falls back and returns false.
+// The family the UI uses when none is set.
+std::string              defaultUiFamily();
+// Empty or unavailable selects the default. True when the selection changed.
 // Call before creating views (existing layouts cannot change fonts in place).
 bool setUiFamily(std::string_view family);
 bool setMonoFamily(std::string_view family);

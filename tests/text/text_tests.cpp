@@ -174,6 +174,45 @@ void rtl() {
     CHECK(h.offset >= 4 && h.offset <= 12);
 }
 
+std::string lower(std::string s) {
+    for (char &c : s)
+        c = c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    return s;
+}
+
+// The default UI family: any case in, the installed family out; empty or
+// unavailable means the default; the selection reports whether it changed.
+void uiFamily() {
+    const std::vector<std::string> fams = text::uiFontFamilies();
+    const std::string              def  = text::defaultUiFamily();
+    const std::string              mono = fonts::familyName(fonts::primary(Style{.mono = true}));
+    std::printf("  %zu ui families, default %s\n", fams.size(), def.c_str());
+    CHECK(!fams.empty());
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
+    for (size_t i = 1; i < fams.size(); ++i) // sorted, one entry per family
+        CHECK(lower(fams[i - 1]) < lower(fams[i]));
+    CHECK(std::find(fams.begin(), fams.end(), def) != fams.end());
+    std::string other;
+    for (const std::string &f : fams)
+        if (lower(f) != lower(def) && lower(f) != mono) {
+            other = f;
+            break;
+        }
+    if (other.empty()) {
+        std::printf("  (one family installed; switching skipped)\n");
+    } else {
+        CHECK(text::setUiFontFamily(lower(other))); // any case
+        CHECK(fonts::familyName(fonts::primary(Style{})) == lower(other));
+        CHECK(fonts::familyName(fonts::primary(Style{.weight = Weight::Bold})) == lower(other));
+        CHECK(fonts::familyName(fonts::primary(Style{.mono = true})) == mono);
+        CHECK(!text::setUiFontFamily(other)); // already set: nothing changed
+        CHECK(text::setUiFontFamily({}));     // back to the default
+    }
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
+    CHECK(!text::setUiFontFamily("No Such Font 259")); // already the default
+    CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
+}
+
 void cjkFallback() {
     Style mono;
     mono.mono = true;
@@ -208,29 +247,42 @@ void cjkFallback() {
 void uiFontFamily() {
     const auto names = uiFontFamilies();
     CHECK(!names.empty());
-    CHECK(std::is_sorted(names.begin(), names.end()));
+    CHECK(std::is_sorted(
+        names.begin(), names.end(), [](const std::string &a, const std::string &b) {
+            return lower(a) < lower(b);
+        }
+    ));
     const std::string original = fonts::familyName(fonts::primary(Style{}));
     Style mono;
     mono.mono = true;
     const std::string originalMono = fonts::familyName(fonts::primary(mono));
     const auto originalEmoji = fonts::emoji();
-    CHECK(std::find(names.begin(), names.end(), original) != names.end());
-    if (!names.empty()) {
-        const std::string &chosen = names.back();
+    CHECK(std::any_of(names.begin(), names.end(), [&](const std::string &f) {
+        return lower(f) == original;
+    }));
+    std::string chosen;
+    for (const std::string &f : names)
+        if (lower(f) != original) {
+            chosen = f;
+            break;
+        }
+    if (chosen.empty()) {
+        std::printf("  (one family installed; switching skipped)\n");
+    } else {
         std::string cased = chosen;
         for (char &c : cased)
             if (c >= 'a' && c <= 'z')
                 c = char(c - 'a' + 'A');
         CHECK(setUiFontFamily(cased)); // UI keeps e.g. "Maple Mono NF CN"
-        CHECK(fonts::familyName(fonts::primary(Style{})) == chosen);
-        CHECK(setUiFontFamily("  " + cased + "  ")); // copy/paste whitespace
-        CHECK(fonts::familyName(fonts::primary(Style{})) == chosen);
+        CHECK(fonts::familyName(fonts::primary(Style{})) == lower(chosen));
+        CHECK(!setUiFontFamily("  " + cased + "  ")); // already selected
+        CHECK(fonts::familyName(fonts::primary(Style{})) == lower(chosen));
         CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
         CHECK(fonts::emoji() == originalEmoji);
+        CHECK(setUiFontFamily({})); // back to the default
+        CHECK(fonts::familyName(fonts::primary(Style{})) == original);
     }
     CHECK(!setUiFontFamily("__missing_msga_ui_font__"));
-    CHECK(fonts::familyName(fonts::primary(Style{})) == original);
-    CHECK(setUiFontFamily({}));
     CHECK(fonts::familyName(fonts::primary(Style{})) == original);
 }
 
@@ -241,21 +293,28 @@ void monoFontFamily() {
     Style mono;
     mono.mono = true;
     const std::string originalMono = fonts::familyName(fonts::primary(mono));
-    if (!names.empty()) {
-        const std::string &chosen = names.back();
+    std::string chosen;
+    for (const std::string &f : names)
+        if (lower(f) != originalMono) {
+            chosen = f;
+            break;
+        }
+    if (chosen.empty()) {
+        std::printf("  (one family installed; switching skipped)\n");
+    } else {
         std::string cased = chosen;
         for (char &c : cased)
             if (c >= 'a' && c <= 'z')
                 c = char(c - 'a' + 'A');
         CHECK(setMonoFontFamily(cased));
-        CHECK(fonts::familyName(fonts::primary(mono)) == chosen);
+        CHECK(fonts::familyName(fonts::primary(mono)) == lower(chosen));
         CHECK(fonts::familyName(fonts::primary(Style{})) == originalUi);
-        CHECK(setMonoFontFamily("  " + cased + "  "));
-        CHECK(fonts::familyName(fonts::primary(mono)) == chosen);
+        CHECK(!setMonoFontFamily("  " + cased + "  ")); // already selected
+        CHECK(fonts::familyName(fonts::primary(mono)) == lower(chosen));
+        CHECK(setMonoFontFamily({})); // back to the default
+        CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
     }
     CHECK(!setMonoFontFamily("__missing_msga_mono_font__"));
-    CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
-    CHECK(setMonoFontFamily({}));
     CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
 }
 
@@ -1242,6 +1301,7 @@ constexpr Case kCases[] = {
     {"colrv1", colrV1},
     {"rtl", rtl},
     {"cjk_fallback", cjkFallback},
+    {"ui_family", uiFamily},
     {"ui_font_family", uiFontFamily},
     {"mono_font_family", monoFontFamily},
     {"hit_roundtrip", hitRoundtrip},

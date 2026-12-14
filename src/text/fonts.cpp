@@ -26,8 +26,8 @@ namespace text::fonts {
 
 namespace {
 
-// The fixed preference order (no fontconfig): first installed family wins.
-// An app setting can override these later. The OS's own first: Segoe UI
+// The fixed preference order (no fontconfig): first installed family wins
+// (the UI one unless setUiFamily() picked another). The OS's own first: Segoe UI
 // on Windows (the system message font), San Francisco on macOS (the system
 // UI font); and for code the CSS "monospace": Courier New on Windows, Menlo on macOS.
 constexpr const char *kUiFamilies[] = {
@@ -135,9 +135,19 @@ State *g = nullptr;
 
 using str::startsWith;
 
-int findFamily(const char *name) {
+// strcmp ignoring ASCII case: the index keeps names as the fonts spell
+// them, and "DejaVu Sans" and "Dejavu Sans" are one family.
+int icmp(const char *a, const char *b) {
+    for (;; ++a, ++b) {
+        const int d = uint8_t(str::asciiLower(*a)) - uint8_t(str::asciiLower(*b));
+        if (d || !*a)
+            return d;
+    }
+}
+
+int findFamily(std::string_view name) {
     for (size_t i = 0; i < g->fams.size(); ++i)
-        if (!std::strcmp(g->ix.str(g->fams[i].name), name))
+        if (str::iequals(g->ix.str(g->fams[i].name), name))
             return int(i);
     return -1;
 }
@@ -151,13 +161,15 @@ int findSelectableFamily(const std::string &key) {
 
 bool selectFamily(std::string_view family, int fallback, int &slot) {
     const std::string key = str::asciiLower(str::trim(family));
-    if (key.empty()) {
-        slot = fallback;
-        return true;
+    int               found = fallback;
+    if (!key.empty()) {
+        if (const int i = findSelectableFamily(key); i >= 0)
+            found = i;
     }
-    const int found = findSelectableFamily(key);
-    slot = found >= 0 ? found : fallback;
-    return found >= 0;
+    if (found == slot)
+        return false;
+    slot = found;
+    return true;
 }
 
 // "noto sans cjk jp" etc. from the locale, so Han characters get the
@@ -182,8 +194,9 @@ const char *cjkFamily() {
 }
 
 int rankFamily(const Family &f, const char *cjk) {
-    const char    *n    = g->ix.str(f.name);
-    const FaceRec &face = g->ix.faces[f.faces[0]];
+    const std::string low  = str::asciiLower(g->ix.str(f.name));
+    const char       *n    = low.c_str();
+    const FaceRec    &face = g->ix.faces[f.faces[0]];
     if (face.flags & kColor)
         return 90; // emoji fonts are chosen explicitly, not as text fallback
     if (!std::strcmp(n, cjk))
@@ -207,12 +220,12 @@ void buildFamilies() {
     // Index as tie-break keeps the order stable without std::stable_sort's
     // extra merge-sort instantiations.
     std::sort(order.begin(), order.end(), [&](uint16_t a, uint16_t b) {
-        const int c = std::strcmp(name(a), name(b));
+        const int c = icmp(name(a), name(b));
         return c ? c < 0 : a < b;
     });
     g->famOfFace.assign(order.size(), 0);
     for (uint16_t f : order) {
-        if (g->fams.empty() || std::strcmp(g->ix.str(g->fams.back().name), name(f)) != 0)
+        if (g->fams.empty() || icmp(g->ix.str(g->fams.back().name), name(f)) != 0)
             g->fams.push_back({g->ix.faces[f].family, {}, 50});
         g->fams.back().faces.push_back(f);
         g->famOfFace[f] = uint16_t(g->fams.size() - 1);
@@ -517,6 +530,10 @@ std::vector<std::string> uiFamilies() {
     return names;
 }
 
+std::string defaultUiFamily() {
+    return g ? g->ix.str(g->fams[size_t(g->defaultUi)].name) : std::string();
+}
+
 bool setUiFamily(std::string_view family) {
     return g && selectFamily(family, g->defaultUi, g->ui);
 }
@@ -740,7 +757,7 @@ bool rasterize(FontKey k, uint32_t glyph, uint32_t ppem64, int phase, Raster *ou
 std::string familyName(FontKey k) {
     if (k == kNoFont)
         return {};
-    return g->ix.str(g->ix.faces[faceOf(k)].family);
+    return str::asciiLower(g->ix.str(g->ix.faces[faceOf(k)].family));
 }
 
 size_t faceCount() {
