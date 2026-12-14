@@ -206,7 +206,7 @@ void uiFamily() {
         CHECK(fonts::familyName(fonts::primary(Style{.weight = Weight::Bold})) == lower(other));
         CHECK(fonts::familyName(fonts::primary(Style{.mono = true})) == mono);
         CHECK(!text::setUiFontFamily(other)); // already set: nothing changed
-        CHECK(text::setUiFontFamily({}));          // back to the default
+        CHECK(text::setUiFontFamily({}));     // back to the default
     }
     CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
     CHECK(!text::setUiFontFamily("No Such Font 259")); // already the default
