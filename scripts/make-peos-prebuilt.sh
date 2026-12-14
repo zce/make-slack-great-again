@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # msga's C++ core for PEOS (personal-os), compiled outside the OS: the
 # prebuilt/ folder of the package peos-research/msga (its CONTRACT.md 3),
-# which the OS links with the port it compiles itself. The release CI runs
-# this (.github/workflows/release.yml, job peos); so can anyone, on Linux
-# with clang 21 (the C++ runtime's LLVM major), llvm-ar, CMake and Ninja.
+# which the OS links with the port it compiles itself. The upstream release
+# CI runs this (.github/workflows/release.yml, job peos); the MSGA fork does
+# not publish the PEOS package and builds this locally when needed. It needs
+# Linux with clang 21 (the C++ runtime's LLVM major), llvm-ar, CMake and Ninja.
 #
 #   scripts/make-peos-prebuilt.sh [--build <dir>] <out>
 #     <out>:    the prebuilt/ folder to write: made, or replaced whole when it

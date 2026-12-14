@@ -91,3 +91,14 @@ if(MSGA_PORT AND CMAKE_GENERATOR MATCHES "Ninja" AND TARGET msga)
                 ${MSGA_ROOT}/scripts/port-allow-iso.txt)
     set_tests_properties(port_symbol_audit PROPERTIES LABELS port)
 endif()
+
+# ── The PEOS C library ABI snapshot ─────────────────────────────────────────
+# src/plat/peos-c-abi is vendored byte-for-byte from personal-os's SDK and
+# carries its own SHA-256 manifest (scripts/peos-c-abi.sh check): keep it
+# honest even though the fork's normal builds never compile against it.
+find_program(MSGA_BASH NAMES bash)
+if(MSGA_BASH AND EXISTS "${MSGA_ROOT}/scripts/peos-c-abi.sh")
+    add_test(NAME peos_c_abi_snapshot
+        COMMAND ${MSGA_BASH} ${MSGA_ROOT}/scripts/peos-c-abi.sh check
+                ${MSGA_ROOT}/src/plat/peos-c-abi)
+endif()
