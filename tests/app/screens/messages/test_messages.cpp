@@ -4003,6 +4003,29 @@ TEST("loading: a failed first history page stops paging and reports the error") 
     CHECK_STR(errors.front(), "Couldn't load messages: channel_not_found");
 }
 
+TEST("loading: an explicit jump retries history after a failed first page") {
+    using State = MessageList::State;
+    HoldEnv       e;
+    const ConvRef c      = e.conv("C3");
+    const Ts      target = 5000 * 1000000LL;
+    e.list->showConversation(c);
+    REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+    e.backend.history[0](false, "channel_not_found");
+    pump(200);
+    CHECK(e.list->state() == State::Error);
+    bool missing = false;
+    e.list->jumpTo(target, [&] { missing = true; });
+    REQUIRE(until([&] { return e.backend.history.size() == 2; }));
+    std::vector<model::Message> page;
+    page.push_back(msgAt(e.mira, target, "the target"));
+    e.store.addPage(c, std::move(page));
+    e.store.updateConversation(c, [](model::Conversation &x) { x.hasMoreBefore = false; });
+    e.backend.history[1](true, {});
+    pump(8);
+    CHECK(e.list->flashing(target));
+    CHECK_FALSE(missing);
+}
+
 TEST("loading: a failed thread page reports the error without staying loading") {
     using State = MessageList::State;
     HoldEnv                  e;
@@ -4070,6 +4093,31 @@ TEST("loading: a thread shows the ring, not its root, until the replies are in")
     e.store.addPage(c, std::move(replies));
     pump();
     CHECK(e.list->items().empty()); // still the page's to deliver
+    e.backend.threads.front()(true, {});
+    pump();
+    CHECK(e.list->state() == State::None);
+    size_t messages = 0;
+    for (const auto &it : e.list->items())
+        messages += it.kind == Kind::Message;
+    CHECK(messages == 2);
+}
+
+TEST("loading: cached replies without their root stay loading until the refresh brings it") {
+    using State = MessageList::State;
+    HoldEnv       e;
+    const ConvRef c    = e.conv("C5");
+    const Ts      root = 3000 * 1000000LL;
+    model::Message reply = msg(e.mira, 3001, "a cached reply");
+    reply.threadTs       = root;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    REQUIRE(e.store.replies(c, root) != nullptr);
+    REQUIRE(e.store.findMessage(c, root) == nullptr);
+    e.list->showThread(c, root);
+    CHECK(e.list->state() == State::Loading);
+    REQUIRE(e.backend.threads.size() == 1);
+    e.store.setThreadRoot(c, msg(e.mira, 3000, "root"));
     e.backend.threads.front()(true, {});
     pump();
     CHECK(e.list->state() == State::None);
@@ -6430,6 +6478,23 @@ TEST(
     e.list->react(inStoreTs, "tada", true);
     pump(2);
     CHECK(mine(inStoreTs, "tada"));
+    // Save works from the Store's list for a copy the Store lacks.
+    const auto menuLabels = [&](Ts ts) {
+        std::string out;
+        for (const ui::MenuItem &it : e.list->menuItems(ts)) {
+            if (!out.empty())
+                out += '|';
+            out += it.separator ? "-" : it.label;
+        }
+        return out;
+    };
+    CHECK(menuLabels(oldTs).find("Save for later") != std::string::npos);
+    e.list->runMenuAction(oldTs, MessageList::kSave);
+    CHECK(e.store.findSaved(c, oldTs) != nullptr);
+    CHECK(menuLabels(oldTs).find("Remove from saved") != std::string::npos);
+    e.list->runMenuAction(oldTs, MessageList::kUnsave);
+    CHECK(e.store.findSaved(c, oldTs) == nullptr);
+    CHECK(menuLabels(oldTs).find("Save for later") != std::string::npos);
 }
 
 namespace {

@@ -4387,6 +4387,7 @@ TEST("threads page: the sidebar entry opens the followed threads, newest first")
     CHECK(h.sh->composer().visible());
 }
 
+#ifdef MSGA_HAVE_MESSAGES
 TEST("threads page: fixed cards keep their menu grouping and hover actions") {
     Harness h;
     h.sh->showPage(shell::Shell::Page::Threads);
@@ -4437,6 +4438,7 @@ TEST("threads page: fixed cards keep their menu grouping and hover actions") {
     auto *menu = static_cast<ui::Menu *>(h.win->topPopup());
     CHECK(labels(menu->items()).find("Reply in thread") == std::string::npos);
 }
+#endif
 
 TEST("threads page: a card's reply box posts into the thread and the card follows") {
     Harness h;
@@ -4481,6 +4483,41 @@ TEST("threads page: fixed card Open thread marks the card read and opens its thr
     CHECK(h.sh->threadOpen());
     CHECK(!card.unread());
     CHECK_FALSE(card.newPill()->visible());
+}
+
+TEST("threads page: clicking a fixed card row opens its thread") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &card = page.card(0);
+    const ConvRef conv = card.conv();
+    auto *root = static_cast<screens::MessageList *>(card.rootList());
+    REQUIRE(root);
+    pump(4);
+    REQUIRE(root->list().viewFor(0) != nullptr);
+    const ui::RectF r = root->list().viewFor(0)->windowRect();
+    // Click a point over the message's plain text (not a link or preview).
+    ui::PointF at;
+    bool       onText = false;
+    for (float y = r.y + 4; y < r.y + r.h && !onText; y += 4)
+        for (float x = r.x + 4; x < r.x + r.w - 4; x += 8)
+            if (root->textPosAt({x, y}).ts == card.root()) {
+                at     = {x, y};
+                onText = true;
+                break;
+            }
+    REQUIRE(onText);
+    auto *hooks = app().platform().testHooks();
+    hooks->injectPointerMove(h.win->native(), {at.x, at.y});
+    pump(2);
+    hooks->injectButton(h.win->native(), plat::Button::Left, true);
+    hooks->injectButton(h.win->native(), plat::Button::Left, false);
+    for (int i = 0; i < 120 && !h.sh->threadOpen(); ++i)
+        app().pump(5);
+    CHECK(h.sh->threadOpen());
+    CHECK(h.sh->current() == conv);
 }
 
 TEST("threads page: a card draws its messages as the list does, Reply in thread its reply box") {
@@ -4565,6 +4602,7 @@ TEST("threads page: a message opens its thread; the channel name its channel") {
     CHECK(!h.sh->threadOpen());
     waitForThreads(page);
     REQUIRE(page.cardCount() > 0);
+#ifdef MSGA_HAVE_MESSAGES
     const Ts   root      = page.card(0).root();
     auto      &list      = *static_cast<screens::MessageList *>(h.sh->messagesView());
     // The thread's root on screen in the channel list, flashed.
@@ -4591,6 +4629,12 @@ TEST("threads page: a message opens its thread; the channel name its channel") {
     CHECK(h.sh->current() == conv);
     CHECK(h.sh->threadOpen());
     CHECK(rootShown()); // the channel behind the panel too
+#else
+    page.onOpenChannel(conv, page.card(0).root());
+    CHECK(h.sh->current() == conv);
+    CHECK(!h.sh->pageOpen(shell::Shell::Page::Threads));
+    CHECK(!h.sh->threadOpen());
+#endif
 }
 
 TEST("threads page: participants, and a feed that can't be loaded") {
