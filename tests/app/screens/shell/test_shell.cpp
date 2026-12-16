@@ -4467,6 +4467,22 @@ TEST("threads page: a card's reply box posts into the thread and the card follow
 }
 
 #ifdef MSGA_HAVE_MESSAGES
+TEST("threads page: fixed card Open thread marks the card read and opens its thread") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &card = page.card(0);
+    auto *root = static_cast<screens::MessageList *>(card.rootList());
+    REQUIRE(root);
+    root->runMenuAction(card.root(), screens::MessageList::kOpenThread);
+    pump(2);
+    CHECK(h.sh->threadOpen());
+    CHECK(!card.unread());
+    CHECK_FALSE(card.newPill()->visible());
+}
+
 TEST("threads page: a card draws its messages as the list does, Reply in thread its reply box") {
     Harness h;
     h.sh->showPage(shell::Shell::Page::Threads);

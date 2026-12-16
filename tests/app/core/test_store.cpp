@@ -880,6 +880,17 @@ TEST("store: mention keywords are whole words, in any case or as written") {
     CHECK_FALSE(f.s.mentionsMe("bed"));
 }
 
+TEST("store: mention keywords clear with the workspace") {
+    Fixture f;
+    f.s.setMentionKeywords({"bed"}, {"Andrew"});
+    CHECK(f.s.hasMentionKeywords());
+    CHECK(f.s.mentionsMe("bed"));
+    f.s.clear();
+    CHECK_FALSE(f.s.hasMentionKeywords());
+    CHECK_FALSE(f.s.mentionsMe("bed"));
+    CHECK_FALSE(f.s.mentionsMe("Andrew"));
+}
+
 TEST("store: thread replies update their root") {
     Fixture f;
     f.s.addPage(f.c, page({100}, f.mira));
