@@ -4,11 +4,11 @@
 #include "base/str.h"
 #include "base/time.h"
 #include "gfx/icons_generated.h"
+#include "text/text.h"
 #include "app/screens/common/message_rules.h"
-#include "app/screens/common/message_text.h"
 #ifdef MSGA_HAVE_MESSAGES
+#include "app/screens/messages/message_list.h"
 #include "app/screens/messages/rich.h"
-#include "app/screens/messages/emoji_picker.h"
 #endif
 
 #include <algorithm>
@@ -25,24 +25,19 @@ namespace shell {
 
 namespace {
 
-// One message inside a card: avatar, name and time
+#ifndef MSGA_HAVE_MESSAGES
+// One message inside a card (a build without the message list): avatar, name and time
 // over the rich body, a one-line summary of attached files. A click outside
 // a link opens the real thread.
-// The same compact message actions as the conversation toolbar. Actions
-// overlay the row on hover, without taking space away from its text.
 class MessageRow final : public Clickable {
 public:
-    enum Action { React = 1, Forward, Save, More };
-
-    MessageRow(screens::Context &ctx, Avatars &avatars, ConvRef conv, const model::Message &m)
-        : _ctx(ctx), _conv(conv), _ts(m.ts) {
+    MessageRow(screens::Context &ctx, Avatars &avatars, const model::Message &m) {
         setLook({C::None, C::None, C::None, C::None, 0});
-        setCursor(plat::Cursor::Hand);
-        style().stack();
-        auto *content = add<View>();
-        const model::Store &st = ctx.store();
-        View *col = fillMessageRow(
-            content, avatars,
+        setCursor(plat::Cursor::Hand); // the whole row opens the thread
+        const model::Store &st  = ctx.store();
+        View               *col = fillMessageRow(
+            this,
+            avatars,
             std::string(screens::authorName(st, m)),
             screens::authorAvatar(st, m),
             base::dateTimeLabel(model::tsSecs(m.ts), ctx.backend().nowSecs())
@@ -64,78 +59,13 @@ public:
             line->add<Label>(
                 files.size() == 1 ? files.front().name
                                   : arg(tr("%1 files"), str::number(int64_t(files.size()))),
-                Font::Body, C::TextMuted
+                Font::Body,
+                C::TextMuted
             );
         }
-        _bar = add<View>();
-        _bar->style().row().padding(4, 2).spacing(2).items(Align::Center);
-        _bar->setBackground(C::Surface, 6);
-        _bar->setBorder(C::Border);
-        auto addAction = [this](gfx::Icon icon, const char *label, int id) {
-            auto *b = _bar->add<IconButton>(icon, tr(label));
-            b->style().size(28, 28).noShrink();
-            b->setIconSize(15);
-            b->setFocusable(false);
-            b->onClick = [this, id, b] {
-                if (onAction) {
-                    const RectF r = b->windowRect();
-                    onAction(_ts, id, {r.x, r.y + r.h});
-                    if (id == Save)
-                        refreshSave();
-                }
-            };
-            return b;
-        };
-        addAction(gfx::Icon::Smile, "Add reaction", React);
-        auto *forward = addAction(gfx::Icon::Forward, "Forward message", Forward);
-        forward->setVisible(bool(ctx.forwardMessage));
-        _save = addAction(gfx::Icon::Bookmark, "Save for later", Save);
-        _save->setVisible(ctx.backend().capabilities().messageReminders);
-        refreshSave();
-        addAction(gfx::Icon::MoreHorizontal, "More actions", More);
-        _bar->setVisible(false);
     }
-
-    std::function<void(Ts, int, PointF)> onAction;
-
-    void layout() override {
-        View::layout();
-        if (_bar->visible()) {
-            const SizeF size = _bar->measure(width(), height());
-            _bar->setFrame({
-                std::max(0.f, width() - size.w - 4), 0, size.w, size.h
-            });
-        }
-    }
-    bool onEvent(Event &e) override {
-        if (e.type == EventType::ContextMenu) {
-            if (onAction) {
-                onAction(_ts, More, e.windowPos);
-                return true;
-            }
-        } else if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave) {
-            if (e.type == EventType::PointerEnter)
-                refreshSave();
-            _bar->setVisible(e.type == EventType::PointerEnter);
-        }
-        return Clickable::onEvent(e);
-    }
-
-private:
-    void refreshSave() {
-        if (!_save)
-            return;
-        const bool saved = bool(_ctx.store().findSaved(_conv, _ts));
-        _save->setIcon(saved ? gfx::Icon::BookmarkFilled : gfx::Icon::Bookmark);
-        _save->setTooltip(saved ? tr("Remove from saved") : tr("Save for later"));
-    }
-
-    screens::Context &_ctx;
-    ConvRef           _conv = model::kNoConv;
-    Ts                _ts = 0;
-    View             *_bar = nullptr;
-    IconButton       *_save = nullptr;
 };
+#endif
 
 } // namespace
 
@@ -177,6 +107,14 @@ std::string threadParticipants(const model::Store &store, const model::Message &
 
 // ── Card ────────────────────────────────────────────────────────────────────
 
+// What a card's body adds beside its message rows' own gutter, to line its
+// other children up with them (0 where the rows are this page's own).
+#ifdef MSGA_HAVE_MESSAGES
+constexpr float kGutter = 16;
+#else
+constexpr float kGutter = 0;
+#endif
+
 ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     : _page(page), _item(std::move(item)) {
     screens::Context &ctx = page._ctx;
@@ -186,11 +124,22 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     style().spacing(12);
     auto *head = add<View>();
     head->style().spacing(2);
-    View *nameRow = cardHeader(head, ctx.store(), _item.conv, [this] {
+    View *nameRow        = cardHeader(head, ctx.store(), _item.conv, [this] {
         if (_page.onOpenChannel)
-            _page.onOpenChannel(_item.conv);
+            _page.onOpenChannel(_item.conv, _item.root.ts);
     });
-    auto *pill    = nameRow->add<Label>(tr("New"), Font::PlateName, C::AccentText);
+    _channelLink         = nameRow->child(1); // the name (after its glyph)
+    // Beside it, smaller: the thread itself, as "Show N more replies" opens
+    // it (the channel at the root, the thread in the side panel).
+    auto       *openLink = nameRow->add<TextLink>(tr("Open thread"), Font::Small, C::Link, false);
+    // On the name's baseline: both at the row's foot, the smaller text
+    // raised by what its descent is short of the name's.
+    const float drop     = text::metrics(font(Font::BodyBold), 1).descent -
+                           text::metrics(font(Font::Small), 1).descent;
+    openLink->style().alignSelf(Align::End).margins(6, 0, 0, std::max(0.f, drop));
+    openLink->onClick = [this] { openThread(); };
+    _openLink         = openLink;
+    auto *pill        = nameRow->add<Label>(tr("New"), Font::PlateName, C::AccentText);
     pill->setBackground(C::Badge, 8);
     pill->style().padding(8, 1).noShrink();
     pill->setVisible(unread());
@@ -198,9 +147,26 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     head->add<Label>(participants(), Font::Small, C::TextMuted)->setMaxLines(1);
 
     _body = cardBody(this);
-    auto *rootRow = _body->add<MessageRow>(ctx, page._avatars, _item.conv, _item.root);
-    rootRow->onClick = [this] { openThread(_item.root.ts); };
-    rootRow->onAction = [this](Ts ts, int action, PointF at) { messageAction(ts, action, at); };
+#ifdef MSGA_HAVE_MESSAGES
+    // The root and its latest replies as the message list draws them —
+    // previews, reactions, the hover toolbar — sized to fit; its Reply in
+    // thread is this card's reply box.
+    // The rows bring their own 16-px gutter: the body keeps 8 of its 24,
+    // so the avatars sit where they did; the link, button and reply box
+    // take the other 16 (kGutter).
+    _body->style().padding(8, 16, 8, 16);
+    auto                       *root = _body->add<screens::MessageList>(ctx);
+    std::vector<model::Message> rootCopy;
+    rootCopy.push_back(_item.root.clone());
+    root->showFixed(_item.conv, std::move(rootCopy));
+    root->onReply      = [this](model::ConvRef, Ts) { showComposer(); };
+    root->onOpenThread = [this](Ts ts) { openThread(ts); };
+    _rootList          = root;
+#else
+    _body->add<MessageRow>(ctx, page._avatars, _item.root)->onClick = [this] {
+        openThread(_item.root.ts);
+    };
+#endif
     // "Show N more replies": the rest lives in the thread panel.
     const int hidden = int(_item.root.replyCount) - int(_item.latestReplies.size());
     if (hidden > 0) {
@@ -212,9 +178,17 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
             true
         );
         more->onClick = [this] { openThread(); };
+        more->style().margins(kGutter, 0, kGutter, 0);
     }
+#ifdef MSGA_HAVE_MESSAGES
+    auto *replies    = _body->add<screens::MessageList>(ctx);
+    replies->onReply      = [this](model::ConvRef, Ts) { showComposer(); };
+    replies->onOpenThread = [this](Ts ts) { openThread(ts); };
+    _replies              = replies;
+#else
     _replies = _body->add<View>();
     _replies->style().spacing(4);
+#endif
     rebuildReplies();
     _latest = _item.root.latestReply;
     for (const model::Message &m : _item.latestReplies)
@@ -222,7 +196,7 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     _replyBtn =
         _body->add<Button>(tr("Reply in thread…"), Button::Kind::Secondary, Button::Form::Small);
     _replyBtn->setFocusable(false);
-    _replyBtn->style().alignSelf(Align::Start).margins(0, 4, 0, 0);
+    _replyBtn->style().alignSelf(Align::Start).margins(kGutter, 4, 0, 0);
     _replyBtn->onClick = [this] { showComposer(); };
 }
 
@@ -235,107 +209,28 @@ std::string ThreadsPage::Card::participants() const {
 }
 
 void ThreadsPage::Card::rebuildReplies() {
-    _replies->clearChildren();
-    for (const model::Message &m : _item.latestReplies) {
-        auto *row = _replies->add<MessageRow>(_page._ctx, _page._avatars, _item.conv, m);
-        row->onClick = [this, ts = m.ts] { openThread(ts); };
-        row->onAction = [this](Ts ts, int action, PointF at) { messageAction(ts, action, at); };
-    }
-}
-
-const model::Message *ThreadsPage::Card::message(Ts ts) const {
-    // The server feed is a snapshot; prefer live Store state for saved/pinned
-    // actions when the message is also present in the conversation cache.
-    if (const auto *live = _page._ctx.store().findMessage(_item.conv, ts))
-        return live;
-    if (ts == _item.root.ts)
-        return &_item.root;
-    for (const model::Message &m : _item.latestReplies)
-        if (m.ts == ts)
-            return &m;
-    return nullptr;
-}
-
-std::vector<ui::MenuItem> ThreadsPage::Card::messageMenuItems(Ts ts) const {
-    std::vector<ui::MenuItem> out;
-    const model::Message *m = message(ts);
-    if (!m || m->pending || screens::isSystem(*m))
-        return out;
-    auto item = [&](int id, const char *label, gfx::Icon icon, bool enabled = true) {
-        ui::MenuItem x;
-        x.id = id;
-        x.label = tr(label);
-        x.icon = uint16_t(icon);
-        x.enabled = enabled;
-        out.push_back(std::move(x));
-    };
-    // No "Reply in thread" for replies: Slack threads cannot nest. The card
-    // already has a dedicated composer for replying to the existing root.
-    item(kOpen, "Open thread", gfx::Icon::MessageSquareReply);
-    item(kReact, "Add reaction", gfx::Icon::Smile);
-    item(kForward, "Forward message", gfx::Icon::Forward, bool(_page._ctx.forwardMessage));
-    ui::addMenuSeparator(out);
-    item(kCopyLink, "Copy link", gfx::Icon::Link);
-    item(kCopyText, "Copy message", gfx::Icon::Copy);
-    ui::addMenuSeparator(out);
-    if (_page._ctx.backend().capabilities().messageReminders)
-        item(_page._ctx.store().findSaved(_item.conv, ts) ? kUnsave : kSave,
-             _page._ctx.store().findSaved(_item.conv, ts) ? "Remove from saved" : "Save for later",
-             gfx::Icon::Bookmark);
-    item(m->pinned ? kUnpin : kPin,
-         m->pinned ? "Unpin from channel" : "Pin to channel",
-         m->pinned ? gfx::Icon::PinOff : gfx::Icon::Pin);
-    item(_page._ctx.store().threadMuted(_item.conv, _item.root.ts) ? kUnmute : kMute,
-         _page._ctx.store().threadMuted(_item.conv, _item.root.ts) ? "Unmute thread" : "Mute thread",
-         _page._ctx.store().threadMuted(_item.conv, _item.root.ts) ? gfx::Icon::Bell : gfx::Icon::BellOff);
-    return out;
-}
-
-void ThreadsPage::Card::messageAction(Ts ts, int action, ui::PointF at) {
-    const model::Message *m = message(ts);
-    if (!m || m->pending || screens::isSystem(*m))
-        return;
-    screens::Context &ctx = _page._ctx;
-    const ConvRef conv = _item.conv;
-    if (action == MessageRow::React || action == kReact) {
 #ifdef MSGA_HAVE_MESSAGES
-        if (window())
-            screens::EmojiPicker::show(
-                *window(), {at.x, at.y, 0, 0}, ctx,
-                [&ctx, conv, ts](const std::string &name) { ctx.backend().react(conv, ts, name, true); }
-            );
-#endif
-    } else if (action == MessageRow::Forward || action == kForward) {
-        if (ctx.forwardMessage)
-            ctx.forwardMessage(conv, ts, {});
-    } else if (action == MessageRow::Save || action == kSave || action == kUnsave) {
-        if (ctx.backend().capabilities().messageReminders)
-            ctx.backend().setSaved(conv, ts, !ctx.store().findSaved(conv, ts));
-    } else if (action == MessageRow::More) {
-        if (!window())
-            return;
-        std::weak_ptr<int> alive = _alive;
-        const std::string workspace = ctx.store().workspaceId;
-        Menu::popupAt(
-            *window(), at, messageMenuItems(ts),
-            [this, alive, workspace, ts, at](int id) {
-                if (!alive.expired() && _page._ctx.store().workspaceId == workspace)
-                    messageAction(ts, id, at);
+    auto                       *list = static_cast<screens::MessageList *>(_replies);
+    std::vector<model::Message> copies;
+    copies.reserve(_item.latestReplies.size());
+    for (const model::Message &m : _item.latestReplies) {
+        model::Message copy = m.clone();
+        if (list->fixed())
+            if (const model::Message *shown = list->message(m.ts)) {
+                copy.reactions = shown->reactions;
+                copy.saved     = shown->saved;
             }
-        );
-    } else if (action == kOpen) {
-        openThread(ts);
-    } else if (action == kCopyLink) {
-        ctx.app.platform().setClipboardText(
-            ctx.backend().messageLink(conv, ts, ts == _item.root.ts ? 0 : _item.root.ts)
-        );
-    } else if (action == kCopyText) {
-        ctx.app.platform().setClipboardText(screens::plainText(ctx.store(), m->text, true));
-    } else if (action == kPin || action == kUnpin) {
-        ctx.backend().setPinned(conv, ts, action == kPin);
-    } else if (action == kMute || action == kUnmute) {
-        ctx.store().setThreadMuted(conv, _item.root.ts, action == kMute);
+        copies.push_back(std::move(copy));
     }
+    _replies->setVisible(!copies.empty());
+    list->showFixed(_item.conv, std::move(copies));
+#else
+    _replies->clearChildren();
+    for (const model::Message &m : _item.latestReplies)
+        _replies->add<MessageRow>(_page._ctx, _page._avatars, m)->onClick = [this, ts = m.ts] {
+            openThread(ts);
+        };
+#endif
 }
 
 void ThreadsPage::Card::markRead() {
@@ -343,6 +238,7 @@ void ThreadsPage::Card::markRead() {
     _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
     _item.lastRead = upTo;
     _newPill->setVisible(false);
+    _page.refreshMarkAll();
 }
 
 void ThreadsPage::Card::openThread(Ts message) {
@@ -365,7 +261,7 @@ void ThreadsPage::Card::showComposer() {
     _composer->setScheduleVisible(false);
     // In line with the avatars: the card's padding is the gutter the chat
     // footer's margins otherwise give (flush horizontal margins).
-    _composer->style().padding(0, 8, 0, 0);
+    _composer->style().padding(kGutter, 8, kGutter, 0);
     if (_page._setupComposer)
         _page._setupComposer(*_composer);
     _composer->setTarget(_item.conv, _item.root.ts);
@@ -417,8 +313,10 @@ void ThreadsPage::Card::onChange(const model::Change &ch) {
         if (it == shown.end())
             return;
         if (const model::Message *m = store.findMessage(_item.conv, ch.ts)) {
-            *it     = m->clone();
-            changed = true;
+            *it = m->clone();
+#ifndef MSGA_HAVE_MESSAGES
+            changed = true; // the message lists follow the Store themselves
+#endif
         }
     } else if (ch.kind == K::Remove) {
         const auto it = findTs(ch.ts);
@@ -465,6 +363,17 @@ ThreadsPage::ThreadsPage(
     _more->style().alignSelf(Align::Start);
     _more->setVisible(false);
     _more->onClick = [this] { showMore(); };
+}
+
+void ThreadsPage::notePress(ui::PointF windowPos) {
+    if (!visible() || !window())
+        return;
+    for (Card *c : _cards)
+        if (c->visible() && c->windowRect().contains(windowPos)) {
+            if (c->unread())
+                c->markRead();
+            return;
+        }
 }
 
 void ThreadsPage::onChange(const model::Change &ch) {

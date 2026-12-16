@@ -546,6 +546,25 @@ TEST("slack write: edit, delete and react update the Store and send the right pa
     CHECK(Log().get("chat.delete", 1)["form"]["ts"].str() == model::formatTs(e.old));
 }
 
+TEST("slack write: a reaction on a Store-absent fixed copy still reaches Slack") {
+    if (!haveServer())
+        return;
+    Env e;
+    const Ts missing = model::parseTs("1700000500.000100");
+    e.be->react(e.general, missing, "tada", true);
+    REQUIRE(pumpUntil([&] { return Log().count("reactions.add") == 1; }));
+    {
+        const Log         log;
+        const json::Value form = log.get("reactions.add")["form"];
+        CHECK_STR(form["channel"].str(), "C1");
+        CHECK(form["timestamp"].str() == model::formatTs(missing));
+        CHECK_STR(form["name"].str(), "tada");
+    }
+    CHECK(e.store.findMessage(e.general, missing) == nullptr);
+    e.be->react(e.general, missing, "tada", false);
+    REQUIRE(pumpUntil([&] { return Log().count("reactions.remove") == 1; }));
+}
+
 TEST("slack write: reactions, stars and marks outlast lost connections, 429s and gateway pages") {
     if (!haveServer())
         return;

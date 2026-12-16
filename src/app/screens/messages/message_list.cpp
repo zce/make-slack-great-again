@@ -26,6 +26,7 @@
 #include "ui/controls.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -625,16 +626,28 @@ MessageList::MessageList(Context &ctx)
     _state          = add<ListState>();
     _list->onScroll = [this] {
         hideToolbar();
-        _fileView = nullptr;
-        _fileBar->setVisible(false);
+        hideFileBar();
         updateVisibleRange();
         scheduleEdgeCheck();
     };
     _typing = add<ui::Label>("", Font::Small, C::TextMuted);
     _typing->setMaxLines(1);
+    // The hover toolbar and the file action bar are built on first use
+    // (buildToolbar, buildFileBar): most lists, a Threads card's among
+    // them, are never hovered.
+}
+
+void MessageList::buildToolbar() {
+    if (_toolbar)
+        return;
+    // Under the file bar, as it was built first or not (over the rest).
+    int index = -1;
+    for (size_t i = 0; _fileBar && i < childCount(); ++i)
+        if (child(i) == _fileBar)
+            index = int(i);
     // Hover toolbar: one-click reactions, Add reaction, Reply in thread,
     // Forward, Save for later and More. Shared message actions live below.
-    auto *toolbar   = add<ToolbarCard>();
+    auto *toolbar = static_cast<ToolbarCard *>(adopt(std::make_unique<ToolbarCard>(), index));
     toolbar->onMenu = [this](ui::PointF at) {
         return _toolbarRow && openMenu(_toolbarRow->ts(), at);
     };
@@ -653,7 +666,10 @@ MessageList::MessageList(Context &ctx)
         if (!_toolbarRow)
             return;
         const Ts ts = _toolbarRow->ts();
-        if (const model::Message *m = message(ts); m && m->isBroadcast())
+        const model::Message *m = message(ts);
+        if (_fixedMode && onOpenThread && m && m->isReply())
+            onOpenThread(ts);
+        else if (m && m->isBroadcast())
             viewThread(m->threadTs, m->ts);
         else if (m && m->isReply()) {
             if (_ctx.openThread)
@@ -678,7 +694,11 @@ MessageList::MessageList(Context &ctx)
             openMenu(_toolbarRow->ts(), {r.x, r.y + r.h});
         }
     };
-    _toolbar->setVisible(false);
+}
+
+void MessageList::buildFileBar() {
+    if (_fileBar)
+        return;
     // The file action bar: Download, Share, Add reaction, More actions.
     auto *fileBar     = add<ToolbarCard>();
     fileBar->onMenu   = [this](ui::PointF at) { return openMenu(_fileTs, at); };
@@ -700,7 +720,6 @@ MessageList::MessageList(Context &ctx)
         const ui::RectF r = fileMore->windowRect();
         openFileMenu(_fileTs, _filePath, {r.x, r.y + r.h});
     };
-    _fileBar->setVisible(false);
 }
 
 ui::View *MessageList::replyButton() const {
@@ -715,8 +734,11 @@ void MessageList::toggleSaved(Ts ts) {
         return;
     if (_ctx.store().reminderAt(_conv, ts))
         _ctx.backend().setReminder(_conv, ts, 0);
-    else
-        _ctx.backend().setSaved(_conv, ts, !m->saved);
+    else {
+        const bool saved =
+            _fixedMode ? _ctx.store().findSaved(_conv, ts) != nullptr : m->saved;
+        _ctx.backend().setSaved(_conv, ts, !saved);
+    }
     placeToolbar();
 }
 
@@ -767,28 +789,27 @@ void MessageList::fileHovered(ui::View *v, Ts ts, const std::string &path, bool 
     _ctx.app.platform().post([this, alive, v] {
         if (alive.expired() || _fileView != v)
             return;
-        if (!v->hovered() && !_fileBar->hovered()) {
-            _fileView = nullptr;
-            _fileBar->setVisible(false);
-        }
+        if (!v->hovered() && !(_fileBar && _fileBar->hovered()))
+            hideFileBar();
     });
 }
 
 void MessageList::fileGone(ui::View *v) {
     if (!v || v != _fileView)
         return;
-    _fileView = nullptr;
-    _fileTs   = 0;
+    hideFileBar();
+    _fileTs = 0;
     _filePath.clear();
-    _fileBar->setVisible(false);
 }
 
 void MessageList::placeFileBar() {
     const model::Message *m = message(_fileTs);
     if (!_fileView || !_fileView->window() || !m || m->pending) {
-        _fileBar->setVisible(false);
+        if (_fileBar)
+            _fileBar->setVisible(false);
         return;
     }
+    buildFileBar();
     // MSGA has no agent sessions: every file's message takes a reaction.
     _fbReact->setVisible(true);
     // cardTop = file top − 20 (straddling it); right edge on the file's
@@ -809,14 +830,100 @@ MessageList::~MessageList() {
     _ctx.app.cancelTimer(_edgeTimer);
     _ctx.app.cancelTimer(_flashTimer);
     _ctx.app.cancelTimer(_usersTimer);
+    cancelFixedClick();
     stopDragScroll();
     _toolbarRow = nullptr;
     _fileView   = nullptr; // the file views going below find nothing to hide
     clearChildren();       // rows reach back into this object while being destroyed
 }
 
+namespace {
+// A fixed list's copy of message `ts` (null: none).
+template <class Copies>
+auto *fixedCopy(Copies &copies, Ts ts) {
+    const auto it =
+        std::find_if(copies.begin(), copies.end(), [ts](const auto &m) { return m.ts == ts; });
+    return it == copies.end() ? nullptr : &*it;
+}
+} // namespace
+
 const model::Message *MessageList::message(Ts ts) const {
+    if (_fixedMode)
+        return fixedCopy(_fixed, ts);
     return messageListLookup(_ctx.store(), _conv, _root, ts);
+}
+
+void MessageList::showFixed(ConvRef conv, std::vector<model::Message> messages) {
+    hideToolbar();
+    hideFileBar();
+    cancelFixedClick();
+    clearSelection();
+    _fixedMode = true;
+    _fixed     = std::move(messages);
+    _conv      = conv;
+    _root      = 0;
+    // Sized by its rows, inside a scrolling page: every row built and
+    // measured, nothing kept to the bottom, no typing line.
+    setLayoutBoundary(false);
+    _list->setStickToBottom(false);
+    _list->setBottomAligned(false);
+    _list->setOverscan(1e6f);
+    _list->setClickFocus(false);
+    _typingH = 0;
+    rebuild(false);
+    resetRows();
+    subscribe();
+    invalidateLayout();
+}
+
+bool MessageList::fixedRowAt(ui::PointF windowPos, Ts *ts) const {
+    if (!_fixedMode || !ts)
+        return false;
+    for (size_t i = 0; i < _items.size(); ++i) {
+        if (_items[i].kind != Kind::Message)
+            continue;
+        ui::View *row = _list->viewFor(int(i));
+        if (row && row->visible() && row->windowRect().contains(windowPos)) {
+            *ts = _items[i].ts;
+            return true;
+        }
+    }
+    return false;
+}
+
+void MessageList::scheduleFixedOpen(Ts ts) {
+    if (!_fixedMode || !onOpenThread || !ts)
+        return;
+    if (_fixedClickTimer) {
+        _ctx.app.cancelTimer(_fixedClickTimer);
+        _fixedClickTimer = 0;
+    }
+    std::weak_ptr<char> alive = _alive;
+    const int delay = std::max(1, _ctx.app.platform().doubleClickMs());
+    _fixedClickTimer = _ctx.app.addTimer(delay, false, [this, alive, ts] {
+        _fixedClickTimer = 0;
+        if (!alive.expired() && _fixedMode && onOpenThread)
+            onOpenThread(ts);
+    });
+}
+
+void MessageList::cancelFixedClick() {
+    if (_fixedClickTimer) {
+        _ctx.app.cancelTimer(_fixedClickTimer);
+        _fixedClickTimer = 0;
+    }
+    _fixedPressTs = 0;
+}
+
+void MessageList::react(Ts ts, const std::string &name, bool add) {
+    _ctx.backend().react(_conv, ts, name, add);
+    // A copy the Store holds follows its Update; one it doesn't, here.
+    if (!_fixedMode || _ctx.store().findMessage(_conv, ts))
+        return;
+    if (model::Message *m = fixedCopy(_fixed, ts)) {
+        model::setReaction(m->reactions, name, _ctx.store().me, add);
+        rowChanged(ts);
+    }
 }
 
 void MessageList::subscribe() {
@@ -828,6 +935,10 @@ void MessageList::subscribe() {
 }
 
 void MessageList::clear() {
+    _fixed.clear();
+    _fixedMode = false;
+    _fitH      = 0;
+    cancelFixedClick();
     saveAnchor();
     clearSelection();
     if (_observer)
@@ -854,6 +965,10 @@ void MessageList::clear() {
 
 void MessageList::showConversation(ConvRef conv) {
     hideToolbar();
+    _fixed.clear();
+    _fixedMode = false;
+    _fitH      = 0;
+    cancelFixedClick();
     saveAnchor(); // where the one we leave was left
     _selAnchor = _selFocus = {};
     _selDragging           = false;
@@ -899,6 +1014,10 @@ void MessageList::showConversation(ConvRef conv) {
 
 void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     hideToolbar();
+    _fixed.clear();
+    _fixedMode = false;
+    _fitH      = 0;
+    cancelFixedClick();
     saveAnchor();
     _selAnchor = _selFocus = {};
     _selDragging           = false;
@@ -915,9 +1034,10 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     cancelJump();
     _jumpTs = jumpTarget;
     _unreadJump = false;
-    const bool haveReplies =
-        conv != model::kNoConv && _ctx.store().replies(conv, root) != nullptr;
-    _loadingThread = conv != model::kNoConv && !haveReplies;
+    const bool haveThread =
+        conv != model::kNoConv && _ctx.store().replies(conv, root) != nullptr &&
+        _ctx.store().findMessage(conv, root) != nullptr;
+    _loadingThread = conv != model::kNoConv && !haveThread;
     _threadLoadPending = conv != model::kNoConv;
 
     // A thread reads from its root down; a short one sits at the top.
@@ -994,7 +1114,16 @@ void MessageList::rebuild(bool notify) {
     _seenLocalRev = _ctx.store().localRevision();
     _hiddenRoots  = _root == 0 && _conv != model::kNoConv ? _ctx.store().hiddenThreads(_conv)
                                                           : std::vector<Ts>();
-    if (_conv != model::kNoConv) {
+    if (_fixedMode) {
+        // The copies, grouped as anywhere, without day dividers.
+        const model::Message *prev = nullptr;
+        for (const model::Message &m : _fixed) {
+            items.push_back(
+                {m.ts, 0, isSystem(m) ? Kind::System : Kind::Message, prev && groupable(*prev, m)}
+            );
+            prev = &m;
+        }
+    } else if (_conv != model::kNoConv) {
         const model::Conversation &c = _ctx.store().conversation(_conv);
         DayOf                      dayOf;
         auto                       addRun = [&](const auto &msgs, bool days) {
@@ -1154,6 +1283,23 @@ void MessageList::updateVisibleRange() {
 
 void MessageList::onChange(const model::Change &ch) {
     using CK = model::ChangeKind;
+    if (_fixedMode && ch.kind != CK::Users) {
+        // A shown message changed in the Store (an edit, a reaction): its
+        // copy follows; a deleted one goes. (Names and pictures: as ever.)
+        if ((ch.kind != CK::Update && ch.kind != CK::Remove) || ch.conv != _conv)
+            return;
+        model::Message *copy = fixedCopy(_fixed, ch.ts);
+        if (!copy)
+            return;
+        if (ch.kind == CK::Remove) {
+            _fixed.erase(_fixed.begin() + (copy - _fixed.data()));
+            rebuild(true);
+        } else if (const model::Message *m = _ctx.store().findMessage(_conv, ch.ts)) {
+            *copy = m->clone();
+            rowChanged(ch.ts);
+        }
+        return;
+    }
     switch (ch.kind) {
     case CK::Typing:
         updateTyping();
@@ -1549,7 +1695,7 @@ void MessageList::markNewestRead() {
 }
 
 void MessageList::checkEdges() {
-    if (_conv == model::kNoConv)
+    if (_conv == model::kNoConv || _fixedMode)
         return;
     updateVisibleRange();
     if (_root != 0) {
@@ -1617,10 +1763,10 @@ void MessageList::checkEdges() {
                 const model::Conversation &loaded = _ctx.store().conversation(conv);
                 const bool                 noProgress =
                     before != 0 && !loaded.messages.empty() && loaded.messages.front().ts >= before;
-                if (!applyJump() && _jumpTs &&
-                    (!ok || loaded.messages.empty() || !loaded.hasMoreBefore || noProgress ||
-                     loaded.messages.front().ts <= _jumpTs))
-                    finishJumpPage();
+                if (!applyJump() && _jumpTs) {
+                    const bool failed = !ok || loaded.messages.empty() || noProgress;
+                    finishJumpPage(!failed); // one page consumed; continue if allowed
+                }
                 if (!ok || noProgress)
                     _unreadJump = false; // failure or a cursor that did not move
                 updateState();           // an empty first page changes no messages
@@ -1638,6 +1784,15 @@ void MessageList::layout() {
     _state->setFrame(_list->frame());
     _typing->setFrame({16, std::max(0.f, h - _typingH), std::max(0.f, w - 32), _typingH});
     placeToolbar();
+    if (_fixedMode) {
+        // As tall as its rows: once they are measured, the page lays out again.
+        const float h = std::ceil(_list->contentExtent());
+        if (h != _fitH) {
+            _fitH = h;
+            invalidateLayout();
+        }
+        return;
+    }
     // Both placements need the viewport size. An explicit jump takes priority.
     if (!applyJump())
         applyOpenTarget(); // the first layout knows the height a third of which it needs
@@ -1645,26 +1800,29 @@ void MessageList::layout() {
 }
 
 void MessageList::placeToolbar() {
-    if (!_toolbarRow || !_toolbarRow->visible() || !_toolbarRow->window()) {
-        _toolbar->setVisible(false);
-        return;
-    }
-    const model::Message *m = message(_toolbarRow->ts());
+    const model::Message *m = _toolbarRow && _toolbarRow->visible() && _toolbarRow->window()
+                                  ? message(_toolbarRow->ts())
+                                  : nullptr;
     // No toolbar on pending sends and system rows.
     if (!m || m->pending || isSystem(*m)) {
-        _toolbar->setVisible(false);
+        if (_toolbar)
+            _toolbar->setVisible(false);
         return;
     }
+    buildToolbar();
     _tbEmoji->setVisible(true);
     _tbReply->setVisible(_root == 0);
     _tbReply->setTooltip(
-        m->isBroadcast() ? tr("View thread")
-        : m->isReply()   ? tr("Open thread")
-                         : tr("Reply in thread")
+        _fixedMode ? (m->isReply() ? tr("Open thread") : tr("Reply in thread"))
+        : m->isBroadcast() ? tr("View thread")
+        : m->isReply()     ? tr("Open thread")
+                           : tr("Reply in thread")
     );
     syncQuickReactions(true);
     _tbSave->setVisible(_ctx.backend().capabilities().messageReminders);
-    const bool saved = m->saved || _ctx.store().reminderAt(_conv, m->ts) != 0;
+    const bool saved =
+        _fixedMode ? _ctx.store().findSaved(_conv, m->ts) != nullptr
+                   : (m->saved || _ctx.store().reminderAt(_conv, m->ts) != 0);
     _tbSave->setIcon(saved ? gfx::Icon::BookmarkFilled : gfx::Icon::Bookmark);
     _tbSave->setTooltip(saved ? tr("Remove from saved") : tr("Save for later"));
     const ui::SizeF  sz  = _toolbar->measure(ui::kInf, ui::kInf);
@@ -1730,14 +1888,14 @@ void MessageList::toggleQuickReaction(const std::string &name) {
     const Ts ts = m->ts;
     if (mine) {
         const std::string n = mine->name; // react() may change the message
-        _ctx.backend().react(_conv, ts, n, false);
+        react(ts, n, false);
         return;
     }
     // Under the name the message already has it by, in my tone.
     std::string add = name;
     if (same && baseOf(same->name) != base)
         add = str::concat({baseOf(same->name), std::string_view(name).substr(base.size())});
-    _ctx.backend().react(_conv, ts, add, true);
+    react(ts, add, true);
 }
 
 void MessageList::hideToolbar() {
@@ -1745,7 +1903,14 @@ void MessageList::hideToolbar() {
         _toolbarRow->update();
     }
     _toolbarRow = nullptr;
-    _toolbar->setVisible(false);
+    if (_toolbar)
+        _toolbar->setVisible(false);
+}
+
+void MessageList::hideFileBar() {
+    _fileView = nullptr;
+    if (_fileBar)
+        _fileBar->setVisible(false);
 }
 
 void MessageList::rowHovered(MessageRow *row, bool on) {
@@ -1765,7 +1930,8 @@ void MessageList::rowHovered(MessageRow *row, bool on) {
     _ctx.app.platform().post([this, alive, row] {
         if (alive.expired() || _toolbarRow != row)
             return;
-        if (!row->hovered() && !_toolbar->hovered() && !_fileBar->hovered())
+        if (!row->hovered() && !(_toolbar && _toolbar->hovered()) &&
+            !(_fileBar && _fileBar->hovered()))
             hideToolbar();
     });
 }
@@ -1776,6 +1942,8 @@ bool MessageList::onEvent(ui::Event &e) {
     // press anywhere else here clears it); two clicks take a word, three a
     // line; Ctrl/Cmd+C copies it, Escape drops it.
     case ui::EventType::PointerDown: {
+        if (_fixedMode)
+            cancelFixedClick();
         if (e.button != plat::Button::Left)
             return false;
         const TextPos tp = textPosAt(e.windowPos);
@@ -1796,36 +1964,74 @@ bool MessageList::onEvent(ui::Event &e) {
             }
         }
         clearSelection();
-        if (!tp.ts)
+        if (!tp.ts) {
+            if (_fixedMode) {
+                Ts rowTs = 0;
+                if (fixedRowAt(e.windowPos, &rowTs)) {
+                    _fixedPressTs  = rowTs;
+                    _fixedPressPos = e.windowPos;
+                    return true;
+                }
+            }
             return false;
+        }
         _selDragging = true;
         _selPointer  = e.windowPos;
         select(tp, tp);
+        if (_fixedMode) {
+            _fixedPressTs  = tp.ts;
+            _fixedPressPos = e.windowPos;
+        }
         return true;
     }
-    case ui::EventType::PointerMove:
+    case ui::EventType::PointerMove: {
         if (_selDragging) {
             _selPointer      = e.windowPos;
             const TextPos tp = dragPosAt(e.windowPos);
-            if (tp.ts && !(tp == _selFocus))
+            if (tp.ts && !(tp == _selFocus)) {
                 select(_selAnchor, tp);
+                if (_fixedMode)
+                    cancelFixedClick();
+            }
             dragScroll();
             return true;
         }
+        if (_fixedMode && _fixedPressTs) {
+            const float dx = e.windowPos.x - _fixedPressPos.x;
+            const float dy = e.windowPos.y - _fixedPressPos.y;
+            if (dx * dx + dy * dy > 16.f)
+                cancelFixedClick();
+        }
         return false;
+    }
     case ui::EventType::PointerUp:
-    case ui::EventType::PointerCancel:
-        if (!_selDragging)
+    case ui::EventType::PointerCancel: {
+        const bool up = e.type == ui::EventType::PointerUp;
+        if (!_selDragging) {
+            if (_fixedMode && _fixedPressTs) {
+                const Ts ts = std::exchange(_fixedPressTs, 0);
+                if (up)
+                    scheduleFixedOpen(ts);
+                return true;
+            }
             return false;
+        }
         _selDragging = false;
         stopDragScroll();
+        const Ts clickTs = _fixedMode ? std::exchange(_fixedPressTs, 0) : 0;
         if (_selAnchor == _selFocus) { // a plain click: no selection; on code, copies it
             clearSelection();
-            if (e.type == ui::EventType::PointerUp)
-                if (const std::string code = codeAt(e.windowPos); !code.empty())
+            bool copied = false;
+            if (up)
+                if (const std::string code = codeAt(e.windowPos); !code.empty()) {
                     copyCode(_ctx, code, window(), e.windowPos);
+                    copied = true;
+                }
+            if (up && clickTs && !copied)
+                scheduleFixedOpen(clickTs);
         }
         return true;
+    }
     case ui::EventType::KeyDown:
         if (!hasSelection())
             return false;
@@ -1841,8 +2047,9 @@ bool MessageList::onEvent(ui::Event &e) {
         return false;
     case ui::EventType::PointerLeave:
         hideToolbar();
-        _fileView = nullptr;
-        _fileBar->setVisible(false);
+        hideFileBar();
+        if (_fixedMode)
+            cancelFixedClick();
         return false;
     // Files dropped anywhere on the list attach to the composer below it.
     case ui::EventType::DropEnter:
@@ -1927,11 +2134,17 @@ void MessageList::markUnread(Ts ts) {
 void MessageList::openReactionPicker(Ts ts, ui::RectF anchor) {
     if (!window())
         return;
-    const ConvRef conv = _conv;
-    Context      &ctx  = _ctx;
-    EmojiPicker::show(*window(), anchor, _ctx, [&ctx, conv, ts](const std::string &name) {
-        ctx.backend().react(conv, ts, name, true);
-    });
+    const ConvRef       conv  = _conv;
+    Context            &ctx   = _ctx;
+    std::weak_ptr<char> alive = _alive;
+    EmojiPicker::show(
+        *window(), anchor, _ctx, [this, alive, &ctx, conv, ts](const std::string &name) {
+            if (!alive.expired() && conv == _conv)
+                react(ts, name, true); // a fixed copy too
+            else
+                ctx.backend().react(conv, ts, name, true);
+        }
+    );
 }
 
 namespace {
@@ -2200,6 +2413,24 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
     // Delete requires ownership or workspace administration, plus backend permission.
     const bool canDelete =
         screens::canDeleteMessage(st, *m, _ctx.backend().canDeleteMessage(_conv, ts));
+    if (_fixedMode) {
+        // The Threads page's card keeps its established compact actions and
+        // grouping: Open thread first (no nested Reply in thread), then the
+        // frequent actions, copy, saved/pin/mute.
+        addItem(items, kOpenThread);
+        addItem(items, kReact);
+        addItem(items, kForward, bool(_ctx.forwardMessage));
+        ui::addMenuSeparator(items);
+        addItem(items, kCopyLink);
+        addItem(items, kCopyText).hint = copySelected ? "" : "Ctrl+C";
+        ui::addMenuSeparator(items);
+        if (_ctx.backend().capabilities().messageReminders)
+            addItem(items, st.findSaved(_conv, ts) ? kUnsave : kSave);
+        addItem(items, m->pinned ? kUnpin : kPin);
+        const Ts threadRoot = m->isReply() ? m->threadTs : ts;
+        addItem(items, st.threadMuted(_conv, threadRoot) ? kUnmuteThread : kMuteThread);
+        return items;
+    }
 
     // Frequent actions first, matching the hover toolbar and Slack's right-click
     // hierarchy. A reply in a thread opens that thread, never a nested thread.
@@ -2390,7 +2621,9 @@ void MessageList::runMenuAction(Ts ts, int id, const std::string &path, ui::Poin
         reply(ts);
         break;
     case kOpenThread:
-        if (_root == 0 && msg->isReply() && msg->threadTs) {
+        if (_fixedMode && onOpenThread) {
+            onOpenThread(ts);
+        } else if (_root == 0 && msg->isReply() && msg->threadTs) {
             if (msg->isBroadcast())
                 viewThread(msg->threadTs, msg->ts);
             else if (_ctx.openThread)
@@ -2654,10 +2887,11 @@ void MessageList::jumpToUnread() {
     scheduleEdgeCheck();
 }
 
-void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
+void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
     cancelJump();
     _jumpTs      = ts;
     _jumpMissing = std::move(onMissing);
+    _jumpPages   = pages > 0 ? pages : INT_MAX;
     if (applyJump() || _conv == model::kNoConv || itemIndex(ts) >= 0)
         return;
     // Thread loads are owned by showThread. A jump registered while its
@@ -2671,9 +2905,10 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing) {
     // Only an older page can still bring it in: the target is kept across each
     // contiguous page, and onMissing runs once the walk completes, fails or makes
     // no progress.
-    if (c.hasMoreBefore && (c.messages.empty() || ts < c.messages.front().ts))
+    if (c.hasMoreBefore && (c.messages.empty() || ts < c.messages.front().ts)) {
+        _historyFailed = false; // an explicit jump retries a failed history page
         scheduleEdgeCheck();
-    else
+    } else
         finishJumpPage();
 }
 
@@ -2692,9 +2927,18 @@ void MessageList::cancelJump() {
     _flashTimer = 0;
 }
 
-void MessageList::finishJumpPage() {
+void MessageList::finishJumpPage(bool canContinue) {
     if (!_jumpTs || applyJump() || itemIndex(_jumpTs) >= 0)
         return;
+    // Older still, and pages left to look in: the next one (checkEdges
+    // asks for it while the target is missing).
+    if (canContinue && !threadMode() && _conv != model::kNoConv && --_jumpPages > 0) {
+        const model::Conversation &c = _ctx.store().conversation(_conv);
+        if (c.hasMoreBefore && !c.messages.empty() && _jumpTs < c.messages.front().ts) {
+            scheduleEdgeCheck();
+            return;
+        }
+    }
     _jumpTs = 0;
     if (auto missing = std::exchange(_jumpMissing, {}))
         missing();
