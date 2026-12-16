@@ -210,12 +210,20 @@ std::string ThreadsPage::Card::participants() const {
 
 void ThreadsPage::Card::rebuildReplies() {
 #ifdef MSGA_HAVE_MESSAGES
+    auto                       *list = static_cast<screens::MessageList *>(_replies);
     std::vector<model::Message> copies;
     copies.reserve(_item.latestReplies.size());
-    for (const model::Message &m : _item.latestReplies)
-        copies.push_back(m.clone());
+    for (const model::Message &m : _item.latestReplies) {
+        model::Message copy = m.clone();
+        if (list->fixed())
+            if (const model::Message *shown = list->message(m.ts)) {
+                copy.reactions = shown->reactions;
+                copy.saved     = shown->saved;
+            }
+        copies.push_back(std::move(copy));
+    }
     _replies->setVisible(!copies.empty());
-    static_cast<screens::MessageList *>(_replies)->showFixed(_item.conv, std::move(copies));
+    list->showFixed(_item.conv, std::move(copies));
 #else
     _replies->clearChildren();
     for (const model::Message &m : _item.latestReplies)
@@ -230,6 +238,7 @@ void ThreadsPage::Card::markRead() {
     _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
     _item.lastRead = upTo;
     _newPill->setVisible(false);
+    _page.refreshMarkAll();
 }
 
 void ThreadsPage::Card::openThread(Ts message) {

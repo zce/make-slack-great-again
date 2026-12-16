@@ -1832,6 +1832,7 @@ struct Backend::Impl {
                     // Not sent after all: a later look sends it again.
                     LOG_WARN("mattermost", "thread %s read: %s", id.c_str(), err.c_str());
                     threadReadSent.erase(id);
+                    refreshUnreadThreads();
                     return;
                 }
                 refreshUnreadThreads();
@@ -1881,6 +1882,7 @@ struct Backend::Impl {
             [this, rootId = std::string(rootId)](const json::Document &, const std::string &err) {
                 if (!err.empty()) {
                     LOG_WARN("mattermost", "thread %s unread: %s", rootId.c_str(), err.c_str());
+                    refreshUnreadThreads();
                     return;
                 }
                 refreshUnreadThreads();

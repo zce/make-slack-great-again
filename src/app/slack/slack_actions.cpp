@@ -1359,8 +1359,11 @@ void SlackBackend::remove(ConvRef conv, Ts ts) {
 }
 
 void SlackBackend::react(ConvRef conv, Ts ts, std::string_view name, bool add) {
-    if (!_store.setReaction(conv, ts, name, _store.me, add))
-        return;
+    // A fixed Threads card can show a feed snapshot the Store no longer holds
+    // (its copy is updated optimistically by MessageList). The request still
+    // belongs in Slack; only a held message has a Store reaction to update.
+    if (_store.findMessage(conv, ts) != nullptr)
+        _store.setReaction(conv, ts, name, _store.me, add);
     _write->react(conv, ts, std::string(name), add);
 }
 

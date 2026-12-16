@@ -3158,10 +3158,14 @@ void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
         [this, alive, key, conv, root] {
             // Moved on meanwhile, or the whole history is in and the root
             // isn't (deleted): the channel stays where it opened.
-            if (alive.expired() || key != _activeKey || _current != conv ||
-                !_ctx.store().conversation(conv).hasMoreBefore)
+            if (alive.expired() || key != _activeKey || _current != conv)
                 return;
-            const size_t searched = _ctx.store().conversation(conv).messages.size();
+            const model::Conversation &c = _ctx.store().conversation(conv);
+            // A failed first page already shows the list's error state; an
+            // empty channel has nothing to look back through.
+            if (!c.hasMoreBefore || c.messages.empty())
+                return;
+            const size_t searched = c.messages.size();
             auto         d        = Dialog::confirm(
                 tr("Thread not found"),
                 i18n::arg(

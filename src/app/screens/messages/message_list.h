@@ -322,6 +322,11 @@ private:
     // Built on first use: most lists are never hovered.
     void buildToolbar();
     void buildFileBar();
+    // Fixed (Threads card) row click: a single click opens the thread after
+    // the platform's double-click window, so drag/double-click can select text.
+    bool fixedRowAt(ui::PointF windowPos, Ts *ts) const;
+    void scheduleFixedOpen(Ts ts);
+    void cancelFixedClick();
     bool applyJump();
     void finishJumpPage(bool canContinue = true);
     // Rows whose thread was hidden or shown since the last look are bound again.
@@ -438,6 +443,9 @@ private:
     int                         _jumpPages = 1; // jumpTo: pages it may still load
     bool                        _fixedMode = false;
     float                       _fitH      = 0;
+    Ts                          _fixedPressTs  = 0;
+    ui::PointF                  _fixedPressPos;
+    plat::TimerId               _fixedClickTimer = 0;
 };
 
 } // namespace screens
