@@ -77,6 +77,16 @@ public:
     // Thread mode (the thread panel): the root, a "N replies" divider, the replies.
     void    showThread(ConvRef conv, Ts root, Ts jumpTarget = 0);
     void    clear(); // shows nothing, stops observing
+    // Fixed (the Threads page's cards): these copies of `conv`'s messages,
+    // in order, drawn as the list draws messages (previews, reactions, the
+    // hover toolbar) at the height that fits them: no scrolling, history,
+    // day dividers, thread bars or read marking. A copy follows the Store's
+    // message while the Store has one, and the reactions made here.
+    void    showFixed(ConvRef conv, std::vector<model::Message> messages);
+    bool    fixed() const { return _fixedMode; }
+    // Adds or takes back my reaction (every place the list reacts from): a
+    // fixed copy the Store doesn't hold changes at once.
+    void    react(Ts ts, const std::string &name, bool add);
     ConvRef conversation() const { return _conv; }
     Ts      threadRoot() const { return _root; }
     bool    threadMode() const { return _root != 0; }
@@ -121,13 +131,19 @@ public:
     // conversation's first page is still loading — once it is in. A target
     // that page doesn't have is dropped; so is one the loaded list lacks.
     // If an adjacent history page or the thread refresh lacks it, call onMissing.
-    void jumpTo(Ts ts, prim::Fn<void()> onMissing = {});
+    // `pages`: how many older history pages it may load looking for ts
+    // (one at a time, each a request), before onMissing. 0: no limit
+    // (MSGA's contiguous permalink paging).
+    void jumpTo(Ts ts, prim::Fn<void()> onMissing = {}, int pages = 0);
     void cancelJump();
     // Revisit the first unread boundary captured when this conversation opened.
     void jumpToUnread();
 
     // "Reply in thread" from the toolbar or menu (default: Context::openThread).
     prim::Fn<void(ConvRef, Ts)> onReply;
+    // A fixed list's "Open thread" (the Threads page card): the card marks it
+    // read and opens it at that message. Unset: Context::openThread.
+    prim::Fn<void(Ts)> onOpenThread;
     // "Edit message" on one's own message; unset = no Edit item. The shell's
     // composer handles the editing itself.
     prim::Fn<void(ConvRef, Ts)> onEdit;
@@ -278,7 +294,9 @@ public:
     void      layout() override;
     void      visibilityChanged(bool on) override;
     bool      onEvent(ui::Event &e) override;
-    ui::SizeF measureContent(float, float) override { return {0, 0}; }
+    ui::SizeF measureContent(float availW, float) override {
+        return _fixedMode ? ui::SizeF{availW, _fitH} : ui::SizeF{0, 0};
+    }
 
 private:
     class Adapter;
@@ -300,8 +318,12 @@ private:
     void syncQuickReactions(bool shown);
     void toggleQuickReaction(const std::string &name);
     void placeFileBar();
+    void hideFileBar(); // and forgets the hovered file
+    // Built on first use: most lists are never hovered.
+    void buildToolbar();
+    void buildFileBar();
     bool applyJump();
-    void finishJumpPage();
+    void finishJumpPage(bool canContinue = true);
     // Rows whose thread was hidden or shown since the last look are bound again.
     void hiddenThreadsChanged();
 
@@ -388,13 +410,13 @@ private:
     bool                       _historyFailed = false; // a first page failed: stop auto-paging
     State                      _workspaceState = State::None;
     // The hidden threads' roots as last drawn, at this Store local revision.
-    std::vector<Ts>            _hiddenRoots;
-    uint64_t                   _seenLocalRev = 0;
+    std::vector<Ts>             _hiddenRoots;
+    uint64_t                    _seenLocalRev = 0;
     // Selection.
-    TextPos                    _selAnchor, _selFocus;
-    bool                       _selDragging = false;
-    ui::PointF                 _selPointer;
-    plat::TimerId              _selScrollTimer = 0;
+    TextPos                     _selAnchor, _selFocus;
+    bool                        _selDragging = false;
+    ui::PointF                  _selPointer;
+    plat::TimerId               _selScrollTimer = 0;
     // Opening: where to land once the first page is laid out — the saved
     // position, else the first message after this read cursor (0: bottom).
     std::vector<SavedAnchor>   _anchors;
@@ -405,12 +427,17 @@ private:
     bool                       _unreadJump     = false;
     bool                       _reading        = true;
     // Inline threads, dismissed previews, folded images, expanded cards.
-    bool                       _threadsInline  = false;
-    Ts                         _openThreadRoot = 0;
+    bool                        _threadsInline  = false;
+    Ts                          _openThreadRoot = 0;
     // Not "_inline": a keyword to MSVC, and a macro (__inline) in mingw's CRT.
-    std::vector<Ts>            _inlineThreads;
-    std::vector<Key>           _dismissed, _folded, _expanded;
-    std::vector<CanvasPreview> _canvasPreviews;
+    std::vector<Ts>             _inlineThreads;
+    std::vector<Key>            _dismissed, _folded, _expanded;
+    std::vector<CanvasPreview>  _canvasPreviews;
+    // Fixed mode (showFixed): the copies shown, and the height they take.
+    std::vector<model::Message> _fixed;
+    int                         _jumpPages = 1; // jumpTo: pages it may still load
+    bool                        _fixedMode = false;
+    float                       _fitH      = 0;
 };
 
 } // namespace screens
