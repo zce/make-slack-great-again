@@ -1708,12 +1708,7 @@ void MessageList::checkEdges() {
                     before != 0 && !loaded.messages.empty() && loaded.messages.front().ts >= before;
                 if (!applyJump() && _jumpTs) {
                     const bool failed = !ok || loaded.messages.empty() || noProgress;
-                    const bool passed = !loaded.messages.empty() &&
-                                        loaded.messages.front().ts <= _jumpTs;
-                    if (failed || passed || !loaded.hasMoreBefore)
-                        finishJumpPage(failed ? false : true);
-                    else
-                        finishJumpPage(true); // one more page consumed; schedule if allowed
+                    finishJumpPage(!failed); // one page consumed; continue if allowed
                 }
                 if (!ok || noProgress)
                     _unreadJump = false; // failure or a cursor that did not move
