@@ -1,5 +1,6 @@
 // SettingsDialog: the AI assistance, Storage, System and About pages.
 #include "screens/settings/settings_dialog.h"
+#include "screens/settings/settings_model.h"
 #include "screens/settings/settings_parts.h"
 
 #include "app/cache/workspace_cache.h"
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -69,10 +71,8 @@ const PresetInfo *presetInfo(std::string_view id) {
 }
 
 std::string modelOf(const shell::AiProvider &p) {
-    if (!p.model.empty())
-        return p.model;
     const PresetInfo *pi = presetInfo(p.id);
-    return pi ? pi->defaultModel : std::string();
+    return settings::expandAgainstDefault(p.model, pi ? pi->defaultModel : std::string());
 }
 
 // What the row says about a key: its last four characters.
@@ -80,15 +80,18 @@ std::string keyLabel(const std::string &key) {
     return key.size() > 4 ? "\xE2\x80\xA6" + key.substr(key.size() - 4) : std::string(tr("key"));
 }
 
-// The provider the assistant uses: the default while connected, else the
-// first connected one.
+// The same conversion shell.cpp uses to feed llm::Service, so the rules
+// below reuse its logic instead of re-deriving it.
+llm::Provider toLlm(const shell::AiProvider &p) {
+    return llm::fromSettings(p.id, p.name, p.url, p.key, p.model);
+}
+
 const shell::AiProvider *activeProvider(const shell::Settings &s) {
-    if (const shell::AiProvider *p = s.provider(s.aiDefault); p && p->connected())
-        return p;
+    std::vector<llm::Provider> conv;
     for (const shell::AiProvider &p : s.ai)
-        if (p.connected())
-            return &p;
-    return nullptr;
+        conv.push_back(toLlm(p));
+    const llm::Provider *active = llm::activeOf(conv, s.aiDefault);
+    return active ? s.provider(active->id) : nullptr;
 }
 
 // A server that is not this machine or the local network, reached without
@@ -473,7 +476,7 @@ void SettingsDialog::saveAiEditor() {
         const PresetInfo *pi = presetInfo(p->id);
         if (!key.empty())
             p->key = key;
-        p->model    = model == pi->defaultModel ? std::string() : model;
+        p->model = settings::normalizeAgainstDefault(model, pi->defaultModel);
     } else {
         if (url.empty()) {
             _p->aiError->setText(tr("Enter the server URL (for example http://localhost:8000/v1)"));

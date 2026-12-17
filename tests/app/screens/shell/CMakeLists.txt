@@ -32,6 +32,10 @@ msga_add_test(sidebar_model_tests COMMAND msga_app_tests test_sidebar_model LABE
 target_sources(msga_app_tests PRIVATE test_shell_notify_model.cpp)
 msga_add_test(shell_notify_model_tests COMMAND msga_app_tests test_shell_notify_model LABELS shell)
 
+# context_menus_model.h's free functions: same, a bare model::Store.
+target_sources(msga_app_tests PRIVATE test_context_menus_model.cpp)
+msga_add_test(context_menus_model_tests COMMAND msga_app_tests test_context_menus_model LABELS shell)
+
 # typingStateOf: same, a bare model::Store.
 target_sources(msga_app_tests PRIVATE test_typing_indicator.cpp)
 msga_add_test(typing_indicator_tests COMMAND msga_app_tests test_typing_indicator LABELS shell)

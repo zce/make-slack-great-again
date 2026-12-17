@@ -7,6 +7,9 @@
 #include "app/model/jobs.h"
 #include "app/screens/common/message_rules.h"
 #include "app/screens/common/message_text.h"
+#ifdef MSGA_HAVE_MESSAGES
+#include "app/screens/messages/message_list_model.h"
+#endif
 #include "base/i18n.h"
 #include "base/file.h"
 #include "base/json.h"
@@ -34,13 +37,10 @@ namespace shell {
 
 namespace {
 
-constexpr int     kNotifyResolveStep    = 150; // ms between tries to resolve names
-constexpr int     kNotifyResolveTries   = 10;
-constexpr size_t  kMaxBody              = 100;
-constexpr int     kNotifyTimeoutMs      = 5000;
-// "Notify once until read": a read that never reaches us (another client,
-// a lost event) silences a conversation for at most this long.
-constexpr int64_t kNotifyOnceExpirySecs = 3600;
+constexpr int    kNotifyResolveStep  = 150; // ms between tries to resolve names
+constexpr int    kNotifyResolveTries = 10;
+constexpr size_t kMaxBody            = 100;
+constexpr int    kNotifyTimeoutMs    = 5000;
 
 // A month unclicked is never going to be clicked, and only the newest
 // clicks matter: keeps the file (and _notified) small on a chatty workspace.
@@ -352,7 +352,11 @@ void Shell::maybeNotify(
         return; // too old: a backfill, not news
     if (!_settings.notifications || st.workspaceMuted || notificationsPaused(st))
         return;
+#ifdef MSGA_HAVE_MESSAGES
+    if (screens::isMine(st, m) || m.pending)
+#else
     if ((st.me != kNoUser && m.user == st.me) || m.pending)
+#endif
         return;
     // Huddles notify on their own; an agent's mid-task updates (tool calls,
     // interim remarks) are shown but never announced.
@@ -383,18 +387,23 @@ void Shell::maybeNotify(
     if (!_settings.notifyOnceUntilRead) {
         _alertedUnread.clear();
     } else {
-        const std::string tag = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
-        const int64_t     now = base::nowSecs();
-        auto              it  = _alertedUnread.find(tag);
-        if (it != _alertedUnread.end() && it->second.ts != m.ts) {
-            const bool read  = !root && c.lastRead >= it->second.ts;
-            const bool stale = now - it->second.at >= kNotifyOnceExpirySecs;
-            if (!read && !stale)
-                return;
-            _alertedUnread.erase(it);
-            it = _alertedUnread.end();
-        }
-        if (it == _alertedUnread.end())
+        const std::string tag      = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
+        const int64_t     now      = base::nowSecs();
+        const auto        it       = _alertedUnread.find(tag);
+        const bool        hasEntry = it != _alertedUnread.end();
+        // Same claim re-entering (e.g. a deferred re-notify): neither a
+        // repeat to suppress nor a new claim to record.
+        const bool        sameMsg  = hasEntry && it->second.ts == m.ts;
+        if (!sameMsg && shouldSuppressRepeatAlert(
+                            hasEntry,
+                            hasEntry ? it->second.ts : 0,
+                            hasEntry ? it->second.at : 0,
+                            now,
+                            c.lastRead,
+                            root != 0
+                        ))
+            return;
+        if (!sameMsg)
             _alertedUnread[tag] = {m.ts, now};
     }
 
@@ -461,7 +470,7 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
     if (thread && !_alertedUnread.empty()) {
         const auto it =
             _alertedUnread.find(str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)}));
-        if (it != _alertedUnread.end() && it->second.ts <= upTo)
+        if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
             _alertedUnread.erase(it);
     }
     if (_notified.empty())

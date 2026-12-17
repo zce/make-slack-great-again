@@ -2408,8 +2408,7 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
         addItem(items, kCopyText);
         return items;
     }
-    const Store &st        = _ctx.store;
-    const bool   mine      = m->user == st.me && m->user != model::kNoUser;
+    const Store &st = _ctx.store;
     // Delete requires ownership or workspace administration, plus backend permission.
     const bool canDelete =
         screens::canDeleteMessage(st, *m, _ctx.backend().canDeleteMessage(_conv, ts));
@@ -2482,7 +2481,7 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
         addItem(items, _ctx.backend().threadFollowed(_conv, root) ? kUnfollowThread : kFollowThread);
 
     ui::addMenuSeparator(items);
-    if (mine && onEdit)
+    if (onEdit && screens::isMyEditableMessage(st, *m))
         addItem(items, kEdit);
     // "Move to thread…" is only for top-level messages the author can remove.
     if (_root == 0 && canDelete && !m->isReply() && m->replyCount == 0)
