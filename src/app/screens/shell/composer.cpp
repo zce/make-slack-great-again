@@ -11,7 +11,6 @@
 #include "base/time.h"
 #include "base/utf8.h"
 #include "gfx/icons_generated.h"
-#include "app/screens/messages/message_list_model.h"
 #include "screens/common/file_dialogs.h"
 #include "screens/common/mention_rank.h"
 #include "screens/shell/composer_popups.h"
@@ -22,6 +21,9 @@
 #ifdef MSGA_HAVE_MESSAGES
 #include "app/screens/messages/emoji_picker.h"
 #include "app/screens/messages/image_cache.h"
+#include "app/screens/messages/message_list_model.h"
+#else
+#include "app/screens/common/message_rules.h"
 #endif
 
 #include <algorithm>
@@ -36,6 +38,21 @@ using gfx::Icon;
 using i18n::tr;
 
 namespace shell {
+
+namespace {
+
+// The message screen's edit rule, with a shell-only-build fallback for
+// MSGA_WITH_MESSAGES=OFF (the messages library is not linked then).
+bool editableMessage(const model::Store &store, const model::Message &m) {
+#ifdef MSGA_HAVE_MESSAGES
+    return screens::isMyEditableMessage(store, m);
+#else
+    return store.me != model::kNoUser && m.user == store.me && !m.pending &&
+           screens::isConversational(m) && m.subtype() != "bot_message";
+#endif
+}
+
+} // namespace
 
 // ── mrkdwn serialiser ───────────────────────────────────────────────────────
 
@@ -849,7 +866,7 @@ void Composer::editLast() {
     if (_key.conv == model::kNoConv)
         return;
     const model::Store &st = _ctx.store;
-    const auto mine = [&](const model::Message &m) { return screens::isMyEditableMessage(st, m); };
+    const auto mine = [&](const model::Message &m) { return editableMessage(st, m); };
     if (_key.thread) {
         const auto r = st.threadTimeline(_key.conv, _key.thread);
         for (auto it = r.rbegin(); it != r.rend(); ++it)
@@ -971,7 +988,7 @@ void Composer::stashNow() {
 
 void Composer::beginEdit(model::Ts ts) {
     const model::Message *m = _ctx.store().findMessage(_key.conv, ts);
-    if (!m || !screens::isMyEditableMessage(_ctx.store(), *m))
+    if (!m || !editableMessage(_ctx.store(), *m))
         return;
     if (!_editTs)
         _editStash = _edit->empty() ? std::string() : _edit->html();

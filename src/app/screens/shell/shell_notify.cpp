@@ -7,7 +7,9 @@
 #include "app/model/jobs.h"
 #include "app/screens/common/message_rules.h"
 #include "app/screens/common/message_text.h"
+#ifdef MSGA_HAVE_MESSAGES
 #include "app/screens/messages/message_list_model.h"
+#endif
 #include "base/i18n.h"
 #include "base/file.h"
 #include "base/json.h"
@@ -350,7 +352,11 @@ void Shell::maybeNotify(
         return; // too old: a backfill, not news
     if (!_settings.notifications || st.workspaceMuted || notificationsPaused(st))
         return;
+#ifdef MSGA_HAVE_MESSAGES
     if (screens::isMine(st, m) || m.pending)
+#else
+    if ((st.me != kNoUser && m.user == st.me) || m.pending)
+#endif
         return;
     // Huddles notify on their own; an agent's mid-task updates (tool calls,
     // interim remarks) are shown but never announced.
