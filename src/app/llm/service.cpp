@@ -20,12 +20,8 @@ void Service::setProviders(std::vector<Provider> providers, std::string defaultI
 }
 
 const Provider *Service::active() const {
-    for (const Provider &p : _providers)
-        if (p.id == _defaultId && p.connected())
-            return &p;
-    for (const Provider &p : _providers)
-        if (p.connected())
-            return &p;
+    if (const Provider *p = activeOf(_providers, _defaultId))
+        return p;
     return _standInAnswer ? &_standIn : nullptr;
 }
 

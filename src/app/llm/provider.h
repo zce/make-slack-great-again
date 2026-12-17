@@ -17,6 +17,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace llm {
 
@@ -63,5 +64,8 @@ Provider fromSettings(
     std::string_view key,
     std::string_view model
 );
+
+// Service::active() minus its stand-in fallback (no Provider of its own).
+const Provider *activeOf(const std::vector<Provider> &providers, const std::string &defaultId);
 
 } // namespace llm
