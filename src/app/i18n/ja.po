@@ -844,7 +844,7 @@ msgstr "プレビューを削除できませんでした（%1）。"
 msgid "group message"
 msgstr "グループメッセージ"
 
-#: src/app/screens/messages/rich.cpp
+#: src/app/screens/messages/rich.cpp src/app/screens/messages/rows.cpp
 msgid "%1 in %2"
 msgstr "%2 の %1"
 
