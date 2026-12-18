@@ -1058,6 +1058,57 @@ void paintCardFrame(gfx::Painter &p, ui::RectF r, float radius, ui::C border) {
     p.strokeRoundRect(r, radius, 1, ui::color(border));
 }
 
+namespace {
+
+// The label of a shared message's permalink: its author in its channel when
+// known, else whichever is, else the URL itself.
+std::string sharedLinkLabel(const Store &st, const model::Attachment &a) {
+    std::string place = placeLabel(st, a.channel);
+    if (place.empty())
+        place = a.place;
+    const std::string who =
+        a.author.empty() ? std::string() : mrkdwn::decodeEntities(a.author);
+    if (!who.empty() && !place.empty())
+        return arg(tr("%1 in %2"), who, place);
+    if (!who.empty())
+        return who;
+    if (!place.empty())
+        return place;
+    return a.link;
+}
+
+// Whether `text` already links the shared message: Mattermost leaves a
+// message-link chip in the message body, and a Slack note next to a pasted
+// permalink may carry one too. Then a hidden card needs no fallback link.
+bool textLinksTo(const std::string &text, const model::Attachment &a) {
+    if (text.empty() || a.link.empty())
+        return false;
+    const mrkdwn::MessageRef wanted = mrkdwn::parseMessageLink(a.link);
+    const mrkdwn::Rich        rich   = mrkdwn::parse(text);
+    for (const mrkdwn::Entity &e : rich.entities) {
+        if (e.kind == mrkdwn::Kind::Link && e.data == a.link)
+            return true;
+        if (e.kind != mrkdwn::Kind::MessageLink)
+            continue;
+        const mrkdwn::MessageRef ref = mrkdwn::refFromToken(e.data);
+        if (!ref.url.empty() && ref.url == a.link)
+            return true;
+        if (wanted.valid() && ref.conv == wanted.conv && ref.ts == wanted.ts &&
+            (ref.host.empty() || wanted.host.empty() || ref.host == wanted.host))
+            return true;
+    }
+    return false;
+}
+
+// Slack sends a permalink-only message with empty text: the shared-message
+// card is its whole body. Hiding that card (previews off, or dismissed) must
+// keep the link it stood for visible instead of leaving an empty row.
+bool showsSharedLink(const model::Message &m, const model::Attachment &a) {
+    return a.msgUnfurl && !a.link.empty() && !textLinksTo(m.text, a);
+}
+
+} // namespace
+
 std::vector<std::string> selectableTexts(
     Context &ctx, const model::Message &m, const MessageList &list
 ) {
@@ -1107,8 +1158,12 @@ std::vector<std::string> selectableTexts(
     // Attachments follow the message body in buildContent. The list is needed
     // for the same hidden/expanded state and preview cut as the visible row.
     for (size_t i = 0; i < m.attachments().size(); ++i) {
-        if (list.attachmentHidden(m, i))
+        if (list.attachmentHidden(m, i)) {
+            const model::Attachment &a = m.attachments()[i];
+            if (showsSharedLink(m, a))
+                out.push_back(sharedLinkLabel(ctx.store, a));
             continue;
+        }
         const model::Attachment &a = m.attachments()[i];
         if (a.msgUnfurl) {
             int chars = 400, lines = 6;
@@ -1202,8 +1257,12 @@ std::string copyableMessageText(
         addPlain(m.text);
 
     for (size_t i = 0; i < m.attachments().size(); ++i) {
-        if (list.attachmentHidden(m, i))
+        if (list.attachmentHidden(m, i)) {
+            const model::Attachment &a = m.attachments()[i];
+            if (showsSharedLink(m, a))
+                parts.push_back(sharedLinkLabel(ctx.store, a));
             continue;
+        }
         const model::Attachment &a = m.attachments()[i];
         if (a.msgUnfurl) {
             if (!a.blocks.empty())
@@ -1592,9 +1651,15 @@ void MessageRow::buildContent(ui::View *col, const model::Message &m, bool root)
         buildCallCard(body, m);
     buildButtons(col, m, 0);
     buildFilesSection(col, m.files(), root ? m.ts : 0);
-    for (size_t i = 0; i < m.attachments().size(); ++i)
-        if (!_list.attachmentHidden(m, i))
-            buildAttachment(col, m, i, root, labels);
+    for (size_t i = 0; i < m.attachments().size(); ++i) {
+        if (_list.attachmentHidden(m, i)) {
+            const model::Attachment &a = m.attachments()[i];
+            if (showsSharedLink(m, a))
+                buildSharedLink(col, m, a, labels);
+            continue;
+        }
+        buildAttachment(col, m, i, root, labels);
+    }
     if (root) { // the row's tail (buildTail) follows
         _tailAt = col->childCount();
         return;
@@ -2019,6 +2084,24 @@ void MessageRow::buildAttachment(
     buildButtons(c, m, int32_t(index + 1));
 }
 
+void MessageRow::buildSharedLink(
+    ui::View *col, const model::Message &m, const model::Attachment &a,
+    std::vector<SelectableText *> *labels
+) {
+    Context &ctx  = _list.ctx();
+    auto    *link = col->add<RichLabel>(ctx, this, MessageMenuTarget{&_list, m.ts});
+    link->style().margins(0, 4, 0, 2);
+    link->setContent(
+        styled(sharedLinkLabel(ctx.store, a), Font::Body, C::Link, 1),
+        {{mrkdwn::Kind::Link, a.link}},
+        {}
+    );
+    if (labels) {
+        link->setSelectable(true);
+        labels->push_back(link);
+    }
+}
+
 void MessageRow::buildUnfurl(
     ui::View *col, const model::Message &m, size_t index,
     std::vector<SelectableText *> *labels
@@ -2088,6 +2171,13 @@ void MessageRow::buildUnfurl(
                 ctx.openMessage(c, ts, thread);
         };
         posted->setMaxLines(1);
+    } else if (!a.link.empty()) {
+        // No channel to name: keep the quoted message's link itself.
+        auto *link = lines->add<RichLabel>(ctx, this);
+        link->setContent(
+            styled(a.link, Font::Small, C::Link, 1), {{mrkdwn::Kind::Link, a.link}}, {}
+        );
+        link->setMaxLines(1);
     }
     auto *body = card->add<ui::View>();
     body->style().spacing(0).margins(0, 6, 0, 0);

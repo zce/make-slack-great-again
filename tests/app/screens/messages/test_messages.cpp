@@ -5111,6 +5111,136 @@ TEST("blocks: headers, dividers, images and tables; ten rows and the pill; cards
     CHECK(findLeaf(row2, "quoted words") == nullptr);
 }
 
+TEST("blocks: a shared-message permalink stays visible and clickable when previews are off") {
+    Env           e(false);
+    const int64_t t0     = sameDayStart(3600);
+    const Ts      ts     = t0 * 1000000;
+    const Ts      target = model::parseTs("1700000000.000100");
+    model::Attachment un;
+    un.msgUnfurl   = true;
+    un.linkPreview = true;
+    un.author      = "Mira";
+    un.channel     = "C1";
+    un.ts          = target;
+    un.link        = "https://acme.slack.com/archives/C1/p1700000000000100";
+    un.text        = "Quoted body";
+    model::Message m = msg(0, t0, "");
+    m.extras().attachments.push_back(un);
+    // A plain link preview stays hidden with the setting off.
+    model::Message    m2 = msg(0, t0 + 60, "https://example.com");
+    model::Attachment preview;
+    preview.linkPreview = true;
+    preview.title       = "Hidden preview";
+    preview.link        = "https://example.com";
+    preview.text        = "Preview body";
+    m2.extras().attachments.push_back(preview);
+    // The same message link already in the text: no fallback link again.
+    model::Message m3 =
+        msg(0, t0 + 120, "see <https://acme.slack.com/archives/C1/p1700000000000100>");
+    model::Attachment same = un;
+    same.text              = "Quoted again";
+    m3.extras().attachments.push_back(same);
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    ms.push_back(std::move(m2));
+    ms.push_back(std::move(m3));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    struct Jump {
+        ConvRef c;
+        Ts      ts, thread;
+    };
+    std::vector<Jump> jumps;
+    e.ctx.openMessage  = [&](ConvRef cc, Ts t, Ts th) { jumps.push_back({cc, t, th}); };
+    e.ctx.linkPreviews = false;
+    e.list->showConversation(c);
+    pump(8);
+    ui::View *row = e.row(ts);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Posted in #design") == nullptr);
+    CHECK(findLeaf(row, "Quoted body") == nullptr);
+    auto *link = static_cast<RichLabel *>(findLeaf(row, "Mira in #design"));
+    REQUIRE(link != nullptr);
+    const model::Message *stored = e.store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    const auto texts = selectableTexts(e.ctx, *stored, *e.list);
+    CHECK(std::find(texts.begin(), texts.end(), "Mira in #design") != texts.end());
+    CHECK_STR(copyableMessageText(e.ctx, *stored, *e.list), "Mira in #design");
+    link->onLink(1);
+    REQUIRE(jumps.size() == 1);
+    CHECK(jumps[0].c == c && jumps[0].ts == target && jumps[0].thread == 0);
+    ui::View *row2 = e.row((t0 + 60) * 1000000);
+    REQUIRE(row2 != nullptr);
+    CHECK(findLeaf(row2, "Hidden preview") == nullptr);
+    CHECK(findLeaf(row2, "Preview body") == nullptr);
+    ui::View *row3 = e.row((t0 + 120) * 1000000);
+    REQUIRE(row3 != nullptr);
+    CHECK(findLeaf(row3, "Mira in #design") == nullptr);
+    CHECK(findLeaf(row3, "#design") != nullptr); // the chip already in the text
+}
+
+TEST("blocks: dismissing a shared-message card leaves its link, not a blank row") {
+    Env           e(false);
+    const int64_t t0 = sameDayStart(3600);
+    const Ts      ts = t0 * 1000000;
+    model::Attachment un;
+    un.msgUnfurl   = true;
+    un.linkPreview = true;
+    un.author      = "Mira";
+    un.channel     = "C1";
+    un.ts          = t0 * 1000000;
+    un.link        = "https://acme.slack.com/archives/C1/p1700000000000100";
+    un.text        = "Quoted body";
+    model::Message m = msg(0, t0, "");
+    m.extras().attachments.push_back(un);
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+    ui::View *row = e.row(ts);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Posted in #design") != nullptr);
+    CHECK(findLeaf(row, "Quoted body") != nullptr);
+    e.list->dismissAttachment(ts, 0);
+    pump(8);
+    row = e.row(ts);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Quoted body") == nullptr);
+    CHECK(findLeaf(row, "Mira in #design") != nullptr);
+}
+
+TEST("blocks: a shared-message card without a channel name links its URL") {
+    Env           e(false);
+    const int64_t t0 = sameDayStart(3600);
+    const Ts      ts = t0 * 1000000;
+    model::Attachment un;
+    un.msgUnfurl   = true;
+    un.linkPreview = true;
+    un.author      = "Mira";
+    un.channel     = "C404"; // not in the Store: no place label
+    un.ts          = model::parseTs("1700000000.000100");
+    un.link        = "https://acme.slack.com/archives/C404/p1700000000000100";
+    un.text        = "Quoted body";
+    model::Message m = msg(0, t0, "");
+    m.extras().attachments.push_back(un);
+    std::vector<model::Message> ms;
+    ms.push_back(std::move(m));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    std::vector<std::string> urls;
+    e.ctx.openUrl = [&](const std::string &u) { urls.push_back(u); };
+    e.list->showConversation(c);
+    pump(8);
+    ui::View *row = e.row(ts);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Posted in") == nullptr);
+    CHECK(findLeaf(row, "Quoted body") != nullptr);
+    auto *link = static_cast<RichLabel *>(findLeaf(row, un.link));
+    REQUIRE(link != nullptr);
+    link->onLink(1);
+    REQUIRE(urls.size() == 1);
+    CHECK_STR(urls[0], un.link);
+}
+
 TEST("blocks: a click on the × beside a link preview hides it") {
     Env                         e(false);
     auto                       *h  = app().platform().testHooks();

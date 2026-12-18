@@ -136,6 +136,11 @@ private:
         ui::View *col, const model::Message &m, size_t index,
         std::vector<SelectableText *> *labels
     );
+    // The permalink a hidden shared-message card stood for.
+    void      buildSharedLink(
+        ui::View *col, const model::Message &m, const model::Attachment &a,
+        std::vector<SelectableText *> *labels
+    );
     // A call block's card (MessageExtras::call), its Join inside.
     void      buildCallCard(ui::View *col, const model::Message &m);
     ui::RectF dismissRect() const; // local; empty while no card is hovered
