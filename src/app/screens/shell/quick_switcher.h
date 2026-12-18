@@ -20,7 +20,6 @@ namespace shell {
 std::string searchConvLabel(const model::Store &store, model::ConvRef conv);
 std::string searchPreview(const model::Store &store, std::string_view mrkdwn);
 text::AttributedText searchHighlightedPreview(const model::Store &store, std::string_view text);
-std::string searchScopeQuery(const model::Store &store, model::ConvRef conv);
 
 // Every conversation you are a member of except
 // DMs whose peer is deactivated or still unresolved (a raw user id), most
@@ -122,10 +121,9 @@ private:
     void                                       queueSearch();
     void                                       loadMore();
     void                                       requestPage(size_t origin, std::string cursor, uint32_t generation,
-                                                        const std::string &query);
+                                                        const std::string &query, model::ConvRef onlyIn);
     void                                       receivePage(size_t origin, std::string cursor, uint32_t generation,
                                                         model::Backend::SearchPage result);
-    std::string                                searchQuery() const;
     void                                       clearScope();
     void                                       refreshStrip();
     static const std::vector<QuickSwitchName> &names(QuickSwitchTab &t); // brought up to date

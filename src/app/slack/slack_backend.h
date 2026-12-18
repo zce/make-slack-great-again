@@ -179,7 +179,9 @@ public:
     void refreshScheduled() override;
     void cancelScheduled(const std::string &id, Done done) override;
     void loadMembers(model::ConvRef conv, MembersDone done) override;
-    void searchPage(std::string query, std::string cursor, SearchPageDone done) override;
+    void searchPage(
+        std::string query, std::string cursor, SearchPageDone done, model::ConvRef onlyIn = model::kNoConv
+    ) override;
     void markThreadRead(model::ConvRef conv, model::Ts root, model::Ts ts) override;
     void markAllThreadsRead(prim::Fn<void(bool ok)> done) override;
     bool canMarkThreadUnread(model::ConvRef conv, model::Ts root) const override;

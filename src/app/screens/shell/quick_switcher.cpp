@@ -288,17 +288,6 @@ text::AttributedText searchHighlightedPreview(const model::Store &store, std::st
     return result;
 }
 
-std::string searchScopeQuery(const model::Store &store, ConvRef conv) {
-    if (conv == model::kNoConv || conv >= store.conversationCount()) return {};
-    const auto &c = store.conversation(conv);
-    if (c.kind == model::ConvKind::Dm && c.dmUser != model::kNoUser &&
-        c.dmUser < store.userCount())
-        return "in:<@" + store.user(c.dmUser).id + ">";
-    if ((c.kind == model::ConvKind::Channel || c.kind == model::ConvKind::Private) &&
-        !c.name.empty()) return "in:" + c.name;
-    return c.id.empty() ? std::string() : "in:<#" + c.id + ">";
-}
-
 // The list rows, virtual (a large workspace has thousands of channels):
 // a DM's photo, a group DM's initial disc, a
 // channel's # or lock, then the name.
@@ -592,7 +581,8 @@ QuickSwitcher::QuickSwitcher(
         _tab  = 0;
     }
     const bool multi = _tabs.size() > 1;
-    if (_scope != model::kNoConv && searchScopeQuery(ctx.store(), _scope).empty())
+    if (_scope != model::kNoConv &&
+        (_scope >= ctx.store().conversationCount() || ctx.store().conversation(_scope).id.empty()))
         _scope = model::kNoConv;
     _searchPages.assign(_tabs.size(), SearchPageState{});
     style().width(620).padding(0, 10).spacing(8);
@@ -851,13 +841,6 @@ void QuickSwitcher::refreshResults() {
     _moreButton->setLabel(retry ? "Retry search" : "Load more results");
 }
 
-std::string QuickSwitcher::searchQuery() const {
-    const std::string query(str::trim(_field->text()));
-    if (_scope == model::kNoConv) return query;
-    const std::string scoped = searchScopeQuery(_ctx.store(), _scope);
-    return query.empty() ? scoped : scoped + " " + query;
-}
-
 void QuickSwitcher::clearScope() {
     if (_scope == model::kNoConv) return;
     _scope = model::kNoConv;
@@ -876,20 +859,21 @@ void QuickSwitcher::queueSearch() {
     _pendingSearches = 0;
     _searchPages.assign(_tabs.size(), SearchPageState{});
     _searchError.clear();
-    const std::string query(searchQuery());
-    _searching = !str::trim(_field->text()).empty();
+    const std::string query(str::trim(_field->text()));
+    const model::ConvRef onlyIn = _scope != model::kNoConv ? _scope : model::kNoConv;
+    _searching = !query.empty();
     _preserveScroll = false;
     _keyboardSelection = false;
     refreshResults();
     if (!_searching) return;
     const uint32_t generation = _searchGeneration;
     std::weak_ptr<int> alive = _alive;
-    _searchTimer = _ctx.app.addTimer(250, false, [this, generation, query, alive] {
+    _searchTimer = _ctx.app.addTimer(250, false, [this, generation, query, onlyIn, alive] {
         if (alive.expired() || generation != _searchGeneration) return;
         _searchTimer = 0;
         std::vector<size_t> targets;
         for (size_t i = 0; i < _tabs.size(); ++i) {
-            if (_scope != model::kNoConv && int(i) != _tab) continue;
+            if (onlyIn != model::kNoConv && int(i) != _tab) continue;
             const auto &tab = _tabs[i];
             if (tab.backend || tab.store == &_ctx.store()) targets.push_back(i);
         }
@@ -899,12 +883,12 @@ void QuickSwitcher::queueSearch() {
             refreshResults();
             return;
         }
-        for (size_t origin : targets) requestPage(origin, "*", generation, query);
+        for (size_t origin : targets) requestPage(origin, "*", generation, query, onlyIn);
     });
 }
 
 void QuickSwitcher::requestPage(size_t origin, std::string cursor, uint32_t generation,
-                                const std::string &query) {
+                                const std::string &query, model::ConvRef onlyIn) {
     model::Backend *backend = _tabs[origin].backend;
     if (!backend && _tabs[origin].store == &_ctx.store()) backend = &_ctx.backend();
     if (!backend) return;
@@ -917,7 +901,7 @@ void QuickSwitcher::requestPage(size_t origin, std::string cursor, uint32_t gene
         ) {
             if (alive.expired() || generation != _searchGeneration) return;
             receivePage(origin, cursor, generation, std::move(result));
-        });
+        }, onlyIn);
 }
 
 void QuickSwitcher::receivePage(size_t origin, std::string cursor, uint32_t generation,
@@ -996,10 +980,11 @@ void QuickSwitcher::receivePage(size_t origin, std::string cursor, uint32_t gene
 void QuickSwitcher::loadMore() {
     if (_searching || !hasMore()) return;
     const uint32_t generation = _searchGeneration;
-    const std::string query(searchQuery());
+    const std::string query(str::trim(_field->text()));
+    const model::ConvRef onlyIn = _scope != model::kNoConv ? _scope : model::kNoConv;
     std::vector<std::pair<size_t, std::string>> targets;
     for (size_t i = 0; i < _tabs.size(); ++i) {
-        if (_scope != model::kNoConv && int(i) != _tab) continue;
+        if (onlyIn != model::kNoConv && int(i) != _tab) continue;
         const SearchPageState &page = _searchPages[i];
         if (!page.failedCursor.empty())
             targets.emplace_back(i, page.failedCursor);
@@ -1012,7 +997,7 @@ void QuickSwitcher::loadMore() {
     _searchError.clear();
     refreshResults();
     for (const auto &[origin, cursor] : targets)
-        requestPage(origin, cursor, generation, query);
+        requestPage(origin, cursor, generation, query, onlyIn);
 }
 
 void QuickSwitcher::highlight(int index) {

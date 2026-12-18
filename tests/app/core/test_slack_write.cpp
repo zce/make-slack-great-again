@@ -854,6 +854,55 @@ TEST("slack write: search maps channel, ts and thread; unknown channels are skip
     CHECK_STR(Log().get("search.messages", 1)["form"]["cursor"].str(), "search-page-2");
 }
 
+TEST("slack write: scoped search narrows channels and filters hits") {
+    if (!haveServer())
+        return;
+    Env e;
+    script(
+        "search.messages",
+        R"([{"ok":true,"messages":{"matches":[
+            {"channel":{"id":"C1"},"ts":"1700000001.000200","text":"general hit"},
+            {"channel":{"id":"D1"},"ts":"1700000002.000300","text":"dm hit"}]},
+            "response_metadata":{"next_cursor":"scoped-next"}}])"
+    );
+    model::Backend::SearchPage page;
+    bool                       got = false;
+    e.be->searchPage("hello", "*", [&](model::Backend::SearchPage result) {
+        page = std::move(result);
+        got  = true;
+    }, e.general);
+    REQUIRE(pumpUntil([&] { return got; }));
+    REQUIRE(page.hits.size() == 1);
+    CHECK(page.hits[0].conv == e.general);
+    CHECK_STR(page.nextCursor, "scoped-next");
+    Log         log;
+    json::Value q = log.get("search.messages")["form"];
+    CHECK_STR(q["query"].str(), "hello in:#general");
+    CHECK_STR(q["count"].str(), "100");
+    CHECK_STR(q["cursor"].str(), "*");
+
+    script(
+        "search.messages",
+        R"([{"ok":true,"messages":{"matches":[
+            {"channel":{"id":"C1"},"ts":"1700000001.000200"},
+            {"channel":{"id":"D1"},"ts":"1700000002.000300"}]},
+            "response_metadata":{"next_cursor":""}}])"
+    );
+    page = {};
+    got  = false;
+    e.be->searchPage("hello", "scoped-next", [&](model::Backend::SearchPage result) {
+        page = std::move(result);
+        got  = true;
+    }, e.dm);
+    REQUIRE(pumpUntil([&] { return got; }));
+    REQUIRE(page.hits.size() == 1);
+    CHECK(page.hits[0].conv == e.dm);
+    q = Log().get("search.messages", 1)["form"];
+    CHECK_STR(q["query"].str(), "hello");
+    CHECK_STR(q["count"].str(), "100");
+    CHECK_STR(q["cursor"].str(), "scoped-next");
+}
+
 TEST("slack write: search reports API errors separately from empty results") {
     if (!haveServer())
         return;
