@@ -1984,9 +1984,12 @@ TEST("slack read: a failed mute and unmute leave the last wish's original") {
     set(R"({"users.prefs.get": {"ok": false, "error": "invalid_arguments"}})");
     REQUIRE(e.connect());
     REQUIRE(!e.store.conversation(e.conv("C1")).muted);
+    // Let the connect's background read land first: sampling the count after
+    // the wishes begins lets it include one of their reads and wait forever.
+    REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") >= 1; }, 3000));
+    const int gets = Log().count("users.prefs.get");
     e.be->setMuted(e.conv("C1"), true);
     e.be->setMuted(e.conv("C1"), false); // waits behind the mute, then fails too
-    const int gets = Log().count("users.prefs.get");
     REQUIRE(pumpUntil([&] { return Log().count("users.prefs.get") >= gets + 2; }, 3000));
     fakeslack::pumpFor(200);
     CHECK(!e.store.conversation(e.conv("C1")).muted);
