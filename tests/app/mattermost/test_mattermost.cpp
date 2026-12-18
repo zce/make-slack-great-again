@@ -970,6 +970,47 @@ TEST("mattermost: an ephemeral post from a bot shows as the bot; an empty one do
     CHECK_STR(msgs.back().text, "You are now *away*");
 }
 
+TEST("mattermost: scoped search filters client-side without sending in:") {
+    if (fakellm::server().empty())
+        return;
+    cache::WorkspaceCache::remove(app(), kKey);
+    scriptBoot();
+    MmEnv e;
+    REQUIRE(e.connect());
+    const model::ConvRef c1 = e.store.findConversation("c1");
+    REQUIRE(c1 != model::kNoConv);
+    answer(
+        "/api/v4/teams/T1/posts/search",
+        R"json({"order":["p1","p2"],"posts":{
+            "p1":{"id":"p1","channel_id":"c1","user_id":"U2","root_id":"",
+                  "message":"hello in town square","create_at":1700000100000},
+            "p2":{"id":"p2","channel_id":"c2","user_id":"U3","root_id":"root2",
+                  "message":"hello elsewhere","create_at":1700000200000}}})json"
+    );
+    model::Backend::SearchPage page;
+    bool                       got = false;
+    e.be->searchPage("hello", "*", [&](model::Backend::SearchPage result) {
+        page = std::move(result);
+        got  = true;
+    }, c1);
+    REQUIRE(pumpUntil([&] { return got; }));
+    REQUIRE(page.hits.size() == 1);
+    CHECK(page.hits[0].conv == c1);
+    CHECK_STR(page.hits[0].text, "hello in town square");
+    CHECK(page.error.empty());
+    json::Document log;
+    log.parse(fakellm::ctl(app(), "GET", "/_ctl/log").body, nullptr);
+    std::string body;
+    for (json::Value r : log.root())
+        if (r["path"].str() == "/api/v4/teams/T1/posts/search" && r["method"].str() == "POST")
+            body = r["body"].str();
+    json::Document sent;
+    REQUIRE(sent.parse(body, nullptr));
+    CHECK_STR(sent.root()["terms"].str(), "hello");
+    CHECK(sent.root()["terms"].str().find("in:") == std::string_view::npos);
+    CHECK(requests("GET", "/api/v4/posts/root2") == 0);
+}
+
 TEST("mattermost: this team's links open in msga; Copy link gives Mattermost's own") {
     // Mattermost ids are 26 letters and digits.
     const std::string chan(26, 'c'), post = std::string(25, 'p') + "1",

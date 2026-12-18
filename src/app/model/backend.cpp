@@ -38,7 +38,7 @@ void Backend::deleteFile(ConvRef, Ts, const std::string &) {}
 void Backend::setReminder(ConvRef, Ts, int64_t) {}
 void Backend::userTyping(ConvRef, Ts) {}
 
-void Backend::searchPage(std::string, std::string, SearchPageDone done) {
+void Backend::searchPage(std::string, std::string, SearchPageDone done, ConvRef) {
     if (done)
         done({});
 }

@@ -562,9 +562,13 @@ public:
     };
     using SearchPageDone = prim::Fn<void(SearchPage)>;
     // One page of messages containing `query`, newest first. Use "*" for the
-    // first page, then pass the previous page's nextCursor unchanged. A
-    // backend without search answers an empty page.
-    virtual void searchPage(std::string query, std::string cursor, SearchPageDone done);
+    // first page, then pass the previous page's nextCursor unchanged. With
+    // `onlyIn` set, only that conversation's messages: backends narrow the
+    // query server-side where they can and filter the hits to it either way.
+    // A backend without search answers an empty page.
+    virtual void searchPage(
+        std::string query, std::string cursor, SearchPageDone done, ConvRef onlyIn = kNoConv
+    );
 
     // The sidebar's "Threads" page (Capabilities::threadsView):
     // the threads I follow, newest activity first. Copies,

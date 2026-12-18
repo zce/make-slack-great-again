@@ -62,6 +62,7 @@ struct SearchBackend : fake::FakeBackend {
     struct Pending {
         std::string query, cursor;
         model::Backend::SearchPageDone done;
+        model::ConvRef onlyIn = model::kNoConv;
     };
     bool deferSearch = false;
     std::vector<Pending> pending;
@@ -76,12 +77,15 @@ struct SearchBackend : fake::FakeBackend {
     }
 
     void searchPage(std::string query, std::string cursor,
-                    model::Backend::SearchPageDone done) override {
+                    model::Backend::SearchPageDone done,
+                    model::ConvRef onlyIn = model::kNoConv) override {
         if (!deferSearch) {
-            fake::FakeBackend::searchPage(std::move(query), std::move(cursor), std::move(done));
+            fake::FakeBackend::searchPage(
+                std::move(query), std::move(cursor), std::move(done), onlyIn
+            );
             return;
         }
-        pending.push_back({std::move(query), std::move(cursor), std::move(done)});
+        pending.push_back({std::move(query), std::move(cursor), std::move(done), onlyIn});
     }
 
     void respond(size_t index, model::Backend::SearchPage page) {
@@ -551,9 +555,6 @@ TEST("search: a result's labels") {
     CHECK_STR(shell::searchConvLabel(st, h.conv("C0DESIGN")), "#design");
     CHECK_STR(shell::searchConvLabel(st, h.conv("D0MIRA")), st.displayName(h.conv("D0MIRA")));
     CHECK_STR(shell::searchConvLabel(st, model::kNoConv), "Unknown channel");
-    CHECK_STR(shell::searchScopeQuery(st, h.conv("C0DESIGN")), "in:design");
-    CHECK_STR(shell::searchScopeQuery(st, model::kNoConv), "");
-    CHECK_STR(shell::searchScopeQuery(st, h.conv("D0MIRA")), "in:<@U0MIRA>");
     const std::string mira(st.user(st.findUser("U0MIRA")).label());
     CHECK_STR(
         shell::searchPreview(st, "ping <@U0MIRA>\nand <@U9NOBODY> *now*"),
@@ -623,27 +624,65 @@ TEST("search: fake backend paginates and scopes results") {
     h.store.addPage(design, std::move(messages));
     Backend::SearchPage first, second, third;
     bool done = false;
-    h.backend.searchPage("search-pagination-token in:<#C0DESIGN>", "*",
-                         [&](Backend::SearchPage r) { first = std::move(r); done = true; });
+    h.backend.searchPage("search-pagination-token", "*",
+                         [&](Backend::SearchPage r) { first = std::move(r); done = true; }, design);
     for (int i = 0; i < 1000 && !done; ++i) pump(5);
     REQUIRE(done);
     CHECK(first.hits.size() == 20);
     CHECK_STR(first.nextCursor, "20");
     done = false;
-    h.backend.searchPage("search-pagination-token in:<#C0DESIGN>", first.nextCursor,
-                         [&](Backend::SearchPage r) { second = std::move(r); done = true; });
+    h.backend.searchPage("search-pagination-token", first.nextCursor,
+                         [&](Backend::SearchPage r) { second = std::move(r); done = true; }, design);
     for (int i = 0; i < 1000 && !done; ++i) pump(5);
     REQUIRE(done);
     CHECK(second.hits.size() == 20);
     CHECK_STR(second.nextCursor, "40");
     CHECK(second.hits[0].ts < first.hits.back().ts);
     done = false;
-    h.backend.searchPage("search-pagination-token in:<#C0DESIGN>", second.nextCursor,
-                         [&](Backend::SearchPage r) { third = std::move(r); done = true; });
+    h.backend.searchPage("search-pagination-token", second.nextCursor,
+                         [&](Backend::SearchPage r) { third = std::move(r); done = true; }, design);
     for (int i = 0; i < 1000 && !done; ++i) pump(5);
     REQUIRE(done);
     CHECK(third.hits.size() == 5);
     CHECK(third.nextCursor.empty());
+}
+
+TEST("search: clearing the scope chip searches the whole workspace") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef mira   = h.conv("D0MIRA");
+    h.backend.deferSearch = true;
+    h.chord(kCtrl, K::F);
+    auto *search = h.sh->quickSwitcher();
+    REQUIRE(search);
+    REQUIRE(search->scope() == design);
+    auto *chip = static_cast<ui::Button *>(search->child(0));
+    REQUIRE(chip);
+    CHECK_STR(chip->label(), "In #design  x");
+    search->field().setText("workspace-query");
+    for (int i = 0; i < 1000 && h.backend.pending.size() < 1; ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 1);
+    CHECK(h.backend.pending[0].onlyIn == design);
+
+    chip->onClick();
+    pump();
+    CHECK(search->scope() == model::kNoConv);
+    CHECK_FALSE(chip->visible());
+    for (int i = 0; i < 1000 && h.backend.pending.size() < 2; ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 2);
+    CHECK(h.backend.pending[1].onlyIn == model::kNoConv);
+    CHECK_STR(h.backend.pending[1].query, "workspace-query");
+    Backend::SearchPage page;
+    Backend::SearchHit  hit;
+    hit.conv = mira;
+    hit.ts   = 1700000003000000;
+    hit.text = "workspace result";
+    page.hits.push_back(std::move(hit));
+    h.backend.respond(1, std::move(page));
+    REQUIRE(search->messageResults().size() == 1);
+    CHECK(search->messageResults()[0].hit.conv == mira);
 }
 
 TEST("search: stale responses cannot replace the active query") {
@@ -681,6 +720,75 @@ TEST("search: stale responses cannot replace the active query") {
     h.backend.respond(0, result("stale result", 1700000001000000));
     REQUIRE(search->messageResults().size() == 1);
     CHECK_STR(search->messageResults()[0].hit.text, "new result");
+}
+
+TEST("search: scope follows the open chat and starts fresh in another chat") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef mira   = h.conv("D0MIRA");
+    h.backend.deferSearch = true;
+    h.chord(kCtrl, K::F);
+    auto *search = h.sh->quickSwitcher();
+    REQUIRE(search);
+    CHECK(search->scope() == design);
+    search->field().setText("scope-query");
+    for (int i = 0; i < 1000 && h.backend.pending.empty(); ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 1);
+    CHECK(h.backend.pending[0].onlyIn == design);
+    CHECK_STR(h.backend.pending[0].query, "scope-query");
+    Backend::SearchPage page;
+    Backend::SearchHit  hit;
+    hit.conv = design;
+    hit.ts   = 1700000001000000;
+    hit.text = "design result";
+    page.hits.push_back(std::move(hit));
+    h.backend.respond(0, std::move(page));
+    REQUIRE(search->messageResults().size() == 1);
+
+    search->close();
+    pump();
+    REQUIRE(h.sh->quickSwitcher() == nullptr);
+    h.sh->open(mira);
+    pump();
+    h.chord(kCtrl, K::F);
+    search = h.sh->quickSwitcher();
+    REQUIRE(search);
+    CHECK(search->scope() == mira);
+    CHECK(search->messageResults().empty());
+    search->field().setText("scope-query");
+    for (int i = 0; i < 1000 && h.backend.pending.size() < 2; ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 2);
+    CHECK(h.backend.pending[1].onlyIn == mira);
+    CHECK_STR(h.backend.pending[1].query, "scope-query");
+    Backend::SearchPage other;
+    Backend::SearchHit  miraHit;
+    miraHit.conv = mira;
+    miraHit.ts   = 1700000002000000;
+    miraHit.text = "mira result";
+    other.hits.push_back(std::move(miraHit));
+    h.backend.respond(1, std::move(other));
+    REQUIRE(search->messageResults().size() == 1);
+    CHECK(search->messageResults()[0].hit.conv == mira);
+}
+
+TEST("search: editing the query drops the old results and cannot activate them") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    h.sh->showQuickSwitcher();
+    auto *search = h.sh->quickSwitcher();
+    REQUIRE(search);
+    search->field().setText("proposal b");
+    for (int i = 0; i < 1000 && search->messageResults().empty(); ++i)
+        pump(5);
+    REQUIRE(!search->messageResults().empty());
+    search->field().setText("zzzz-no-such-result");
+    CHECK(search->messageResults().empty());
+    search->choose(0);
+    pump();
+    CHECK(h.sh->quickSwitcher() == search);
+    CHECK(h.sh->current() == design);
 }
 
 TEST("search: backend failures stay distinct from empty results and remain retryable") {

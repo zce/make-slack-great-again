@@ -2192,17 +2192,29 @@ void SlackBackend::addEmoji(std::string name, std::string path, Done done) {
 
 // ── Search ──────────────────────────────────────────────────────────────────
 
-void SlackBackend::searchPage(std::string query, std::string cursor, SearchPageDone done) {
+void SlackBackend::searchPage(
+    std::string query, std::string cursor, SearchPageDone done, ConvRef onlyIn
+) {
     // search.messages supports cursormark pagination. Keep timestamp order
     // so each workspace can be merged into one newest-first result stream.
     if (cursor.empty())
         cursor = "*";
+    // Scoped to one conversation: a channel narrows server-side with in:#name;
+    // a DM or group has no such modifier, so widen the page and filter below.
+    const bool scoped = onlyIn != model::kNoConv && onlyIn < _store.conversationCount();
+    if (scoped && !_store.conversation(onlyIn).isDirect() &&
+        !_store.conversation(onlyIn).name.empty())
+        query += " in:#" + _store.conversation(onlyIn).name;
     api("search.messages",
         net::formEncode(
-            {{"query", query}, {"count", "20"}, {"cursor", cursor},
-             {"sort", "timestamp"}, {"sort_dir", "desc"}, {"highlight", "true"}}
+            {{"query", query},
+             {"count", scoped ? "100" : "20"},
+             {"cursor", cursor},
+             {"sort", "timestamp"},
+             {"sort_dir", "desc"},
+             {"highlight", "true"}}
         ),
-        [this, done = std::move(done)](
+        [this, done = std::move(done), onlyIn](
             const json::Document &doc, const std::string &err
         ) {
             if (err == "cancelled")
@@ -2220,8 +2232,9 @@ void SlackBackend::searchPage(std::string query, std::string cursor, SearchPageD
                 SearchHit h;
                 h.conv = _store.findConversation(m["channel"]["id"].str());
                 h.ts   = model::parseTs(m["ts"].str());
-                if (h.conv == model::kNoConv || !h.ts)
-                    continue; // a conversation the roster doesn't have
+                if (h.conv == model::kNoConv || !h.ts ||
+                    (onlyIn != model::kNoConv && h.conv != onlyIn))
+                    continue; // a conversation the roster doesn't have (or not this chat)
                 // A reply names its thread in thread_ts, or only in the
                 // permalink's query ("…?thread_ts=…&cid=…").
                 h.thread = model::parseTs(m["thread_ts"].str());

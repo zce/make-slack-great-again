@@ -791,7 +791,9 @@ void FakeBackend::userTyping(ConvRef, Ts) {
 // The fixture backend honors the common Slack scope/author operators and
 // paginates its local results, so the popup can exercise real page transitions
 // without a network connection. Date operators are passed to Slack directly.
-void FakeBackend::searchPage(std::string query, std::string cursor, SearchPageDone done) {
+void FakeBackend::searchPage(
+    std::string query, std::string cursor, SearchPageDone done, model::ConvRef onlyIn
+) {
     std::string words, inChannel, inUser, fromUser;
     // Keep the simple fake text matcher; don't pass search operators into it.
     size_t begin = 0;
@@ -825,6 +827,8 @@ void FakeBackend::searchPage(std::string query, std::string cursor, SearchPageDo
     // matches markup like "<@U…>").
     if (!words.empty()) {
         for (ConvRef c = 0; c < _store.conversationCount(); ++c) {
+            if (onlyIn != model::kNoConv && c != onlyIn)
+                continue;
             const auto &conv = _store.conversation(c);
             auto        scan = [&](const std::vector<model::Message> &msgs, Ts thread) {
                 for (const auto &m : msgs)

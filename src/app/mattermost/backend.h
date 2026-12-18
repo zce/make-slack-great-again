@@ -109,7 +109,10 @@ public:
     void         setPresence(bool away, Done done) override;
     void         setStatus(std::string emoji, std::string text, int64_t expiry, Done done) override;
     void         loadMembers(model::ConvRef conv, MembersDone done) override;
-    void         searchPage(std::string query, std::string cursor, SearchPageDone done) override;
+    void         searchPage(
+        std::string query, std::string cursor, SearchPageDone done,
+        model::ConvRef onlyIn = model::kNoConv
+    ) override;
     void         loadMessage(model::ConvRef conv, model::Ts ts, MessageDone done) override;
     // <server>/<team>/pl/<post id>, as Mattermost's own apps open it.
     std::string  messageLink(model::ConvRef conv, model::Ts ts, model::Ts thread) const override;

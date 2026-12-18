@@ -4326,6 +4326,21 @@ TEST("navigation: parsed permalinks enter the correct channel and thread") {
     CHECK(h.sh->current() == before);
 }
 
+#ifdef MSGA_HAVE_MESSAGES
+TEST("message jumps: a missing thread root inside loaded history does not prompt") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    REQUIRE(design != kNoConv);
+    h.store.updateConversation(design, [](Conversation &c) { c.hasMoreBefore = true; });
+    const Ts missing = h.store.conversation(design).latest + 1000000;
+    h.sh->threadsPage()->onOpenChannel(design, missing);
+    pump();
+    CHECK(h.sh->current() == design);
+    CHECK(h.win->topPopup() == nullptr);
+    CHECK_FALSE(h.sh->threadOpen());
+}
+#endif
+
 // ── The Threads page ────────────────────────────────────────────────────────
 
 namespace {
@@ -5252,12 +5267,19 @@ struct LiveFake : fake::FakeBackend {
         else
             fake::FakeBackend::loadMessage(c, ts, std::move(done));
     }
+    void loadHistory(ConvRef c, Ts before, Done done) override {
+        if (onLoadHistory)
+            onLoadHistory(c, before, std::move(done));
+        else
+            fake::FakeBackend::loadHistory(c, before, std::move(done));
+    }
     // A service's own links (Mattermost's): taken when this says so.
     bool resolveLink(const std::string &url, LinkDone done) override {
         return onResolveLink && onResolveLink(url, std::move(done));
     }
     prim::Fn<bool(const std::string &, LinkDone)>          onResolveLink;
     prim::Fn<void(ConvRef, Ts, MessageDone)>               onLookupMessage;
+    prim::Fn<void(ConvRef, Ts, Done)>                      onLoadHistory;
     prim::Fn<void(const std::string &, std::string, Done)> onFileDownload;
     std::string                                            requestedFile;
     File                                                   fileForLink;
@@ -6776,6 +6798,141 @@ TEST("message jumps: a late permalink lookup cannot redirect a later conversatio
     CHECK(!w.sh->threadOpen());
 }
 
+TEST("message jumps: an old result keeps paging the channel without a prompt") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("D0MIRA");
+    REQUIRE(conv != kNoConv);
+    REQUIRE(!w.a.conversation(conv).messages.empty());
+    w.sh->open(conv);
+    pump();
+    const Ts                          front  = w.a.conversation(conv).messages.front().ts;
+    const Ts                          target = front - 210000000;
+    // Seven older pages of 30: beyond upstream's 5-page prompt, MSGA keeps
+    // walking contiguous history for an explicit message jump.
+    std::vector<std::vector<Message>> older;
+    for (int page = 0; page < 7; ++page) {
+        std::vector<Message> p;
+        for (int i = 0; i < 30; ++i) {
+            Message m;
+            m.ts   = front - (page * 30 + 30 - i) * 1000000;
+            m.user = w.a.me;
+            m.text = m.ts == target ? "An old result" : "older";
+            p.push_back(std::move(m));
+        }
+        older.push_back(std::move(p));
+    }
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    int asked = 0;
+    w.fa.onLoadHistory = [&](ConvRef c, Ts, model::Backend::Done done) {
+        ++asked;
+        app().platform().post([&, c, done = std::move(done)]() mutable {
+            if (!older.empty()) {
+                w.a.addPage(c, std::move(older.front()));
+                older.erase(older.begin());
+            }
+            const bool more = !older.empty();
+            w.a.updateConversation(c, [more](Conversation &x) { x.hasMoreBefore = more; });
+            if (done) done(true, {});
+        });
+    };
+    w.sh->jumpToMessage(conv, target, 0);
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    REQUIRE(until([&] { return showsJump(list, target); }));
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK_FALSE(w.sh->threadOpen());
+    CHECK(w.a.indexOf(conv, target) != SIZE_MAX);
+    CHECK(asked >= 7);
+}
+
+TEST("message jumps: a thread root beyond five pages asks before continuing") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("D0MIRA");
+    REQUIRE(conv != kNoConv);
+    REQUIRE(!w.a.conversation(conv).messages.empty());
+    w.sh->open(conv);
+    pump();
+    const Ts front  = w.a.conversation(conv).messages.front().ts;
+    const Ts target = front - 210000000;
+    std::vector<std::vector<Message>> older;
+    for (int page = 0; page < 7; ++page) {
+        std::vector<Message> p;
+        for (int i = 0; i < 30; ++i) {
+            Message m;
+            m.ts   = front - (page * 30 + 30 - i) * 1000000;
+            m.user = w.a.me;
+            m.text = m.ts == target ? "An old thread root" : "older";
+            p.push_back(std::move(m));
+        }
+        older.push_back(std::move(p));
+    }
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    int asked = 0;
+    w.fa.onLoadHistory = [&](ConvRef c, Ts, model::Backend::Done done) {
+        ++asked;
+        app().platform().post([&, c, done = std::move(done)]() mutable {
+            if (!older.empty()) {
+                w.a.addPage(c, std::move(older.front()));
+                older.erase(older.begin());
+            }
+            const bool more = !older.empty();
+            w.a.updateConversation(c, [more](Conversation &x) { x.hasMoreBefore = more; });
+            if (done) done(true, {});
+        });
+    };
+    w.sh->threadsPage()->onOpenChannel(conv, target);
+    REQUIRE(until([&] { return w.win->topPopup() != nullptr; }));
+    auto *dlg = static_cast<ui::Dialog *>(w.win->topPopup());
+    REQUIRE(dlg != nullptr);
+    dlg->accept();
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    REQUIRE(until([&] { return showsJump(list, target); }));
+    CHECK(asked >= 7);
+    CHECK_FALSE(w.sh->threadOpen());
+}
+
+TEST("message jumps: a cold reply inside the loaded history opens its thread without asking") {
+    TwoWorkspaces w;
+    const ConvRef conv   = w.a.findConversation("C0DESIGN");
+    const Ts      root   = w.a.conversation(conv).messages.back().ts;
+    const Ts      target = root + 1500000;
+    w.a.workspaceUrl     = "https://lumen.slack.com/";
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    w.fa.onLookupMessage = [&](ConvRef, Ts, model::Backend::MessageDone done) {
+        Message reply;
+        reply.ts       = target;
+        reply.threadTs = root;
+        reply.user     = w.a.me;
+        reply.text     = "The omitted original reply";
+        done(true, std::move(reply));
+    };
+    REQUIRE(w.sh->openSlackLink(w.a.permalink(conv, target)));
+    REQUIRE(until([&] { return w.sh->threadOpen() || w.win->topPopup() != nullptr; }));
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK(w.sh->threadOpen());
+}
+
+TEST("message jumps: a loaded broadcast reply scrolls its channel row") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    REQUIRE(conv != kNoConv);
+    w.sh->open(conv);
+    pump();
+    const Ts      root = w.a.conversation(conv).latest;
+    const Ts      ts   = root + 3000000;
+    Message       copy;
+    copy.ts                        = ts;
+    copy.threadTs                  = root;
+    copy.user                      = w.a.me;
+    copy.text                      = "also sent to the channel";
+    copy.extras().subtype          = "thread_broadcast";
+    copy.extras().threadParentText = "root text";
+    w.a.addMessage(conv, std::move(copy));
+    w.sh->jumpToMessage(conv, ts, 0);
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    REQUIRE(until([&] { return showsJump(list, ts); }));
+    CHECK_FALSE(w.sh->threadOpen());
+    CHECK(w.win->topPopup() == nullptr);
+}
 TEST("message jumps: Saved and Threads reveal the selected reply") {
     TwoWorkspaces        w;
     const ConvRef        conv   = w.a.findConversation("C0DESIGN");

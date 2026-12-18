@@ -1623,7 +1623,7 @@ TEST("backend slot: searchPage follows the active target") {
         std::string identity;
         SearchBackend(Store &store, std::string identity)
             : NullBackend(store), identity(std::move(identity)) {}
-        void searchPage(std::string, std::string cursor, SearchPageDone done) override {
+        void searchPage(std::string, std::string cursor, SearchPageDone done, ConvRef) override {
             SearchPage page;
             page.hits.resize(1);
             page.hits[0].text = identity;

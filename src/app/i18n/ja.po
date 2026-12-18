@@ -1018,6 +1018,10 @@ msgid "Saved for later"
 msgstr "後で見るために保存済み"
 
 #: src/app/screens/messages/rows.cpp
+msgid "View newer replies"
+msgstr "新しい返信を表示"
+
+#: src/app/screens/messages/rows.cpp
 msgid "Call"
 msgstr "通話"
 
@@ -3073,16 +3077,16 @@ msgid "Couldn't find the message."
 msgstr "メッセージが見つかりませんでした。"
 
 #: src/app/screens/shell/shell.cpp
+msgid "Keep looking"
+msgstr "さらに探す"
+
+#: src/app/screens/shell/shell.cpp
 msgid "Thread not found"
 msgstr "スレッドが見つかりません"
 
 #: src/app/screens/shell/shell.cpp
 msgid "The thread couldn't be found in the previous %1 messages. Keep looking back? It might take a while."
 msgstr "直近の%1件のメッセージにスレッドが見つかりませんでした。さらにさかのぼって探しますか？時間がかかる場合があります。"
-
-#: src/app/screens/shell/shell.cpp
-msgid "Keep looking"
-msgstr "さらに探す"
 
 #: src/app/screens/shell/shell.cpp
 msgid "Couldn't find the thread's message in this channel."

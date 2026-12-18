@@ -3199,7 +3199,9 @@ void Backend::loadMembers(model::ConvRef conv, MembersDone done) {
     );
 }
 
-void Backend::searchPage(std::string query, std::string cursor, SearchPageDone done) {
+void Backend::searchPage(
+    std::string query, std::string cursor, SearchPageDone done, ConvRef onlyIn
+) {
     int page = 0;
     if (!cursor.empty() && cursor != "*") {
         for (const char c : cursor) {
@@ -3233,7 +3235,7 @@ void Backend::searchPage(std::string query, std::string cursor, SearchPageDone d
         "POST",
         str::concat({"/teams/", _creds.teamId, "/posts/search"}),
         w.take(),
-        [this, done, page](json::Document &doc, const std::string &err) {
+        [this, done, page, onlyIn](json::Document &doc, const std::string &err) {
             if (err == "cancelled")
                 return;
             if (!err.empty()) {
@@ -3250,14 +3252,16 @@ void Backend::searchPage(std::string query, std::string cursor, SearchPageDone d
             auto                     kept = std::make_shared<json::Document>(std::move(doc));
             std::vector<std::string> roots;
             for (json::Value p : kept->root()["posts"])
-                roots.emplace_back(p["root_id"].str());
-            _impl->ensureRoots(std::move(roots), [this, kept, done, page, result] {
+                if (onlyIn == kNoConv || _impl->convOfPost(p) == onlyIn)
+                    roots.emplace_back(p["root_id"].str());
+            _impl->ensureRoots(std::move(roots), [this, kept, done, page, onlyIn, result] {
                 const json::Value posts = kept->root()["posts"];
                 const json::Value order = kept->root()["order"];
                 for (json::Value id : order) {
                     const json::Value p = posts[id.str()];
                     const ConvRef     c = _impl->convOfPost(p);
-                    if (c == kNoConv || !p.exists() || Impl::skipPost(p))
+                    if (c == kNoConv || !p.exists() || Impl::skipPost(p) ||
+                        (onlyIn != kNoConv && c != onlyIn))
                         continue;
                     SearchHit h;
                     h.conv   = c;
