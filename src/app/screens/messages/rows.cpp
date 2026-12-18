@@ -1606,6 +1606,21 @@ void MessageRow::buildMessage(const model::Message &m, bool grouped) {
 void MessageRow::buildTail(ui::View *col, const model::Message &m) {
     if (!m.reactions.empty())
         buildReactions(col, m);
+    // A thread reply also sent here, its thread gone on since: Slack's "View
+    // newer replies", which opens the thread from its root.
+    if (const Ts root = m.isBroadcast() && !_list.threadMode() ? m.threadTs : 0) {
+        const model::Message *r =
+            _list.ctx().store().findMessage(_list.conversation(), root);
+        if (r && r->latestReply > m.ts) {
+            auto *more = col->add<ui::Clickable>();
+            more->style().alignSelf(Align::Start).margins(0, 4, 0, 0);
+            more->setRole(ui::Role::Button);
+            more->setTooltip(tr("View thread"));
+            auto *label = more->add<ui::Label>(tr("View newer replies"), Font::SmallSemibold, C::Link);
+            label->setHitTransparent(true);
+            more->onClick = [this, root] { _list.viewThread(root, 0); };
+        }
+    }
     // A hidden thread (Hide thread) keeps its message, without the thread.
     // A fixed list (a Threads card) shows the thread's replies itself.
     if (m.replyCount > 0 && !m.isBroadcast() && !_list.fixed() &&

@@ -268,6 +268,8 @@ ui::View *findByTooltip(ui::View *v, std::string_view needle) {
     return nullptr;
 }
 
+ui::View *findLeaf(ui::View *v, std::string_view needle);
+
 } // namespace
 
 TEST("image: decodes off the UI thread, scales, masks circles, evicts by bytes") {
@@ -2109,6 +2111,58 @@ TEST("actions: follow/unfollow with a broadcast keeps Mark unread thread-scoped"
     REQUIRE(e.row(reply));
     CHECK(e.store.findMessage(c, reply)->isBroadcast());
     CHECK(e.store.findMessage(c, reply)->threadTs == root);
+}
+
+TEST("broadcast: a channel copy offers View newer replies once its thread goes on") {
+    Env            e(false);
+    const Ts       root              = model::parseTs("1700000100.000000");
+    const Ts       insideTs          = model::parseTs("1700000150.000000");
+    const Ts       copyTs            = model::parseTs("1700000200.000000");
+    model::Message rootMsg           = msgAt(1, root, "original topic");
+    rootMsg.replyCount               = 2;
+    rootMsg.latestReply              = copyTs;
+    model::Message inside            = msgAt(2, insideTs, "thread reply");
+    inside.threadTs                  = root;
+    model::Message copy              = msgAt(2, copyTs, "broadcast reply");
+    copy.threadTs                    = root;
+    copy.extras().subtype            = "thread_broadcast";
+    copy.extras().threadParentText   = "original topic";
+    copy.extras().threadParentUser   = 1;
+    const Ts       orphanTs          = model::parseTs("1700000300.000000");
+    model::Message orphan            = msgAt(1, orphanTs, "orphan broadcast");
+    orphan.threadTs                  = model::parseTs("1600000000.000000");
+    orphan.extras().subtype          = "thread_broadcast";
+    orphan.extras().threadParentText = "unknown root";
+    orphan.extras().threadParentUser = 1;
+    std::vector<model::Message> msgs;
+    msgs.push_back(std::move(rootMsg));
+    msgs.push_back(std::move(inside));
+    msgs.push_back(std::move(copy));
+    msgs.push_back(std::move(orphan));
+    const ConvRef c = addConv(e.store, std::move(msgs));
+    e.list->showConversation(c);
+    pump(10);
+    REQUIRE(e.row(copyTs));
+    CHECK(findLeaf(e.row(copyTs), "View newer replies") == nullptr);
+    CHECK(findByTooltip(e.row(copyTs), "View thread") != nullptr); // existing context line stays
+    CHECK(findLeaf(e.row(orphanTs), "View newer replies") == nullptr);
+
+    e.store.updateMessage(c, root, [&](model::Message &r) {
+        ++r.replyCount;
+        r.latestReply = copyTs + 1000000;
+    });
+    pump(6);
+    ui::View *more = findLeaf(e.row(copyTs), "View newer replies");
+    REQUIRE(more);
+    static_cast<ui::Clickable *>(more->parent())->activate();
+    pump(2);
+    REQUIRE(e.threads.size() == 1);
+    CHECK(e.threads[0].first == c && e.threads[0].second == root);
+
+    e.list->showThread(c, root);
+    pump(10);
+    REQUIRE(e.row(copyTs));
+    CHECK(findLeaf(e.row(copyTs), "View newer replies") == nullptr);
 }
 
 TEST("broadcast: parent edits and profile changes refresh the preview") {
