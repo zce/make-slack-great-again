@@ -6844,6 +6844,52 @@ TEST("message jumps: an old result keeps paging the channel without a prompt") {
     CHECK(asked >= 7);
 }
 
+TEST("message jumps: a thread root beyond five pages asks before continuing") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("D0MIRA");
+    REQUIRE(conv != kNoConv);
+    REQUIRE(!w.a.conversation(conv).messages.empty());
+    w.sh->open(conv);
+    pump();
+    const Ts front  = w.a.conversation(conv).messages.front().ts;
+    const Ts target = front - 210000000;
+    std::vector<std::vector<Message>> older;
+    for (int page = 0; page < 7; ++page) {
+        std::vector<Message> p;
+        for (int i = 0; i < 30; ++i) {
+            Message m;
+            m.ts   = front - (page * 30 + 30 - i) * 1000000;
+            m.user = w.a.me;
+            m.text = m.ts == target ? "An old thread root" : "older";
+            p.push_back(std::move(m));
+        }
+        older.push_back(std::move(p));
+    }
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    int asked = 0;
+    w.fa.onLoadHistory = [&](ConvRef c, Ts, model::Backend::Done done) {
+        ++asked;
+        app().platform().post([&, c, done = std::move(done)]() mutable {
+            if (!older.empty()) {
+                w.a.addPage(c, std::move(older.front()));
+                older.erase(older.begin());
+            }
+            const bool more = !older.empty();
+            w.a.updateConversation(c, [more](Conversation &x) { x.hasMoreBefore = more; });
+            if (done) done(true, {});
+        });
+    };
+    w.sh->threadsPage()->onOpenChannel(conv, target);
+    REQUIRE(until([&] { return w.win->topPopup() != nullptr; }));
+    auto *dlg = static_cast<ui::Dialog *>(w.win->topPopup());
+    REQUIRE(dlg != nullptr);
+    dlg->accept();
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    REQUIRE(until([&] { return showsJump(list, target); }));
+    CHECK(asked >= 7);
+    CHECK_FALSE(w.sh->threadOpen());
+}
+
 TEST("message jumps: a cold reply inside the loaded history opens its thread without asking") {
     TwoWorkspaces w;
     const ConvRef conv   = w.a.findConversation("C0DESIGN");
