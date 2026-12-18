@@ -3145,56 +3145,72 @@ void Shell::revealThreadMessage(ConvRef conv, Ts ts, Ts root) {
         panel->list().jumpTo(ts, [this] { showError(tr("Couldn't find the message.")); });
 }
 
-void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
+void Shell::pageBackTo(
+    ConvRef conv, Ts ts, std::string title, std::string question, prim::Fn<void(bool)> missing
+) {
     // About 250 messages (Slack's pages are 50, Mattermost's 60).
-    constexpr int kThreadLookBack = 5;
-    if (_current != conv)
-        return;
-    auto              *list  = static_cast<screens::MessageList *>(_messages);
-    std::weak_ptr<int> alive = _alive;
-    const std::string  key   = _activeKey;
-    list->jumpTo(
-        root,
-        [this, alive, key, conv, root] {
-            // Moved on meanwhile, or the whole history is in and the root
-            // isn't (deleted): the channel stays where it opened.
-            if (alive.expired() || key != _activeKey || _current != conv)
+    constexpr int  kLookBack = 5;
+    const uint64_t request   = _messageJump;
+    const std::string key    = _activeKey;
+    std::weak_ptr<int> alive  = _alive;
+    const auto live = [this, alive, key, conv, request] {
+        return !alive.expired() && key == _activeKey && request == _messageJump && _current == conv;
+    };
+    static_cast<screens::MessageList *>(_messages)->jumpTo(
+        ts,
+        [this, conv, ts, live, title = std::move(title), question = std::move(question),
+         missing = std::move(missing)]() mutable {
+            if (!live())
                 return;
+            // The whole history is in, or `ts` falls inside what's loaded
+            // (a reply, a gap): paging back can't reach it.
             const model::Conversation &c = _ctx.store().conversation(conv);
-            // A failed first page already shows the list's error state; an
-            // empty channel has nothing to look back through.
-            if (!c.hasMoreBefore || c.messages.empty())
+            if (!c.hasMoreBefore || c.messages.empty() || ts >= c.messages.front().ts) {
+                missing(false);
                 return;
-            const size_t searched = c.messages.size();
-            auto         d        = Dialog::confirm(
-                tr("Thread not found"),
-                i18n::arg(
-                    tr("The thread couldn't be found in the previous %1 messages. Keep looking "
-                       "back? It might take a while."),
-                    str::number(int64_t(searched))
-                ),
+            }
+            auto d = Dialog::confirm(
+                std::move(title),
+                i18n::arg(question, str::number(int64_t(c.messages.size()))),
                 tr("Keep looking"),
                 Button::Kind::Primary,
                 themed(C::FormText)
             );
-            // Until it's found or the channel's start: opening another
-            // conversation stops it.
-            d->onAccepted = [this, alive, key, conv, root] {
-                if (alive.expired() || key != _activeKey || _current != conv)
+            // Until it's found or the channel's start: leaving the
+            // conversation or a newer jump stops it.
+            d->onAccepted = [this, conv, ts, live, missing = std::move(missing)]() mutable {
+                if (!live())
                     return;
                 static_cast<screens::MessageList *>(_messages)->jumpTo(
-                    root,
-                    [this, alive, key] {
-                        if (alive.expired() || key != _activeKey)
-                            return;
-                        showError(tr("Couldn't find the thread's message in this channel."));
+                    ts,
+                    [live, missing = std::move(missing)]() mutable {
+                        if (live())
+                            missing(true);
                     },
                     INT_MAX
                 );
             };
             _win.showPopup(std::move(d));
         },
-        kThreadLookBack
+        kLookBack
+    );
+}
+
+void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
+    if (_current != conv)
+        return;
+    // Not there (deleted): the channel stays where it opened, unless the
+    // user asked to keep looking.
+    pageBackTo(
+        conv,
+        root,
+        tr("Thread not found"),
+        tr("The thread couldn't be found in the previous %1 messages. Keep looking back? It might "
+           "take a while."),
+        [this](bool asked) {
+            if (asked)
+                showError(tr("Couldn't find the thread's message in this channel."));
+        }
     );
 }
 #endif
