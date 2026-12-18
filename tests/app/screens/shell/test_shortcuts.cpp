@@ -647,6 +647,44 @@ TEST("search: fake backend paginates and scopes results") {
     CHECK(third.nextCursor.empty());
 }
 
+TEST("search: clearing the scope chip searches the whole workspace") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef mira   = h.conv("D0MIRA");
+    h.backend.deferSearch = true;
+    h.chord(kCtrl, K::F);
+    auto *search = h.sh->quickSwitcher();
+    REQUIRE(search);
+    REQUIRE(search->scope() == design);
+    auto *chip = static_cast<ui::Button *>(search->child(0));
+    REQUIRE(chip);
+    CHECK_STR(chip->label(), "In #design  x");
+    search->field().setText("workspace-query");
+    for (int i = 0; i < 1000 && h.backend.pending.size() < 1; ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 1);
+    CHECK(h.backend.pending[0].onlyIn == design);
+
+    chip->onClick();
+    pump();
+    CHECK(search->scope() == model::kNoConv);
+    CHECK_FALSE(chip->visible());
+    for (int i = 0; i < 1000 && h.backend.pending.size() < 2; ++i)
+        pump(5);
+    REQUIRE(h.backend.pending.size() == 2);
+    CHECK(h.backend.pending[1].onlyIn == model::kNoConv);
+    CHECK_STR(h.backend.pending[1].query, "workspace-query");
+    Backend::SearchPage page;
+    Backend::SearchHit  hit;
+    hit.conv = mira;
+    hit.ts   = 1700000003000000;
+    hit.text = "workspace result";
+    page.hits.push_back(std::move(hit));
+    h.backend.respond(1, std::move(page));
+    REQUIRE(search->messageResults().size() == 1);
+    CHECK(search->messageResults()[0].hit.conv == mira);
+}
+
 TEST("search: stale responses cannot replace the active query") {
     Harness h;
     h.backend.deferSearch = true;
