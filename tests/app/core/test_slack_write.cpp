@@ -897,7 +897,8 @@ TEST("slack write: scoped search narrows channels and filters hits") {
     REQUIRE(pumpUntil([&] { return got; }));
     REQUIRE(page.hits.size() == 1);
     CHECK(page.hits[0].conv == e.dm);
-    q = Log().get("search.messages", 1)["form"];
+    Log secondLog;
+    q = secondLog.get("search.messages", 1)["form"];
     CHECK_STR(q["query"].str(), "hello");
     CHECK_STR(q["count"].str(), "100");
     CHECK_STR(q["cursor"].str(), "scoped-next");
