@@ -103,13 +103,15 @@ struct Env {
     // when `realtime`.
     // `extra`: standing answers set before the backend exists (its first
     // calls may go out while a later ctl() pumps the loop).
+    // `speed`: MSGA_SLACK_TEST_SPEEDUP (default 100x).
     explicit Env(
         bool               session  = false,
         bool               realtime = true,
         slack::Credentials cr       = {},
-        const char        *extra    = nullptr
+        const char        *extra    = nullptr,
+        const char        *speed    = "100"
     ) {
-        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
+        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", speed);
         ctl("POST", "/_ctl/reset");
         set(kWorkspace);
         if (extra)
@@ -1626,6 +1628,97 @@ TEST("slack realtime: the presence link streams Slack Connect partners' presence
     // A new socket subscribes to nobody: the set goes again after its hello.
     ctl("POST", "/_ctl/ws/close", R"({"conn":")" + openRtm() + R"(","code":1001})");
     REQUIRE(pumpUntil([&] { return rtmFrames(R"("presence_sub")") == 2; }, 5000));
+}
+
+TEST("slack realtime: a message frame on the presence link polls its conversation at once") {
+    if (!haveServer())
+        return;
+    // A session workspace: message delivery is polling, but the presence
+    // socket already receives every message event — it brings the poll
+    // forward instead of waiting out the cadence.
+    Env e(true, false);
+    REQUIRE(e.connect());
+    e.be->setPresenceMode(Mode::WhileRunning);
+    REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    e.be->setActiveConversation(c, 0);
+    // Hidden window: the tick's own poll of the open chat is a minute out
+    // (600 ms at this suite's speed), so a poll inside that window is the
+    // frame's doing.
+    e.be->setWindowVisible(false);
+    auto histCount = [](const char *channel) {
+        const Log l;
+        int       n = 0;
+        for (json::Value r : l.entries())
+            n += r["method"].str() == "conversations.history" &&
+                 r["form"]["channel"].str() == channel;
+        return n;
+    };
+    // Prime: one poll lands, so the next tick poll is a full gap away.
+    const int primed = histCount("C1");
+    REQUIRE(pumpUntil([&] { return histCount("C1") > primed; }, 3000));
+    set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000400.000000", "user": "UMIRA",
+               "text": "over the socket"}]}})");
+    const int before = histCount("C1");
+    sendRtm(
+        R"({"type":"message","channel":"C1","user":"UMIRA","ts":"1700000400.000000","text":"over the socket"})"
+    );
+    REQUIRE(pumpUntil([&] { return histCount("C1") > before; }, 300));
+    REQUIRE(pumpUntil(
+        [&] { return e.store.findMessage(c, model::parseTs("1700000400.000000")) != nullptr; }, 3000
+    ));
+    // A frame for a conversation we don't have polls nothing.
+    const int known = histCount("C1");
+    sendRtm(
+        R"({"type":"message","channel":"C404","user":"UMIRA","ts":"1700000500.000000","text":"boo"})"
+    );
+    pumpFor(250);
+    CHECK(histCount("C1") == known);
+}
+
+TEST("slack realtime: a background message frame brings client.counts forward") {
+    if (!haveServer())
+        return;
+    const char *counts = R"({
+      "client.counts": {"ok": true,
+        "channels": [{"id": "C1", "latest": "1700000000.000000",
+                      "last_read": "1700000000.000000", "has_unreads": false}],
+        "ims": [{"id": "D1", "latest": "1700000000.000000",
+                 "last_read": "1700000000.000000", "dm_count": 0, "has_unreads": false}],
+        "mpims": []}
+    })";
+    Env e(true, false, {}, counts, "10");
+    REQUIRE(e.connect());
+    e.be->setPresenceMode(Mode::WhileRunning);
+    REQUIRE(pumpUntil([&] { return e.be->presenceLink() == Link::Active; }));
+    const ConvRef open = e.conv("C1"), other = e.conv("D1");
+    REQUIRE(open != kNoConv && other != kNoConv);
+    e.be->setActiveConversation(open, 0);
+    // Past the 3 s socket arrival gap (300 ms at 10x) and still before the
+    // routine 10 s client.counts poll (1 s at 10x).
+    REQUIRE(pumpUntil([&] { return count("client.counts") >= 1; }, 3000));
+    pumpFor(350);
+    set(R"({
+      "client.counts": {"ok": true,
+        "channels": [{"id": "C1", "latest": "1700000000.000000",
+                      "last_read": "1700000000.000000", "has_unreads": false}],
+        "ims": [{"id": "D1", "latest": "1700000400.000000",
+                 "last_read": "1700000000.000000", "dm_count": 1, "has_unreads": true}],
+        "mpims": []},
+      "conversations.history?channel=D1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000400.000000", "user": "UMIRA",
+         "text": "for the other chat"}]}
+    })");
+    const int before = count("client.counts");
+    sendRtm(
+        R"({"type":"message","channel":"D1","user":"UMIRA","ts":"1700000400.000000","text":"for the other chat"})"
+    );
+    REQUIRE(pumpUntil([&] { return count("client.counts") > before; }, 450));
+    REQUIRE(pumpUntil(
+        [&] { return e.store.findMessage(other, model::parseTs("1700000400.000000")) != nullptr; }, 3000
+    ));
 }
 
 TEST("slack realtime: the presence link keeps teammates' statuses current (issue #272)") {

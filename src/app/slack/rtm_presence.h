@@ -8,8 +8,11 @@
 // rtm.connect works for a session token (not a granular OAuth one), and the
 // wss URL it returns carries no auth: the handshake MUST send the `d` cookie,
 // or Slack answers {"type":"error",…invalid_auth} and drops the socket ~5 s
-// later. Frames on the socket (every conversation's events) are ignored except
-// user_typing; message delivery stays on polling.
+// later. Frames on the socket (every conversation's events) are not applied:
+// user_typing, user_change, user_status_changed and the workflow frames are
+// read for themselves, and a message frame is parsed only for its type and
+// channel — it brings the polling forward (onMessage) while delivery stays
+// with polling.
 // Slack pongs RTM pings (unlike Socket Mode), so two missed pongs are a real
 // liveness signal (it also catches a laptop-sleep gap). Input is forwarded
 // as `tickle` frames, the official client's way of resetting auto-away.
@@ -29,6 +32,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace plat {
 class App;
@@ -84,6 +88,10 @@ public:
     // A user_change or user_status_changed frame, whole: a profile or
     // status edited anywhere (the only push a session workspace gets for it).
     prim::Fn<void(const json::Value &frame)>         onUser;
+    // A message event arrived on this channel id: not applied here — the
+    // backend polls the conversation at once instead of waiting for the
+    // next tick (delivery stays with the polling).
+    prim::Fn<void(std::string_view channel)>         onMessage;
 
     // ── Test seams ──────────────────────────────────────────────────────────
     struct Timing {
