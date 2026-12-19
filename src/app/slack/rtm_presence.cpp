@@ -38,6 +38,7 @@ RtmPresence::~RtmPresence() {
     onStateChanged = nullptr;
     onUserTyping = nullptr;
     onUser = nullptr;
+    onMessage = nullptr;
     teardown();
     stopTimer(_idleTimer);
     for (Waiter &w : _waiters) // never answered: their owner goes too
