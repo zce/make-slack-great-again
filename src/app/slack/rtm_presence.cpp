@@ -304,13 +304,15 @@ void RtmPresence::onText(const std::string &text) {
     // presence_change, user_change, user_status_changed, user_typing and the
     // workflow frames are ours, and a frame without one of the quoted words is
     // none of them (no parse for the rest: a chat message saying "hello" isn't
-    // one).
+    // one). A message frame is parsed only for its type and channel — its
+    // content is the poll's.
     const std::string_view t(text);
     if (t.find("\"hello\"") == t.npos && t.find("\"pong\"") == t.npos &&
         t.find("\"error\"") == t.npos && t.find("\"presence_change\"") == t.npos &&
         t.find("\"user_change\"") == t.npos && t.find("\"user_status_changed\"") == t.npos &&
         t.find("\"user_typing\"") == t.npos && t.find("\"view_opened\"") == t.npos &&
-        t.find("\"workflow_execution_outcome_changed\"") == t.npos)
+        t.find("\"workflow_execution_outcome_changed\"") == t.npos &&
+        t.find("\"message\"") == t.npos)
         return;
     json::Document doc;
     if (!doc.parse(std::string_view(text), nullptr))
@@ -341,6 +343,11 @@ void RtmPresence::onText(const std::string &text) {
     if (type == "user_change" || type == "user_status_changed") {
         if (auto fn = onUser)
             fn(doc.root());
+        return;
+    }
+    if (type == "message") {
+        if (auto fn = onMessage) // a handler may replace it
+            fn(doc.root()["channel"].str());
         return;
     }
     if (type == "pong") {
