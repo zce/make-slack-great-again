@@ -2964,7 +2964,7 @@ void MessageList::scrollToMessage(Ts ts, bool animated, bool flash) {
     if (ui::View *v = _list->viewFor(i))
         v->update();
     _ctx.app.cancelTimer(_flashTimer);
-    _flashTimer = _ctx.app.addTimer(1600, false, [this] {
+    _flashTimer = _ctx.app.addTimer(2000, false, [this] {
         _flashTimer = 0;
         const int j = itemIndex(_flashTs);
         _flashTs    = 0;
