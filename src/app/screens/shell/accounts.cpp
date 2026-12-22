@@ -11,6 +11,7 @@
 #include "app/slack/web_api.h"
 #ifdef MSGA_MULTIBACKEND
 #include "app/mattermost/backend.h"
+#include "app/mattermost/session.h"
 #endif
 #include "base/crypto.h"
 #include "base/file.h"
@@ -25,6 +26,7 @@
 #include "screens/shell/shell_dialogs.h"
 #include "screens/shell/signin_dialogs.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include "prim/fn.h"
 
@@ -473,8 +475,14 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
     }
 #ifdef MSGA_MULTIBACKEND
     else if (rec->service == kMattermostServiceName) {
-        auto backend =
-            std::make_unique<mattermost::Backend>(st, pa, _client, mattermost::fromRecord(*rec));
+        const mattermost::Credentials creds   = mattermost::fromRecord(*rec);
+        auto                          backend = std::make_unique<mattermost::Backend>(
+            st,
+            pa,
+            _client,
+            creds,
+            mattermost::Session::forAccount(_mattermostSessions, pa, _client, creds)
+        );
         backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
         backend->onError    = onError;
         backend->setWindowVisible(_shell.windowVisible());
@@ -967,6 +975,17 @@ void Accounts::signOut(const std::string &key) {
     cache::WorkspaceCache::remove(_ctx.app.platform(), k); // its drafts go with it
     _shell.purgeHistory(k);
     _shell.forgetSidebarPrefs(k);
+#ifdef MSGA_MULTIBACKEND
+    // The account's last team on its server: the DMs' shared prefs go too.
+    if (rec->service == kMattermostServiceName) {
+        const std::string scope = mattermost::directScope(mattermost::fromRecord(*rec));
+        if (std::none_of(_store.all().begin(), _store.all().end(), [&](const auto &r) {
+                return r.key() != k && r.service == kMattermostServiceName &&
+                       mattermost::directScope(mattermost::fromRecord(r)) == scope;
+            }))
+            _shell.forgetSidebarPrefs(scope);
+    }
+#endif
     _store.remove(k);
     std::erase(_pending, k);
     if (open) {

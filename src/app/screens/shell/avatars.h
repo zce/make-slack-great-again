@@ -117,12 +117,12 @@ public:
     // with no official client connected), or away, with a separate DND
     // variant. Null u: none.
     static Presence presenceOf(const model::User *u, bool hasPresence, bool phantom = false);
-    Presence        presence() const { return _presence; }
+    Presence    presence() const { return _presence; }
     // The initial-letter placeholder: the first letter of `name` over the
     // placeholder until the photo is there.
-    void            setInitial(std::string_view name);
-    void            paintOver(gfx::Painter &p) override;
-    void            styleChanged() override;
+    void        setInitial(std::string_view name);
+    void        paintOver(gfx::Painter &p) override;
+    void        styleChanged() override;
 
 private:
     std::string                   _initial;

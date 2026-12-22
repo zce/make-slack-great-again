@@ -3,6 +3,8 @@
 // reconcile that must never post twice, uploads, search mapping. Nothing
 // here talks to the real Slack: MSGA_SLACK_API_BASE points every call at
 // the fake before the first one is made.
+#include "app/model/jobs.h"
+#include "app/model/upload_jobs.h"
 #include "app/slack/slack_backend.h"
 #include "support/fake_slack_server.h"
 #include "base/file.h"
@@ -706,10 +708,15 @@ TEST("slack write: an upload goes URL, bytes, complete, then replaces the pendin
     const model::Message *p = e.last(e.general);
     REQUIRE(p && p->pending && p->files().size() == 1);
     CHECK_STR(p->files()[0].name, "upload-test.txt");
-    const Ts local = p->ts;
+    const Ts                    local = p->ts;
+    // Its job is in the footer's task list at once.
+    CHECK(model::jobs().count() == 1);
+    REQUIRE(!model::jobs().descriptions().empty());
+    CHECK(model::jobs().descriptions()[0].find("Uploading upload-test.txt") == 0);
     REQUIRE(pumpUntil([&] { return r.called; }));
     CHECK(r.ok);
     REQUIRE(pumpUntil([&] { return !e.store.findMessage(e.general, local); }));
+    CHECK(model::jobs().count() == 0);
     Log log;
     CHECK_STR(
         log.order(),
@@ -736,11 +743,75 @@ TEST("slack write: an upload goes URL, bytes, complete, then replaces the pendin
     REQUIRE(pumpUntil([&] { return bad.called; }));
     CHECK(!bad.ok);
     REQUIRE(errors.size() == 1);
-    CHECK_STR(errors[0], "Upload failed: not_in_channel");
+    CHECK_STR(errors[0], "Upload failed: You're not a member of this channel.");
     REQUIRE(e.last(e.general));
     CHECK(e.last(e.general)->delivery == model::DeliveryState::Failed);
     CHECK(e.last(e.general)->files().size() == 1);
+    CHECK(model::jobs().count() == 0);
 }
+
+TEST("slack write: an upload's job fills its progress and says which files weren't sent") {
+    if (!haveServer())
+        return;
+    Env               e;
+    const std::string a = file::join(base::env("HOME"), "a.txt");
+    const std::string b = file::join(base::env("HOME"), "b.txt");
+    REQUIRE(file::writeAtomic(a, std::string(200 * 1024, 'a')));
+    REQUIRE(file::writeAtomic(b, "small"));
+    std::vector<std::string> errors;
+    e.be->onError = [&](const std::string &msg) { errors.push_back(msg); };
+    script("upload", R"([{"__len": 5, "__status": 413}])"); // a goes up, b is refused
+    std::vector<std::string> jobLines;
+    const auto watch = model::jobs().observe([&] {
+        const std::vector<std::string> d = model::jobs().descriptions();
+        if (!d.empty())
+            jobLines.push_back(d.front());
+    });
+    Result r;
+    e.be->sendWithFiles(e.general, "two", 0, {a, b}, r.cb());
+    REQUIRE(model::jobs().count() == 1);
+    REQUIRE(pumpUntil([&] { return r.called; }));
+    model::jobs().unobserve(watch);
+    CHECK(r.ok); // a was shared
+    const std::string shared(Log().get("files.completeUploadExternal")["form"]["files"].str());
+    CHECK(shared.find("\"title\":\"a.txt\"") != std::string::npos);
+    CHECK(shared.find("b.txt") == std::string::npos);
+    REQUIRE(!jobLines.empty());
+    CHECK(jobLines.front().find("Uploading 2 files") == 0);
+    bool sawBytes = false;
+    for (const std::string &line : jobLines)
+        sawBytes = sawBytes || line.find(" of ") != std::string::npos;
+    CHECK(sawBytes);
+    CHECK(model::jobs().count() == 0);
+    REQUIRE(errors.size() == 1);
+    CHECK_STR(errors[0], "Some files weren't sent: b.txt: the file is too large");
+}
+
+TEST("slack write: Stop on an upload's job stops its bytes, and nothing is shared") {
+    if (!haveServer())
+        return;
+    Env               e;
+    const std::string path = file::join(base::env("HOME"), "slow.txt");
+    REQUIRE(file::writeAtomic(path, "slow bytes"));
+    script("upload", R"([{"__delay": 2}])");
+    Result r;
+    e.be->sendWithFiles(e.general, "wait", 0, {path}, r.cb());
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending);
+    const Ts          local = p->ts;
+    const std::string id    = model::UploadJobs::key(1);
+    CHECK(model::jobs().count() == 1);
+    CHECK(e.be->canStopJob(e.general, id));
+    CHECK_FALSE(e.be->canStopJob(e.general, "upload:999"));
+    REQUIRE(pumpUntil([&] { return Log().count("upload") == 1; })); // the bytes are going
+    e.be->stopJob(e.general, id);
+    CHECK(r.called);
+    CHECK(!r.ok);
+    CHECK(!e.store.findMessage(e.general, local));
+    CHECK_FALSE(e.be->canStopJob(e.general, id));
+    CHECK(model::jobs().count() == 0);
+    pumpFor(2500); // the held answer would have come by now
+    CHECK(Log().count("files.completeUploadExternal") == 0);}
 
 TEST("slack write: a forwarded file is downloaded, then uploaded") {
     if (!haveServer())

@@ -186,11 +186,13 @@ struct Attachment {
     std::vector<File>            files;               // the quoted message's files
     bool                         operator==(const Attachment &) const;
 
+#ifdef MSGA_MULTIBACKEND
     // Where the quoted message lives as its service named it ("#town-square"),
     // for a channel this workspace doesn't have (Mattermost: another team's on
     // the server). Not in the disk cache: only Mattermost sets it, whose
     // messages aren't kept there.
     std::string place;
+#endif
 };
 
 // A Slack app's button under a message (Block Kit or a legacy attachment);
@@ -252,6 +254,9 @@ struct MessageExtras {
     std::string             sendBlocks;
     bool                    sendBroadcast = false;
     Call                    call;   // a call block's call
+    // subtype "channel_join": who added them, when it wasn't their own doing
+    // ("X was added to #channel by Y" instead of the raw join text).
+    UserRef                 inviter       = kNoUser;
 
     // Out of line (store.cpp): the implicit ones would inline a dozen string
     // and vector destructors into every function that drops a message.
@@ -364,6 +369,8 @@ struct Conversation {
     bool                 hasMoreBefore = true; // older history exists on the server
 
     bool        isDirect() const { return kind == ConvKind::Dm || kind == ConvKind::Group; }
+    // Its last activity: the later of the newest message and my read mark.
+    Ts          activity() const { return latest > lastRead ? latest : lastRead; }
     // The one rule for notifications and badge
     // colours: muted is Nothing, Default is `fallback` (the global level).
     NotifyLevel effectiveNotify(NotifyLevel fallback) const {
@@ -457,5 +464,6 @@ struct SharedFile {
     UserRef user    = kNoUser; // who shared it
     int64_t created = 0;       // epoch secs
 };
+
 
 } // namespace model

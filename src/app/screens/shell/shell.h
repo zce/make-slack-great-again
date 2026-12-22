@@ -30,6 +30,9 @@ class SettingsDialog;
 namespace update {
 class Updater;
 }
+namespace app_i18n {
+class Downloader;
+}
 
 namespace shell {
 
@@ -272,9 +275,11 @@ public:
     bool openLink(const std::string &url);
     // A Slack deep link or permalink.
     bool openSlackLink(const std::string &url);
+#ifdef MSGA_MULTIBACKEND
     // A link one of the workspaces resolves itself (Mattermost): true when
     // one took it (opened once resolved, or an error shown).
     bool openServiceLink(const std::string &url);
+#endif
     // App-level plat events: tray, notification clicks, second instances.
     void handleAppEvent(const plat::Event &e);
 
@@ -354,6 +359,10 @@ public:
     // restartArgs (base::relaunchOnExit) — an applied update, Slack app keys.
     void                     restart();
     std::vector<std::string> restartArgs;
+    // The language tables' downloader (main's; null: none). Offers the
+    // system language when msga has it but hasn't downloaded it, fetches a
+    // language picked in Settings, then offers the restart that shows it.
+    void                     setTranslations(app_i18n::Downloader *d);
 #ifdef MSGA_SELF_UPDATE
     // The in-app updater (main's; null: none): the update bar, Settings'
     // "Check for updates", a silent check 5 s in.
@@ -370,7 +379,9 @@ private:
     std::string _pendingSlackLink;
     void        cancelMessageJump();
     uint64_t    _messageJump = 0;
-    uint64_t    _serviceLink = 0; // openServiceLink: the newest link resolving
+#ifdef MSGA_MULTIBACKEND
+    uint64_t _serviceLink = 0; // openServiceLink: the newest link resolving
+#endif
 #ifdef MSGA_HAVE_MESSAGES
     void revealThreadMessage(model::ConvRef conv, model::Ts ts, model::Ts root);
     // The open channel paged back to `ts`, centred and flashed: the last
@@ -555,6 +566,9 @@ private:
     void runCommand(
         model::ConvRef conv, model::Ts thread, const std::string &name, const std::string &args
     );
+    // A workflow's or a service command's form, if it opened one (closed at
+    // once if another workspace is current by the time it arrives).
+    void                        showForm(model::Backend *be, model::Form form);
     // The workspace whose Store is `st` comes on screen (switched to when
     // it isn't); true once its Store is the open one.
     bool showWorkspaceOf(const model::Store *st);
@@ -724,6 +738,14 @@ private:
     // Settings' sample notification and where its outcome goes.
     plat::TimerId _visitedTimer = 0;
     plat::TimerId _saveTimer    = 0; // saveSettingsSoon's
+    // shell_language.cpp: what follows the download of _languageCode.
+    enum class LanguageThen : uint8_t { Nothing, OfferRestart, Restart };
+    void                  languageChanged();
+    void                  languageReady(const std::string &code, bool ok);
+    void                  offerLanguageRestart(const std::string &code);
+    app_i18n::Downloader *_translations = nullptr;
+    std::string           _languageCode;
+    LanguageThen          _languageThen = LanguageThen::Nothing;
 #ifdef MSGA_SELF_UPDATE
     plat::TimerId    _updateTimer    = 0;
     UpdateBar       *_updateBar      = nullptr;

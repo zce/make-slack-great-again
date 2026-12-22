@@ -686,9 +686,9 @@ void SettingsDialog::buildGeneral() {
     {
         auto *g = group(_content);
 #ifdef __APPLE__
-        auto *useTray = check(g, tr("Keep msga in the menu bar"), &_s.useTray, false);
+        auto *useTray = check(g, tr("Keep msga in the menu bar"), &_s.useTray);
 #else
-        auto *useTray = check(g, tr("Use tray"), &_s.useTray, false);
+        auto *useTray = check(g, tr("Use tray"), &_s.useTray);
 #endif
         // These need the tray: greyed out and shown off without one, the
         // choice kept for when it is back.
@@ -700,7 +700,7 @@ void SettingsDialog::buildGeneral() {
         std::vector<Dependent> deps;
 #ifndef __APPLE__ // macOS minimizes to the Dock; hiding the window there would surprise
         deps.push_back(
-            {check(g, tr("Minimize to tray"), &_s.minimizeToTray, false),
+            {check(g, tr("Minimize to tray"), &_s.minimizeToTray),
              &_s.minimizeToTray,
              caption(
                  g,
@@ -709,7 +709,7 @@ void SettingsDialog::buildGeneral() {
              )}
         );
         deps.push_back(
-            {check(g, tr("Start in tray"), &_s.startInTray, false),
+            {check(g, tr("Start in tray"), &_s.startInTray),
              &_s.startInTray,
              caption(
                  g,
@@ -719,7 +719,7 @@ void SettingsDialog::buildGeneral() {
         );
 #else
         deps.push_back(
-            {check(g, tr("Start in the menu bar"), &_s.startInTray, false),
+            {check(g, tr("Start in the menu bar"), &_s.startInTray),
              &_s.startInTray,
              caption(
                  g,
@@ -940,7 +940,7 @@ void SettingsDialog::buildAbout() {
         // In a Flatpak, Flatpak updates msga (identity::flatpak).
         if (!identity::flatpak()) {
             auto *g = group(_content);
-            check(g, tr("Check for updates automatically"), &_s.autoUpdates, false);
+            check(g, tr("Check for updates automatically"), &_s.autoUpdates);
             caption(
                 g,
                 tr("When off, msga never contacts the update server on its own \xE2\x80\x94 use "

@@ -379,6 +379,9 @@ void fields(IO &io, model::Message &m) {
         io.num(x.call.startSec);
         io.num(x.call.endSec);
         io.flags({&x.call.ended, &x.call.peopleKnown});
+        // Appended for backward-compatible reads: an invited channel_join's
+        // inviter survives a restart until history refreshes it.
+        io.user(x.inviter);
         io.close();
     }
     // Appended for backward-compatible reads of existing message cache records.

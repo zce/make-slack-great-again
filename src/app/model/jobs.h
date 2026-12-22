@@ -59,6 +59,8 @@ public:
     // A running job with what the hover list says ("Copying photo.png");
     // returns the id to pass to end().
     int                      begin(std::string description);
+    // Updates a running job's description (e.g. upload progress).
+    void                     update(int id, std::string description);
     // Safe with an unknown or already ended id.
     void                     end(int id);
     size_t                   count() const { return _active.size(); }

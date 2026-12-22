@@ -95,6 +95,17 @@ int Jobs::begin(std::string description) {
     return id;
 }
 
+void Jobs::update(int id, std::string description) {
+    for (Job &j : _active)
+        if (j.id == id) {
+            if (j.description == description)
+                return;
+            j.description = std::move(description);
+            changed();
+            return;
+        }
+}
+
 void Jobs::end(int id) {
     for (size_t i = 0; i < _active.size(); ++i)
         if (_active[i].id == id) {
