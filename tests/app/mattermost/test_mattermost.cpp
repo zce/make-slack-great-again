@@ -182,6 +182,21 @@ TEST("normalizeServer: addresses and pasted pages") {
     CHECK_STR(normalizeServer("ftp://x"), "");
 }
 
+TEST("credentials: old records carrying the dms flag still load") {
+    auth::WorkspaceRecord r;
+    r.service     = mattermost::kService;
+    r.id          = "T1";
+    r.displayName = "Acme";
+    r.auth        = R"({"server":"https://chat.example.com","token":"tok","user":"U1","dms":true})";
+    const mattermost::Credentials c = mattermost::fromRecord(r);
+    CHECK_STR(c.server, "https://chat.example.com");
+    CHECK_STR(c.token, "tok");
+    CHECK_STR(c.teamId, "T1");
+    CHECK_STR(c.teamName, "Acme");
+    // New records no longer carry dms; every team now lists DMs.
+    CHECK(mattermost::toRecord(c).auth.find("\"dms\"") == std::string::npos);
+}
+
 TEST("credentials: the record round trip") {
     mattermost::Credentials c;
     c.server                      = "https://chat.example.com";

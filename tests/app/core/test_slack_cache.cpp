@@ -248,6 +248,39 @@ TEST("slack cache: a broadcast reply keeps its thread context across a restart")
     CHECK_STR(broadcast.extra->threadParentText, "original topic");
 }
 
+TEST("slack cache: an invited channel_join keeps its inviter across a restart") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts ts = model::parseTs("1700000400.000400");
+    {
+        Env e;
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        e.be->setActiveConversation(c, 0);
+        set(R"({"conversations.history": {"ok": true, "has_more": false, "messages": [
+          {"type": "message", "ts": "1700000400.000400", "subtype": "channel_join",
+           "user": "UMIRA", "inviter": "UME", "text": "<@UMIRA> has joined the channel"}]}})");
+        bool done = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { done = true; });
+        REQUIRE(pumpUntil([&] { return done; }));
+        REQUIRE(e.c("C1").messages.size() == 1);
+        CHECK(e.c("C1").messages[0].extra->inviter == e.store.findUser("UME"));
+    }
+    Env e(false);
+    REQUIRE(e.warm);
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    e.be->setActiveConversation(c, 0);
+    REQUIRE(e.c("C1").messages.size() == 1);
+    const model::Message &join = e.c("C1").messages[0];
+    CHECK(join.ts == ts);
+    REQUIRE(join.extra);
+    CHECK(join.extra->inviter != model::kNoUser);
+    CHECK_STR(e.store.user(join.extra->inviter).id, "UME");
+}
+
 TEST("slack cache: files from an older cache still open their Slack page") {
     wipe();
     const std::string dir = cacheDir();
