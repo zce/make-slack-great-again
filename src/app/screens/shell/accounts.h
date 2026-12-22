@@ -20,6 +20,9 @@
 #include <vector>
 #include "prim/fn.h"
 
+namespace mattermost {
+class Session;
+}
 namespace net {
 class Client;
 }
@@ -153,6 +156,11 @@ private:
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends
     bool _socketEverConnected = false;
     void updateConnectionNotice();
+#ifdef MSGA_MULTIBACKEND
+    // A Mattermost account's on each server: its teams share it (one
+    // socket, the DMs in every team), held by their backends.
+    std::vector<std::weak_ptr<mattermost::Session>> _mattermostSessions;
+#endif
 };
 
 } // namespace shell

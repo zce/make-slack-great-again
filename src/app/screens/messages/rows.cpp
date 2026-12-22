@@ -9,6 +9,7 @@
 #include "app/screens/common/message_text.h"
 #include "app/screens/common/tag_badge.h"
 #include "app/screens/messages/audio_card.h"
+#include "app/screens/messages/message_list_model.h"
 #include "app/screens/messages/rich.h"
 #include "app/screens/messages/rows_model.h"
 #include "app/screens/messages/table_view.h"
@@ -1064,8 +1065,10 @@ namespace {
 // known, else whichever is, else the URL itself.
 std::string sharedLinkLabel(const Store &st, const model::Attachment &a) {
     std::string place = placeLabel(st, a.channel);
+#ifdef MSGA_MULTIBACKEND
     if (place.empty())
         place = a.place;
+#endif
     const std::string who =
         a.author.empty() ? std::string() : mrkdwn::decodeEntities(a.author);
     if (!who.empty() && !place.empty())
@@ -1091,8 +1094,10 @@ bool textLinksTo(const std::string &text, const model::Attachment &a) {
         if (e.kind != mrkdwn::Kind::MessageLink)
             continue;
         const mrkdwn::MessageRef ref = mrkdwn::refFromToken(e.data);
+#ifdef MSGA_MULTIBACKEND
         if (!ref.url.empty() && ref.url == a.link)
             return true;
+#endif
         if (wanted.valid() && ref.conv == wanted.conv && ref.ts == wanted.ts &&
             (ref.host.empty() || wanted.host.empty() || ref.host == wanted.host))
             return true;
@@ -1460,11 +1465,12 @@ void MessageRow::buildSystem(const model::Message &m) {
         ctx.images, ctx.store().user(m.user).avatar, ImageCache::Shape::Rounded, 4
     );
     av->style().size(20, 20);
-    std::string text = plainText(ctx.store(), m.text);
-    if (text.empty())
-        text = arg(tr("%1 joined."), ctx.store().user(m.user).label());
-    auto *l = add<ui::Label>(std::move(text), Font::Body, C::TextMuted);
-    l->style().flex(1);
+    auto *col = add<ui::View>();
+    col->style().flex(1);
+    // mrkdwn, not plain text, so a mentioned name gets its hover card.
+    buildBody(
+        ctx, col, systemLineText(ctx.store(), m, _list.conversation()), {.color = C::TextMuted}, col
+    );
 }
 
 void MessageRow::buildBroadcastContext(ui::View *col, const model::Message &m) {
@@ -2154,8 +2160,10 @@ void MessageRow::buildUnfurl(
             .margins(8, 0, 0, 0);
     // A channel this workspace doesn't have: as the service named it.
     std::string place = placeLabel(ctx.store, a.channel);
+#ifdef MSGA_MULTIBACKEND
     if (place.empty())
         place = a.place;
+#endif
     if (!place.empty()) {
         // A thread reply opens in its thread (Slack's from_url has its thread_ts).
         const mrkdwn::MessageRef ref    = mrkdwn::parseMessageLink(a.link);

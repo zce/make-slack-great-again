@@ -3,6 +3,7 @@
 // leave path, the quick switcher filters, the first load waits for the
 // conversations, and URL avatars fill in when they land.
 #include "app/fake/fake_backend.h"
+#include "app/i18n/languages.h"
 #include "app/llm/service.h"
 #include "support/fake_llm_server.h"
 #include "app/model/backend_slot.h"
@@ -4356,6 +4357,7 @@ void waitForThreads(shell::ThreadsPage &page) {
 
 } // namespace
 
+#ifdef MSGA_MULTIBACKEND
 TEST("threads page: a mention in a thread lights the Threads entry, with its count") {
     // Mattermost can count a mention in a followed thread while it counts
     // no unread thread: the rail's red dot must still point somewhere.
@@ -4382,6 +4384,7 @@ TEST("threads page: a mention in a thread lights the Threads entry, with its cou
     CHECK(h.sh->sidebar().threadsUnread());
     CHECK(h.sh->sidebar().navMentions(Nav::Threads) == 0);
 }
+#endif
 
 TEST("threads page: the sidebar entry opens the followed threads, newest first") {
     Harness h;
@@ -5273,11 +5276,14 @@ struct LiveFake : fake::FakeBackend {
         else
             fake::FakeBackend::loadHistory(c, before, std::move(done));
     }
+#ifdef MSGA_MULTIBACKEND
     // A service's own links (Mattermost's): taken when this says so.
     bool resolveLink(const std::string &url, LinkDone done) override {
         return onResolveLink && onResolveLink(url, std::move(done));
     }
-    prim::Fn<bool(const std::string &, LinkDone)>          onResolveLink;
+    prim::Fn<bool(const std::string &, LinkDone)> onResolveLink;
+#endif
+    std::vector<SearchHit>                                 searchHits;
     prim::Fn<void(ConvRef, Ts, MessageDone)>               onLookupMessage;
     prim::Fn<void(ConvRef, Ts, Done)>                      onLoadHistory;
     prim::Fn<void(const std::string &, std::string, Done)> onFileDownload;
@@ -5442,6 +5448,7 @@ TEST("global search: message matches include background workspaces without chang
     CHECK(w.sh->current() == w.b.findConversation("C0GENERAL"));
 }
 
+#ifdef MSGA_MULTIBACKEND
 TEST(
     "workspaces: a link a workspace resolves itself opens there; a late or cancelled answer doesn't"
 ) {
@@ -5517,6 +5524,7 @@ TEST(
     CHECK_FALSE(w.sh->openLink("https://example.org/page"));
     w.sh->detachWorkspace(kService);
 }
+#endif
 
 TEST("workspaces: a background workspace notifies, its name first; the click goes there") {
     TwoWorkspaces  w;
@@ -5550,6 +5558,94 @@ TEST("workspaces: a background workspace notifies, its name first; the click goe
     pump();
     CHECK(lastNotification(nullptr) == here);
 }
+
+#ifdef MSGA_MULTIBACKEND
+TEST("sort: the DMs of workspaces that share them sort by one choice") {
+    TwoWorkspaces   w;
+    shell::Sidebar &sb = w.sh->sidebar();
+    w.a.directScope = w.b.directScope = "mattermost:https://chat.example.com|U1";
+    w.show(kKeyA);
+    sb.setSort("#direct", {shell::SectionSort::By::Alpha});
+    sb.setSort("#channels", {shell::SectionSort::By::Recent});
+    pump();
+    // The DMs' choice under the scope, the channels' under the workspace.
+    for (const auto &p : w.settings.sidebarSorts)
+        CHECK_STR(p.workspace, p.section == "#direct" ? w.a.directScope : kKeyA);
+    // The other team: the same DM sort, its own channels'.
+    w.show(kKeyB);
+    const shell::Sidebar::Sorts &b = sb.sorts();
+    REQUIRE(b.count("#direct"));
+    CHECK(b.at("#direct").by == shell::SectionSort::By::Alpha);
+    CHECK_FALSE(b.count("#channels"));
+    // Changed there: back in the first too.
+    sb.setSort("#direct", {shell::SectionSort::By::Recent});
+    pump();
+    w.show(kKeyA);
+    REQUIRE(sb.sorts().count("#direct"));
+    CHECK(sb.sorts().at("#direct").by == shell::SectionSort::By::Recent);
+    CHECK(sb.sorts().at("#channels").by == shell::SectionSort::By::Recent);
+}
+
+TEST("sort: a DM choice a team kept before it shared stands in, then moves to the scope") {
+    TwoWorkspaces     w;
+    shell::Sidebar   &sb    = w.sh->sidebar();
+    const std::string scope = "mattermost:https://chat.example.com|U1";
+    w.a.directScope = w.b.directScope = scope;
+    w.settings.sidebarSorts.push_back(
+        {kKeyB, "#direct", shell::SectionSort{shell::SectionSort::By::Alpha}.encode()}
+    );
+    w.show(kKeyB);
+    REQUIRE(sb.sorts().count("#direct"));
+    CHECK(sb.sorts().at("#direct").by == shell::SectionSort::By::Alpha);
+    // The next save keeps it under the scope alone: the other team has it.
+    sb.setSort("#channels", {shell::SectionSort::By::Recent});
+    pump();
+    for (const auto &p : w.settings.sidebarSorts)
+        CHECK_STR(p.workspace, p.section == "#direct" ? scope : kKeyB);
+    w.show(kKeyA);
+    REQUIRE(sb.sorts().count("#direct"));
+    CHECK(sb.sorts().at("#direct").by == shell::SectionSort::By::Alpha);
+}
+
+TEST("workspaces: DMs another workspace announces don't notify here, or count twice") {
+    TwoWorkspaces    w;
+    plat::TestHooks *hooks   = app().platform().testHooks();
+    auto             settles = [](const prim::Fn<bool()> &done) {
+        for (int i = 0; i < 400 && !done(); ++i)
+            app().pump(5);
+        return done();
+    };
+    // The app badge: the second workspace's unread DMs leave it (the
+    // first's still count), and reading them there changes nothing.
+    if (hooks && hooks->badgeCount() >= 0) {
+        pump();
+        const int both = hooks->badgeCount();
+        w.b.setDirectElsewhere(true);
+        REQUIRE(settles([&] { return hooks->badgeCount() < both; }));
+        const int without = hooks->badgeCount();
+        CHECK(without > 0); // the first workspace's DMs and mentions
+        const ConvRef mira = w.b.findConversation("D0MIRA");
+        w.b.markRead(mira, w.b.conversation(mira).latest);
+        app().pump(100);
+        CHECK(hooks->badgeCount() == without);
+    }
+    // A new DM there: no notification (the one that announces says it).
+    w.b.setDirectElsewhere(true);
+    const uint64_t before = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "only once");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // Its channels still notify, and its DMs do once it announces them.
+    w.post(w.b, "C0GENERAL", "a channel");
+    pump();
+    const uint64_t channel = lastNotification(nullptr);
+    CHECK(channel > before);
+    w.b.setDirectElsewhere(false);
+    w.post(w.b, "D0MIRA", "now from here");
+    pump();
+    CHECK(lastNotification(nullptr) > channel);
+}
+#endif
 
 TEST("notifications: keep-in-place focuses without the Wayland re-map") {
     TwoWorkspaces w;
@@ -6056,6 +6152,19 @@ TEST("collapse: a signed-out workspace's go; signed in again it starts afresh") 
     w.show(kKeyA);
     CHECK(sb.rowState(w.a.findConversation("C0ENG")).visible);
     CHECK(collapsedPrefs(w.settings).empty());
+}
+
+TEST("profile card: someone's presence is asked for as it opens; mine isn't") {
+    TwoWorkspaces w;
+    const UserRef mira = w.a.findUser("U0MIRA");
+    w.fa.presenceAsked.clear();
+    w.sh->profiles().hover(mira, {400, 400, 36, 36}, shell::ProfileCards::Click);
+    REQUIRE(w.sh->profiles().card() != nullptr);
+    REQUIRE(w.fa.presenceAsked.size() == 1);
+    CHECK(w.fa.presenceAsked[0] == mira);
+    w.sh->profiles().hover(w.a.me, {400, 400, 36, 36}, shell::ProfileCards::Click);
+    REQUIRE(w.sh->profiles().card() != nullptr);
+    CHECK(w.fa.presenceAsked.size() == 1);
 }
 
 TEST("header: names, presence, DND and my phantom state follow the Store") {
@@ -8157,4 +8266,80 @@ TEST("composer: the Link button makes a link, not a token") {
     CHECK_STR(edit.text(), "see the docs");
     CHECK_STR(linkAt(edit, 4), "https://x.test/docs");
     CHECK_STR(h.sh->composer().mrkdwn(), "see <https://x.test/docs|the docs>");
+}
+
+// ── the app language (shell_language.cpp) ───────────────────────────────────
+
+namespace {
+
+void labelTexts(ui::View *v, std::string *out) {
+    if (std::string name = v->accessibleName(); !name.empty())
+        *out += name + "|";
+    for (size_t i = 0; i < v->childCount(); ++i)
+        labelTexts(v->child(i), out);
+}
+
+// The top dialog's text ("" = none), pumped until one shows.
+std::string dialogText(ui::Window &w) {
+    for (int i = 0; i < 200 && !w.topPopup(); ++i)
+        app().pump(5);
+    std::string out;
+    if (ui::Popup *p = w.topPopup())
+        labelTexts(p, &out);
+    return out;
+}
+
+} // namespace
+
+TEST("language: the system's is offered once, a picked one offers the restart") {
+    // Both tables there already, this version's: nothing goes to the network.
+    const std::string dir = base::test::makeTempDir("msga_lang_");
+    for (const char *c : {"ja", "pl"}) {
+        std::string bytes;
+        REQUIRE(file::readAll(std::string(MSGA_SOURCE_DIR "/src/app/i18n/") + c + ".bin", &bytes));
+        REQUIRE(file::writeAtomic(dir + "/" + c + ".bin", bytes));
+        REQUIRE(file::writeAtomic(dir + "/" + c + ".version", "7"));
+    }
+    base::test::unsetEnv("LC_ALL");
+    base::test::unsetEnv("LC_MESSAGES");
+    base::test::unsetEnv("LANGUAGE");
+    base::test::setEnv("LANG", "pl_PL.UTF-8"); // the system speaks Polish
+    {
+        Harness              h; // "System default", shown in English
+        net::Client          client(app().platform());
+        app_i18n::Downloader d(app().platform(), client, dir, 7);
+        d.setBaseUrl("http://127.0.0.1:9/"); // never asked
+
+        h.sh->setTranslations(&d);
+        std::string text = dialogText(*h.win);
+        CHECK(text.find("Polski is available") != std::string::npos);
+        CHECK(text.find("Download and restart") != std::string::npos);
+        static_cast<ui::Dialog *>(h.win->topPopup())->reject();
+        pump();
+        CHECK_STR(h.settings.declinedLanguage, "pl");
+        // Turned down: the next start asks no more.
+        h.sh->setTranslations(&d);
+        pump(50);
+        CHECK(h.win->topPopup() == nullptr);
+
+        // Settings → Language → 日本語: its table is there, so the restart is
+        // offered at once.
+        h.settings.language = "ja";
+        h.sh->applySettings();
+        text = dialogText(*h.win);
+        CHECK(text.find("Restart MSGA?") != std::string::npos);
+        CHECK(
+            text.find("MSGA switches to \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E") != std::string::npos
+        );
+        static_cast<ui::Dialog *>(h.win->topPopup())->reject();
+        pump();
+        // …and back to English, the language shown: no restart needed.
+        h.settings.language = "en";
+        h.sh->applySettings();
+        pump(50);
+        CHECK(h.win->topPopup() == nullptr);
+        h.sh->setTranslations(nullptr);
+    }
+    base::test::unsetEnv("LANG");
+    base::test::removeTree(dir);
 }

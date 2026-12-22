@@ -22,6 +22,7 @@ add_library(msga_screens_shell STATIC
     desktop_entry.cpp
     profile_card.cpp
     shell_dialogs.cpp
+    shell_language.cpp
     signin_dialogs.cpp
     quick_switcher.cpp
     shortcuts.cpp

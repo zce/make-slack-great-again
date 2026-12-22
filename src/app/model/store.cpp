@@ -333,7 +333,9 @@ void Store::clear() {
     _unreadThreads        = 0;
     _unreadThreadCounts.clear();
     _unreadThreadLatest.clear();
+#ifdef MSGA_MULTIBACKEND
     _unreadThreadMentions = 0;
+#endif
     _unreadActivity       = 0;
     _keysAnyCase.clear();
     _keysExact.clear();
@@ -2088,6 +2090,7 @@ void Store::setUnreadThreadCounts(
     emit({ChangeKind::Meta, kNoConv});
 }
 
+#ifdef MSGA_MULTIBACKEND
 void Store::setUnreadThreadMentions(int n) {
     n = std::max(n, 0);
     if (n == _unreadThreadMentions)
@@ -2095,6 +2098,7 @@ void Store::setUnreadThreadMentions(int n) {
     _unreadThreadMentions = n;
     emit({ChangeKind::Meta, kNoConv});
 }
+#endif
 
 void Store::setUnreadActivity(int n) {
     n = std::max(n, 0);
@@ -2103,6 +2107,15 @@ void Store::setUnreadActivity(int n) {
     _unreadActivity = n;
     emit({ChangeKind::Meta, kNoConv});
 }
+
+#ifdef MSGA_MULTIBACKEND
+void Store::setDirectElsewhere(bool on) {
+    if (on == _directElsewhere)
+        return;
+    _directElsewhere = on;
+    emit({ChangeKind::Meta, kNoConv});
+}
+#endif
 
 std::string Store::workspaceLink() const {
     if (!workspaceUrl.empty())

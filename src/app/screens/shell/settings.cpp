@@ -95,6 +95,7 @@ const struct {
     {"fontFamily", &Settings::fontFamily},
     {"monoFamily", &Settings::monoFamily},
     {"language", &Settings::language},
+    {"declinedLanguage", &Settings::declinedLanguage},
     {"trayIconPath", &Settings::trayIconPath},
     {"soundId", &Settings::soundId},
     {"aiDefault", &Settings::aiDefault},

@@ -1,5 +1,6 @@
 #include "screens/shell/shell.h"
 
+#include "app/i18n/languages.h"
 #include "app/llm/service.h"
 #include "app/media/sounds.h"
 #include "app/mrkdwn/emoji.h"
@@ -1377,16 +1378,39 @@ void Shell::saveSettingsNow() {
 void Shell::runCommand(ConvRef conv, Ts thread, const std::string &name, const std::string &args) {
     if (conv == kNoConv)
         return;
-    const auto result = _ctx.backend().runLocalCommand(conv, thread, name, args);
-    if (!result.error.empty())
-        showError(result.error);
-    if (result.open != kNoConv)
-        open(result.open);
+    model::Backend     *be   = &_ctx.backend();
+    std::weak_ptr<int>  life = _alive;
+    const auto          r    = be->runLocalCommand(
+        conv, thread, name, args, [this, life, be](model::Form form, std::string) {
+            // A failure already showed its own banner (from the backend, or
+            // LocalResult::error below): only a form is left to show.
+            if (!life.expired())
+                showForm(be, std::move(form));
+        }
+    );
+    if (!r.error.empty())
+        showError(r.error);
+    if (r.open != kNoConv)
+        open(r.open);
+}
+
+// Shared by startWorkflow's and runCommand's callbacks: both can answer with
+// a form, shown the same way.
+void Shell::showForm(model::Backend *be, model::Form form) {
+    if (form.id.empty())
+        return;                  // it ran without asking anything
+    if (be != &_ctx.backend()) { // another workspace is shown now
+        be->closeForm(form);
+        return;
+    }
+    showWorkflowForm(_ctx, _win, std::move(form), nullptr);
 }
 
 Shell::~Shell() {
     // Invalidate queued work before teardown can re-enter the event loop.
     _alive.reset();
+    if (_translations)
+        _translations->onDone = nullptr;
     _ctx.app.platform().setBadgePermissionPromptEnabled(false);
     for (int id : _shortcutIds)
         _win.removeShortcut(id);
@@ -2904,6 +2928,7 @@ void Shell::buildScheduledPage(View *stack) {
     _scheduledPage->onRefreshStateChanged = [this] { updatePageRefresh(); };
 }
 
+#ifdef MSGA_MULTIBACKEND
 bool Shell::openServiceLink(const std::string &url) {
     // A link into a workspace whose backend knows its own links (a
     // Mattermost server's, by its host and team): resolved there, then
@@ -2946,8 +2971,14 @@ bool Shell::openServiceLink(const std::string &url) {
     return false;
 }
 
+#endif
+
 bool Shell::openLink(const std::string &url) {
-    return openServiceLink(url) || openSlackLink(url);
+#ifdef MSGA_MULTIBACKEND
+    if (openServiceLink(url))
+        return true;
+#endif
+    return openSlackLink(url);
 }
 
 bool Shell::openSlackLink(const std::string &url) {
@@ -3638,13 +3669,7 @@ void Shell::startWorkflow(const std::string &trigger) {
             );
             return;
         }
-        if (form.id.empty())
-            return;                  // it ran without asking anything
-        if (be != &_ctx.backend()) { // another workspace is shown now
-            be->closeForm(form);
-            return;
-        }
-        showWorkflowForm(_ctx, _win, std::move(form), nullptr);
+        showForm(be, std::move(form));
     });
 }
 
@@ -4108,14 +4133,14 @@ void Shell::updateAttention() {
         if (RailTile *t = _wsStack->find(r->key))
             t->setDot(railDot(r->att, allUnread));
         if (!r->store->workspaceMuted)
-            unmuted.push_back(r->att);
+            unmuted.push_back(appShare(r->att, r->store->directElsewhere()));
     }
     if (!attached && _signedIn) { // the demo, tests: the open Store alone
         const Attention a = workspaceAttention(open, fallback, _ctx.backend().nowSecs(), bold);
         if (RailTile *t = _wsStack->find(_activeKey))
             t->setDot(railDot(a, allUnread));
         if (!open.workspaceMuted)
-            unmuted.push_back(a);
+            unmuted.push_back(appShare(a, open.directElsewhere()));
     }
     const Attention sum   = sumAttention(unmuted);
     const int       n     = sum.important;
@@ -5029,9 +5054,12 @@ void Shell::applySettings() {
         setMarkdownFormatting(md);
     }
     base::setUse24h(_settings.use24h);
-    // Dates follow a language change at once (UI text at the next start).
-    if (_settings.language != _builtLanguage)
+    // Dates follow a language change at once (UI text at the next start,
+    // its table downloaded now).
+    if (_settings.language != _builtLanguage) {
         base::setDateLanguage(_settings.language);
+        languageChanged();
+    }
     _ctx.linkPreviews   = _settings.linkPreviews;
     _ctx.threadsInline  = _settings.threadsInline;
     _ctx.smileyToEmoji  = _settings.smileyToEmoji;
@@ -5262,6 +5290,17 @@ void Shell::loadSorts() {
     for (const Settings::SectionSortPref &p : _settings.sidebarSorts)
         if (p.workspace == _activeKey)
             sorts[p.section] = SectionSort::decode(p.sort);
+#ifdef MSGA_MULTIBACKEND
+    // The DMs' section of a workspace that shares them (the teams of one
+    // Mattermost server) sorts as one: its choice is kept under the scope.
+    // The workspace's own (from before it shared) stands in until then.
+    if (const std::string &scope = _ctx.store().directScope; !scope.empty()) {
+        const std::string direct = Sidebar::sectionKey(Sidebar::Direct, {});
+        for (const Settings::SectionSortPref &p : _settings.sidebarSorts)
+            if (p.workspace == scope && p.section == direct)
+                sorts[direct] = SectionSort::decode(p.sort);
+    }
+#endif
     _sidebar->setSorts(std::move(sorts));
     Sidebar::CollapsedUnreads collapsed;
     for (const Settings::CollapsedUnreadPref &p : _settings.sidebarCollapsedUnreads)
@@ -5278,11 +5317,22 @@ void Shell::loadSorts() {
 }
 
 void Shell::storeSorts() {
-    std::erase_if(_settings.sidebarSorts, [this](const Settings::SectionSortPref &p) {
-        return p.workspace == _activeKey;
-    });
-    for (const auto &[section, sort] : _sidebar->sorts())
-        _settings.sidebarSorts.push_back({_activeKey, section, sort.encode()});
+    const auto save = [this](const std::string &key, auto keep) {
+        std::erase_if(_settings.sidebarSorts, [&key](const Settings::SectionSortPref &p) {
+            return p.workspace == key;
+        });
+        for (const auto &[section, sort] : _sidebar->sorts())
+            if (keep(section))
+                _settings.sidebarSorts.push_back({key, section, sort.encode()});
+    };
+#ifdef MSGA_MULTIBACKEND
+    if (const std::string &scope = _ctx.store().directScope; !scope.empty()) {
+        const std::string direct = Sidebar::sectionKey(Sidebar::Direct, {});
+        save(_activeKey, [&](const std::string &s) { return s != direct; });
+        save(scope, [&](const std::string &s) { return s == direct; });
+    } else
+#endif
+        save(_activeKey, [](const std::string &) { return true; });
     std::sort( // a stable file
         _settings.sidebarSorts.begin(),
         _settings.sidebarSorts.end(),

@@ -127,7 +127,9 @@ void richText(std::string &out, const Value &block) {
         if (stype == "rich_text_preformatted") {
             std::string body;
             richInlines(body, section["elements"]);
-            out.append(str::concat({"```", body, "```\n"}));
+            std::string fence = str::concat({"```", body, "```\n"});
+            mrkdwn::keepFenceHints(fence);
+            out += fence;
         } else if (stype == "rich_text_quote") {
             std::string body;
             richInlines(body, section["elements"]);
@@ -875,6 +877,7 @@ model::Attachment toAttachment(const Value &o) {
     };
     model::Attachment a;
     readStrings(o, a, kStrings);
+    mrkdwn::keepFenceHints(a.text);
     a.color = hexColor(o["color"].str());
     if (a.link.empty())
         a.link = owned(o.has("original_url") ? o["original_url"] : o["from_url"]);
@@ -1034,6 +1037,7 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
     std::string_view          fallback  = o["text"].str();
     std::vector<model::Block> structure = toBlocks(blocks, &fallback);
     m.text                              = owned(o["text"]);
+    mrkdwn::keepFenceHints(m.text);
     if (richer || m.text.empty()) {
         std::string fromBlocks =
             structure.empty() ? blocksToMrkdwn(blocks, &fallback) : structureMrkdwn(structure);
@@ -1063,6 +1067,8 @@ model::Message toMessage(const json::Value &in, model::Store &store) {
             x.threadParentText          = parent.text;
             x.threadParentUser          = parent.user;
         }
+        if (subtype == "channel_join" && o.has("inviter"))
+            x.inviter = store.internUser(o["inviter"].str());
         if (bot) {
             // username (a custom per-post name) > bot_profile.name; icons
             // image_72 > 48 > 36 > the post's icon_url.

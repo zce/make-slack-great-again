@@ -2,7 +2,7 @@
 // input through plat's TestHooks (the path real input takes): it opens as an
 // in-window overlay, Escape and the backdrop close it, sections switch pages,
 // every page lists its items in order, controls write
-// shell::Settings and the file (at once, or on the page's Save), and what
+// shell::Settings and the file at once (no Save), and what
 // can apply live does (theme and palettes, font size, time format, link
 // previews, Ctrl+Enter, the notification level).
 #include "app/fake/fake_backend.h"
@@ -630,8 +630,7 @@ TEST("settings: the pages and their sections, in order") {
           "msga chime",
           "Sample notifications",
           "New DM",
-          "Test",
-          "Save"}},
+          "Test"}},
         {SettingsDialog::Page::Ai,
          {"AI provider",
           "Anthropic",
@@ -692,7 +691,7 @@ TEST("settings: the pages and their sections, in order") {
             ui::View *v = d.find(item);
             if (!CHECK(v != nullptr))
                 std::fprintf(stderr, "  missing: %s\n", item);
-            else if (std::strcmp(item, "Test") != 0 && std::strcmp(item, "Save") != 0) {
+            else if (std::strcmp(item, "Test") != 0) {
                 // Top to bottom as listed (rows side by side may share a y).
                 const float y = v->mapToWindow({0, 0}).y + d.scroll().scrollOffset();
                 if (!CHECK(y >= lastY - 8)) // a label and its control share a row
@@ -848,7 +847,6 @@ TEST("settings: --import-theme reaches a running msga without showing it") {
     CHECK(ui::color(ui::C::Surface) == 0xff05182eu);
     CHECK(ui::color(ui::C::Rail) == 0xff05182eu);
     CHECK(ui::darkContent());
-    CHECK(h.sh->settingsDialog()->draft().custom.contentBg == 0xff05182eu);
     CHECK(d.find("Custom theme") != nullptr); // the open dialog follows
     CHECK(h.saved().custom.contentText == 0xfff6dcacu);
     // Not a theme: nothing changes.
@@ -857,18 +855,13 @@ TEST("settings: --import-theme reaches a running msga without showing it") {
     file::remove(path);
 }
 
-TEST("settings: the Markdown formatting choice reaches the composer on Save") {
+TEST("settings: the Markdown formatting choice reaches the composer at once") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
     SettingsDialog &d = h.open();
     CHECK(d.find("Slack (*bold*, _italic_)") != nullptr);
     h.click(d.find("Markdown (**bold**, *italic*)"));
-    CHECK(d.draft().markdownFormatting);
-    CHECK_FALSE(shell::markdownFormatting()); // until Save
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    h.click(save);
     CHECK(h.settings.markdownFormatting);
     CHECK(shell::markdownFormatting());
     auto &c = h.sh->composer();
@@ -885,6 +878,43 @@ TEST("settings: the Markdown formatting choice reaches the composer on Save") {
     CHECK(persisted);
 }
 
+TEST("settings: smileys are on by default and listed; the map is theirs to edit") {
+    const std::string path = testPath();
+    file::remove(path);
+    Harness         h(path);
+    SettingsDialog &d = h.open();
+    CHECK(h.settings.smileyToEmoji); // the default, as in Slack
+    REQUIRE(d.find("Turn text smileys into emoji") != nullptr);
+    auto *map = static_cast<ui::TextField *>(d.find(":) :slightly_smiling_face:"));
+    REQUIRE(map != nullptr);
+    // The field lists the usual set, so it can be edited; left as it is, the
+    // setting stays empty and so follows a later version's list.
+    CHECK(map->text().find(":) slightly_smiling_face") != std::string::npos);
+    d.close();
+    pump();
+    CHECK_STR(h.settings.smileyMap, "");
+
+    // Pairs of their own, and off: the composer hears about both. The map
+    // is saved when typing pauses, or (as here) when the dialog closes.
+    SettingsDialog &d2   = h.open();
+    auto           *map2 = static_cast<ui::TextField *>(d2.find(":) :slightly_smiling_face:"));
+    REQUIRE(map2 != nullptr);
+    map2->setText({});
+    map2->edit().insertText("  :-) :wave:  \n\n :) \xF0\x9F\x99\x82 \n");
+    h.click(d2.find("Turn text smileys into emoji"));
+    CHECK_FALSE(h.settings.smileyToEmoji);
+    CHECK_STR(h.settings.smileyMap, ""); // typing hasn't paused yet
+    d2.close();
+    pump();
+    CHECK_STR(h.settings.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82"); // tidied
+    CHECK_FALSE(h.settings.smileyToEmoji);
+    CHECK_FALSE(h.ctx.smileyToEmoji);
+    CHECK_STR(h.ctx.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
+    const shell::Settings r = h.saved();
+    CHECK_FALSE(r.smileyToEmoji);
+    CHECK_STR(r.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
+}
+
 TEST("settings: a one-click reaction picked in Settings is no use, and lands only on its page") {
     const std::string path = testPath();
     file::remove(path);
@@ -899,7 +929,7 @@ TEST("settings: a one-click reaction picked in Settings is no use, and lands onl
     d.scroll().ensureVisible(modes);
     pump();
     h.click(modes->child(2)); // Custom
-    CHECK(d.draft().quickReactions == 2);
+    CHECK(h.settings.quickReactions == 2);
     ui::View *slot = d.find("Choose emoji");
     REQUIRE(slot != nullptr);
     d.scroll().ensureVisible(slot);
@@ -909,7 +939,7 @@ TEST("settings: a one-click reaction picked in Settings is no use, and lands onl
     REQUIRE(ep != nullptr);
     ep->pick("rocket");
     pump();
-    CHECK_STR(d.draft().quickReactionNames[0], "rocket");
+    CHECK_STR(h.settings.quickReactionNames[0], "rocket");
     // Not a use: Frequently used is as it was.
     CHECK((h.settings.emojiRecent == std::vector<std::string>{"fire"}));
     // A pick after the page was rebuilt goes nowhere.
@@ -922,12 +952,12 @@ TEST("settings: a one-click reaction picked in Settings is no use, and lands onl
     pump();
     ep->pick("tada");
     pump();
-    CHECK_STR(d.draft().quickReactionNames[0], "rocket");
+    CHECK_STR(h.settings.quickReactionNames[0], "rocket");
     screens::EmojiPicker::restoreState({}, 0);
     file::remove(path);
 }
 
-TEST("settings: Appearance changes wait for Save, which applies them and closes") {
+TEST("settings: Appearance changes apply and are saved at once") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
@@ -955,8 +985,7 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     CHECK(d.find(str::concat({"Unavailable: ", missing})) != nullptr);
     fontInput->setText("Maple Mono NF CN");
     CHECK_STR(fontInput->text(), "Maple Mono NF CN");
-    CHECK_STR(d.draft().fontFamily, "Maple Mono NF CN");
-    CHECK(h.settings.fontFamily.empty());
+    CHECK_STR(h.settings.fontFamily, "Maple Mono NF CN");
     CHECK_STR(text::fonts::familyName(text::fonts::primary(text::Style{})), beforeFont);
     h.click(d.find("Large"));
     h.click(d.find("24-hour clock (14:34)"));
@@ -968,23 +997,13 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     h.key(plat::Key::Up);
     h.key(plat::Key::Up);
     CHECK(days->value() == 16);
-    CHECK(d.draft().relevantDays == 16);
-    CHECK(d.draft().fontSize == 2 && d.draft().use24h && !d.draft().linkPreviews);
-    CHECK(d.draft().names == 2);
-    CHECK(h.settings.names == 0);
     // A new language: the restart note says dates follow at once.
     auto *lang = static_cast<ui::Dropdown *>(d.find("System default"));
     REQUIRE(lang != nullptr);
     lang->onChange(2); // 日本語
     pump();
-    CHECK_STR(d.draft().language, "ja");
-    // Nothing applied or saved yet, but for the font size: it applies at
-    // once, like the menu bar's View → Font size.
-    CHECK_STR(base::dateLanguage(), "en");
-    CHECK(h.settings.fontSize == 2);
-    CHECK(app().userTextScale() > 1.1f);
-    CHECK_FALSE(h.settings.use24h);
-    // The draft survives switching pages.
+    CHECK_STR(h.settings.language, "ja");
+    // Switching pages shows what was chosen.
     d.showPage(SettingsDialog::Page::About);
     pump();
     d.showPage(SettingsDialog::Page::Appearance);
@@ -993,13 +1012,7 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     auto *reopenedFont = static_cast<ui::TextField *>(d.find("Default"));
     REQUIRE(reopenedFont != nullptr);
     CHECK_STR(reopenedFont->text(), "Maple Mono NF CN");
-
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    d.scroll().ensureVisible(save);
-    pump();
-    h.click(save);
-    CHECK(h.sh->settingsDialog() == nullptr);
+    CHECK(h.sh->settingsDialog() != nullptr); // nothing closed it
     CHECK_STR(h.settings.fontFamily, "Maple Mono NF CN");
     CHECK_STR(text::fonts::familyName(text::fonts::primary(text::Style{})), beforeFont);
     CHECK(h.settings.fontSize == 2);
@@ -1029,7 +1042,7 @@ TEST("settings: Appearance changes wait for Save, which applies them and closes"
     file::remove(path);
 }
 
-TEST("settings: the External connections section can be turned off, on Save") {
+TEST("settings: the External connections section can be turned off") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
@@ -1040,19 +1053,12 @@ TEST("settings: the External connections section can be turned off, on Save") {
     d.scroll().ensureVisible(box);
     pump();
     h.click(box);
-    CHECK_FALSE(d.draft().externalSection);
-    CHECK(h.settings.externalSection); // waits for Save
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    d.scroll().ensureVisible(save);
-    pump();
-    h.click(save);
     CHECK_FALSE(h.settings.externalSection);
     REQUIRE(until([&] { return !shell::Settings::load(path).externalSection; }));
     file::remove(path);
 }
 
-TEST("settings: direct messages at the top, under the External connections box, on Save") {
+TEST("settings: direct messages at the top, under the External connections box") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
@@ -1080,13 +1086,6 @@ TEST("settings: direct messages at the top, under the External connections box, 
     d.scroll().ensureVisible(box);
     pump();
     h.click(box);
-    CHECK(d.draft().directAndExternalFirst);
-    CHECK_FALSE(h.settings.directAndExternalFirst); // waits for Save
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    d.scroll().ensureVisible(save);
-    pump();
-    h.click(save);
     CHECK(h.settings.directAndExternalFirst);
     // Settings are written on a worker: wait for the file rather than
     // assuming the click's pump also finished the background write.
@@ -1111,7 +1110,7 @@ TEST("settings: unread-only greys out the activity window; typing digits sets it
     h.key(plat::Key::Num0);
     h.key(plat::Key::Enter);
     CHECK(days->value() == 30);
-    CHECK(d.draft().relevantDays == 30);
+    CHECK(h.settings.relevantDays == 30);
     // Clamped to the range.
     for (int i = 0; i < 3; ++i)
         h.key(plat::Key::Num9);
@@ -1119,7 +1118,7 @@ TEST("settings: unread-only greys out the activity window; typing digits sets it
     CHECK(days->value() == 365);
 }
 
-TEST("settings: unread-only's scopes are greyed out without it, and written on Save") {
+TEST("settings: unread-only's scopes are greyed out without it, and written at once") {
     const std::string path = testPath();
     file::remove(path);
     Harness         h(path);
@@ -1141,14 +1140,6 @@ TEST("settings: unread-only's scopes are greyed out without it, and written on S
     pump();
     h.click(own);
     h.click(starred);
-    CHECK(d.draft().unreadsOnlyAppliesToCustomSections);
-    CHECK(d.draft().unreadsOnlyAppliesToStarred);
-    CHECK_FALSE(h.settings.unreadsOnlyAppliesToStarred); // waits for Save
-    ui::View *save = d.find("Save");
-    REQUIRE(save != nullptr);
-    d.scroll().ensureVisible(save);
-    pump();
-    h.click(save);
     CHECK(h.settings.unreadsOnly);
     CHECK(h.settings.unreadsOnlyAppliesToCustomSections && h.settings.unreadsOnlyAppliesToStarred);
     const shell::Settings r = h.saved();
@@ -1171,10 +1162,9 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     CHECK(d.find("Highlight mentions-only channels for any new message")->enabled());
     h.click(master);
     h.click(d.find("Direct messages and mentions only"));
-    CHECK(h.settings.notifyLevel == 0); // until Save
-    h.click(d.find("Save"));
     CHECK(h.settings.notifyLevel == 1);
-    CHECK(h.sh->settingsDialog() == nullptr);
+    d.close();
+    pump();
 
     // Only notification routing matters here. Avoid leaving asynchronous
     // chime playback for the following sound test's fake pw-play to record.
@@ -1250,35 +1240,25 @@ TEST("settings: notification level, and the master switch greys out the rest") {
     CHECK(alerts(1900000000000031, 0, "free 2") == 1);
 }
 
-TEST("settings: the app icon badge is independent of desktop notifications and waits for Save") {
+TEST("settings: the app icon badge is independent of desktop notifications and applies at once") {
     const std::string path = testPath();
     file::remove(path);
-    Harness h(path);
-    const auto edit = [&] {
-        SettingsDialog &d = h.open();
-        d.showPage(SettingsDialog::Page::Notifications);
-        pump();
-        h.click(d.find("Enable desktop notifications"));
-        ui::View *all = d.find("All unread messages");
-        REQUIRE(all != nullptr && all->enabled());
-        ui::View *badgeImportant = findIn(all->parent(), "Direct messages and mentions only");
-        REQUIRE(badgeImportant != nullptr && badgeImportant->enabled());
-        ui::View *alertImportant = d.find("Direct messages and mentions only");
-        REQUIRE(alertImportant != nullptr && alertImportant != badgeImportant);
-        CHECK_FALSE(alertImportant->enabled());
-        d.scroll().ensureVisible(all, 8);
-        pump();
-        h.click(all);
-        CHECK(static_cast<ui::Radio *>(all)->checked());
-        CHECK(h.settings.badgeLevel == 1 && h.settings.notifications); // draft, not applied
-    };
-    edit();
-    h.key(plat::Key::Escape);
-    CHECK(h.sh->settingsDialog() == nullptr);
-    CHECK(h.settings.badgeLevel == 1 && h.settings.notifications);
-
-    edit();
-    h.click(h.sh->settingsDialog()->find("Save"));
+    Harness         h(path);
+    SettingsDialog &d = h.open();
+    d.showPage(SettingsDialog::Page::Notifications);
+    pump();
+    h.click(d.find("Enable desktop notifications"));
+    ui::View *all = d.find("All unread messages");
+    REQUIRE(all != nullptr && all->enabled());
+    ui::View *badgeImportant = findIn(all->parent(), "Direct messages and mentions only");
+    REQUIRE(badgeImportant != nullptr && badgeImportant->enabled());
+    ui::View *alertImportant = d.find("Direct messages and mentions only");
+    REQUIRE(alertImportant != nullptr && alertImportant != badgeImportant);
+    CHECK_FALSE(alertImportant->enabled());
+    d.scroll().ensureVisible(all, 8);
+    pump();
+    h.click(all);
+    CHECK(static_cast<ui::Radio *>(all)->checked());
     CHECK(h.settings.badgeLevel == 0 && !h.settings.notifications);
     CHECK(h.settings.notifyLevel == 0);
     REQUIRE(until([&] { return shell::Settings::load(path).badgeLevel == 0; }));
@@ -1336,8 +1316,6 @@ TEST(
         for (int i = 0; i < 500 && log().empty(); ++i)
             app().pump(5);
         CHECK_STR(log(), theme + "/bell.oga\n");
-        CHECK_STR(h.settings.soundId, "bundled:notify"); // until Save
-        h.click(d.find("Save"));
         CHECK_STR(h.settings.soundId, "system:bell");
 
         // A notification plays it; the OS's own sound is off on macOS
@@ -1797,11 +1775,6 @@ TEST("settings: Check spelling lists the dictionaries; the ticked ones are saved
         d.scroll().ensureVisible(yy);
         pump();
         h.click(yy);
-        ui::View *save = d.find("Save");
-        REQUIRE(save != nullptr);
-        d.scroll().ensureVisible(save);
-        pump();
-        h.click(save);
         CHECK(h.settings.spellCheck);
         CHECK(
             std::find(
@@ -1820,29 +1793,3 @@ TEST("settings: Check spelling lists the dictionaries; the ticked ones are saved
 }
 #endif
 
-TEST("settings: smileys are on by default and their map is editable") {
-    const std::string path = testPath();
-    file::remove(path);
-    Harness         h(path);
-    SettingsDialog &d = h.open();
-    CHECK(h.settings.smileyToEmoji);
-    REQUIRE(d.find("Turn text smileys into emoji") != nullptr);
-    auto *map = static_cast<ui::TextField *>(d.find(":) :slightly_smiling_face:"));
-    REQUIRE(map != nullptr);
-    CHECK(map->text().find(":) slightly_smiling_face") != std::string::npos);
-    h.click(d.find("Save"));
-    CHECK_STR(h.settings.smileyMap, "");
-
-    SettingsDialog &d2   = h.open();
-    auto           *map2 = static_cast<ui::TextField *>(d2.find(":) :slightly_smiling_face:"));
-    REQUIRE(map2 != nullptr);
-    map2->setText("  :-) :wave:  \n\n :) \xF0\x9F\x99\x82 \n");
-    h.click(d2.find("Turn text smileys into emoji"));
-    CHECK_FALSE(d2.draft().smileyToEmoji);
-    CHECK(h.settings.smileyToEmoji);
-    h.click(d2.find("Save"));
-    CHECK_STR(h.settings.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
-    CHECK_FALSE(h.settings.smileyToEmoji);
-    CHECK_FALSE(h.ctx.smileyToEmoji);
-    CHECK_STR(h.ctx.smileyMap, ":-) :wave:\n:) \xF0\x9F\x99\x82");
-}

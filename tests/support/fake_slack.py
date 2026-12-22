@@ -13,7 +13,9 @@ it. Nothing here ever reaches the real Slack.
                             conversations.history / .replies serve, with a
                             post's metadata under include_all_metadata=true)
     POST /upload/<file_id>  the pre-signed upload URL files.getUploadURLExternal
-                            hands out
+                            hands out; scripted as method "upload": "__status"
+                            refuses the bytes, "__delay" holds the answer,
+                            "__len" picks the body of that size
     POST /_ctl/script       {"method": m, "responses": [answer, ...]} queues
                             answers; an answer is a JSON object sent as is, or
                             carries "__partial": true (send half a status line,
@@ -46,6 +48,8 @@ it. Nothing here ever reaches the real Slack.
                             as method "boot"
     GET  /update/<v>/<sha>.manifest  the updater's manifest: {"version": v,
                             "sha256": sha} (sha "-" = none)
+    GET  /i18n/<code>.bin   a translation table: the tree's src/app/i18n/<code>.bin
+                            (a 404 when there is none)
 
 WebSockets (Socket Mode and the RTM presence link):
 
@@ -514,6 +518,19 @@ class Handler(BaseHTTPRequestHandler):
             version, sha = self.path[len('/update/'):].rsplit('.', 1)[0].split('/', 1)
             self.send_json({'version': int(version), 'updatedAt': '2026-10-01T00:00:00Z',
                             'sha256': '' if sha == '-' else sha})
+        elif self.path.startswith('/i18n/'):
+            name = self.path[len('/i18n/'):]
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..',
+                                'src', 'app', 'i18n', name)
+            if not re.fullmatch(r'[a-z]{2,3}(_[A-Z]{2})?\.bin', name) or not os.path.isfile(path):
+                self.send_json({'ok': False, 'error': 'not_found'}, 404)
+                return
+            body = open(path, 'rb').read()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path.startswith('/files-pri/'):
             with lock:
                 state['log'].append({'method': 'download', 'form': {'path': self.path},
@@ -594,8 +611,25 @@ class Handler(BaseHTTPRequestHandler):
                                  'ctype': ctype, 'len': len(raw)})
             if method == 'upload':
                 state['log'][-1]['body'] = raw[:256].decode('latin-1')
-                body = ('OK - %d' % len(raw)).encode()
-                self.send_response(200)
+                # A scripted answer: {"__status": 413} refuses the bytes,
+                # {"__delay": s} holds the answer back (the bytes are in);
+                # with "__len" only for a body of that many bytes (uploads
+                # run side by side: their order is not known).
+                queue = state['scripts'].get('upload', [])
+                answer = {}
+                for i, a in enumerate(queue):
+                    if a.get('__len', len(raw)) == len(raw):
+                        answer = queue.pop(i)
+                        break
+                if answer.get('__delay'):
+                    lock.release()
+                    try:
+                        time.sleep(answer['__delay'])
+                    finally:
+                        lock.acquire()
+                status = answer.get('__status', 200)
+                body = ('OK - %d' % len(raw) if status == 200 else 'refused').encode()
+                self.send_response(status)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)

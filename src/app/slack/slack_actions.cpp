@@ -10,6 +10,7 @@
 #include "app/model/image_size.h"
 #include "app/model/jobs.h"
 #include "app/model/timers.h"
+#include "app/model/upload_jobs.h"
 #include "app/slack/slack_backend.h"
 #include "app/mrkdwn/markdown.h"
 #include "app/mrkdwn/mrkdwn.h"
@@ -76,6 +77,17 @@ std::string friendlySendError(const std::string &e) {
     return e;
 }
 
+// Why a file's bytes didn't go up, in words (the upload job's error).
+std::string uploadError(const net::Response &r) {
+    if (r.error == "timeout")
+        return i18n::tr("timed out");
+    if (!r.error.empty())
+        return i18n::tr("couldn't reach Slack");
+    if (r.status == 413)
+        return i18n::tr("the file is too large");
+    return i18n::arg(i18n::tr("HTTP %1"), str::number(int64_t(r.status)));
+}
+
 // A missing scope is fixed by signing in again.
 std::string withReauthHint(std::string message, const std::string &err) {
     if (err == "missing_scope")
@@ -139,6 +151,7 @@ int parseDndMinutes(std::string_view args) {
 struct SlackBackend::Write {
     explicit Write(SlackBackend &b) : b(b) {}
 
+    struct Batch;
     // One send from the pending copy to the confirmed message.
     struct Send {
         ConvRef                  conv  = model::kNoConv;
@@ -154,8 +167,10 @@ struct SlackBackend::Write {
         bool                     undone     = false; // taken back while in flight (undo send)
         bool                     followedBefore = false; // was the thread followed?
         uint64_t                 followEpoch   = 0; // after begin's optimistic follow
-        int                      attempts     = 0;
-        Ts                       server       = 0; // the confirmed message's ts
+        int                      attempts      = 0;
+        model::UploadJobs::Id    job           = 0; // an upload's background job
+        std::weak_ptr<Batch>     batch;              // an upload's files going up
+        Ts                       server        = 0; // the confirmed message's ts
         Done                     done;
         void                     finish(bool ok, const std::string &err) {
             if (auto cb = std::exchange(done, nullptr))
@@ -174,6 +189,7 @@ struct SlackBackend::Write {
     };
     std::vector<Confirmed> confirmed;
     model::OneShotTimers   timers{b._app}; // cancelled with the Write
+    model::UploadJobs      uploads;
     Ts                     lastLocal        = 0;
     bool                   savedUnavailable = false, threadMarkUnavailable = false;
     MyProfile              profile; // the last users.profile.get (updateProfile diffs it)
@@ -767,7 +783,14 @@ struct SlackBackend::Write {
         );
     }
 
-    void forget(const SendPtr &st) { std::erase(sends, st); }
+    void    forget(const SendPtr &st) { std::erase(sends, st); }
+    // The upload in flight whose job is `jobId`, or null.
+    SendPtr uploadOf(ConvRef conv, const std::string &jobId) const {
+        for (const SendPtr &st : sends)
+            if (st->conv == conv && st->job && model::UploadJobs::key(st->job) == jobId)
+                return st;
+        return nullptr;
+    }
 
     // The server's copy replaces the pending one.
     void confirm(SendPtr st, model::Message m) {
@@ -818,31 +841,49 @@ struct SlackBackend::Write {
         if (!uncertain && st->thread && st->followEpoch && !st->followedBefore &&
             b.followEpoch() == st->followEpoch)
             b.restoreThreadFollowed(st->conv, st->thread, false);
-        if (!st->undone) {
-            store().updateMessage(st->conv, st->local, [&](model::Message &m) {
-                m.pending   = false;
-                m.delivery  = uncertain ? model::DeliveryState::Uncertain
-                                        : model::DeliveryState::Failed;
-                m.sendError = err;
-            });
-            if (b.onError)
-                b.onError(
-                    uncertain
-                        ? "Message delivery unconfirmed. Check Slack before sending again."
-                        : st->withFiles
-                              ? i18n::arg(i18n::tr("Upload failed: %1"), err)
-                              : i18n::arg(i18n::tr("Couldn't send message: %1"), friendlySendError(err))
-                );
+        if (st->undone) {
+            uploads.stopped(st->job);
+            st->finish(false, err);
+            return;
         }
+        const std::string why = friendlySendError(err);
+        uploads.failed(
+            st->job,
+            uncertain ? std::string("Message delivery unconfirmed. Check Slack before sending again.")
+                      : why
+        );
+        store().updateMessage(st->conv, st->local, [&](model::Message &m) {
+            m.pending   = false;
+            m.delivery  = uncertain ? model::DeliveryState::Uncertain
+                                    : model::DeliveryState::Failed;
+            m.sendError = err;
+        });
+        if (b.onError)
+            b.onError(
+                uncertain
+                    ? "Message delivery unconfirmed. Check Slack before sending again."
+                    : st->withFiles
+                          ? i18n::arg(i18n::tr("Upload failed: %1"), why)
+                          : i18n::arg(i18n::tr("Couldn't send message: %1"), why)
+            );
         st->finish(false, err);
     }
 
     // ── Uploads (files.getUploadURLExternal → bytes → completeUploadExternal)
+    // Each file goes up on its own; the share waits for the last one. The
+    // send's background job (uploads) shows the bytes going up and ends with
+    // the share, its failure, or Stop / undo.
     struct Batch {
-        SendPtr                  st;
-        int                      pending = 0;
-        std::vector<std::string> titles; // parallel to st->fileIds
-        bool                     failed = false;
+        SendPtr                     st;
+        int                         pending = 0;
+        std::vector<std::string>    titles;          // parallel to st->fileIds
+        std::string                 failures;        // "name: why; …" for those that didn't go up
+        std::vector<int64_t>        sent, size;      // per readable file, for the bar
+        std::vector<net::RequestId> posts;           // per readable file: its bytes going up, or 0
+        bool                        sharing = false; // completeUploadExternal sent: past Stop
+        void                        addFailure(std::string_view name, const std::string &why) {
+            failures = str::concat({failures, failures.empty() ? "" : "; ", name, ": ", why});
+        }
     };
 
     // The files are read on a worker (they may be large), then each goes
@@ -853,6 +894,7 @@ struct SlackBackend::Write {
             std::shared_ptr<std::string> data = std::make_shared<std::string>();
             bool                         ok   = false;
         };
+        st->job    = uploads.begin(st->conv, paths);
         auto reads = std::make_shared<std::vector<Read>>();
         for (const std::string &path : paths)
             reads->push_back({path});
@@ -867,67 +909,126 @@ struct SlackBackend::Write {
                     return;
                 if (st->undone) { // undo send while the files were read: nothing went up
                     forget(st);
+                    uploads.stopped(st->job);
                     return st->finish(false, "message_deleted");
                 }
                 auto batch = std::make_shared<Batch>();
                 batch->st  = st;
+                st->batch  = batch;
                 for (Read &r : *reads) {
                     if (!r.ok) {
                         LOG_WARN("slack", "upload: cannot read %s", r.path.c_str());
-                        batch->failed = true;
+                        batch->addFailure(file::baseName(r.path), i18n::tr("couldn't read it"));
                         continue;
                     }
-                    ++batch->pending;
-                    sendFile(batch, std::string(file::baseName(r.path)), std::move(r.data));
+                    batch->sent.push_back(0);
+                    batch->size.push_back(int64_t(r.data->size()));
+                    batch->posts.push_back(0);
                 }
+                for (Read &r : *reads)
+                    if (r.ok)
+                        sendFile(
+                            batch,
+                            batch->pending++,
+                            std::string(file::baseName(r.path)),
+                            std::move(r.data)
+                        );
                 if (!batch->pending) // nothing readable: no callback will ever settle it
-                    fail(st, "could not read the selected files");
+                    fail(st, batch->failures);
             }
         );
     }
 
+    // File `i` of the batch (its index in sent / size).
     void sendFile(
-        const std::shared_ptr<Batch> &batch, std::string name, std::shared_ptr<std::string> data
+        const std::shared_ptr<Batch> &batch,
+        int                           i,
+        std::string                   name,
+        std::shared_ptr<std::string>  data
     ) {
         b.api(
             "files.getUploadURLExternal",
             net::formEncode({{"filename", name}, {"length", str::number(int64_t(data->size()))}}),
-            [this, batch, data, name](const json::Document &doc, const std::string &err) {
+            [this, batch, i, data, name](const json::Document &doc, const std::string &err) {
                 if (err == "cancelled")
                     return;
+                if (batch->st->undone) // Stop / undo meanwhile: no bytes go up
+                    return uploaded(batch);
                 const std::string url(doc.root()["upload_url"].str());
                 const std::string id(doc.root()["file_id"].str());
                 if (!err.empty() || url.empty() || id.empty()) {
-                    batch->failed = true;
                     LOG_WARN("slack", "getUploadURLExternal: %s", err.c_str());
+                    batch->addFailure(name, friendlySendError(err.empty() ? "no upload_url" : err));
                     return uploaded(batch);
                 }
                 net::Request req; // the upload URL is pre-signed: no auth
-                req.method    = "POST";
-                req.url       = url;
-                req.timeoutMs = kUploadTimeoutMs;
-                req.body      = std::move(*data);
+                req.method         = "POST";
+                req.url            = url;
+                req.timeoutMs      = kUploadTimeoutMs;
+                req.body           = std::move(*data);
+                req.onSendProgress = [this, batch, i](int64_t sent, int64_t) {
+                    batch->sent[size_t(i)] = sent;
+                    reportUpload(*batch);
+                };
                 req.headers.push_back({"Content-Type", "application/octet-stream"});
-                raw(std::move(req), [this, batch, id, name](net::Response r) {
-                    if (r.ok()) {
-                        batch->st->fileIds.push_back(id);
-                        batch->titles.push_back(name);
-                    } else {
-                        batch->failed = true;
-                        LOG_WARN("slack", "upload POST: %d %s", r.status, r.error.c_str());
-                    }
-                    uploaded(batch);
-                });
+                const net::RequestId rid =
+                    b.transfers().send(std::move(req), [this, batch, i, id, name](net::Response r) {
+                        batch->posts[size_t(i)] = 0;
+                        if (r.ok()) {
+                            batch->st->fileIds.push_back(id);
+                            batch->titles.push_back(name);
+                            batch->sent[size_t(i)] = batch->size[size_t(i)];
+                            reportUpload(*batch);
+                        } else {
+                            LOG_WARN("slack", "upload POST: %d %s", r.status, r.error.c_str());
+                            batch->addFailure(name, uploadError(r));
+                        }
+                        uploaded(batch);
+                    });
+                batch->posts[size_t(i)] = rid; // answered later, never inside send()
             }
         );
+    }
+
+    void reportUpload(const Batch &batch) {
+        int64_t sent = 0, total = 0;
+        for (size_t k = 0; k < batch.size.size(); ++k) {
+            sent += batch.sent[k];
+            total += batch.size[k];
+        }
+        uploads.progress(batch.st->job, sent, total);
+    }
+
+    // Stop / undo of an upload before its share: the bytes going up stop
+    // (a cancelled request never answers, so each counts as settled here);
+    // false once it is being shared, which only the share's answer ends.
+    bool stopUpload(const SendPtr &st) {
+        const std::shared_ptr<Batch> batch = st->batch.lock();
+        if (batch && batch->sharing)
+            return false;
+        st->undone = true;
+        if (!batch)
+            return true; // the files are still being read: upload() ends it
+        for (net::RequestId &rid : batch->posts)
+            if (const net::RequestId going = std::exchange(rid, 0)) {
+                b.transfers().cancel(going);
+                uploaded(batch);
+            }
+        return true;
     }
 
     void uploaded(const std::shared_ptr<Batch> &batch) {
         if (--batch->pending > 0)
             return;
         SendPtr st = batch->st;
-        if (batch->failed || st->fileIds.empty())
-            return fail(st, "file upload failed");
+        if (st->undone) { // taken back: nothing is shared
+            forget(st);
+            uploads.stopped(st->job);
+            return st->finish(false, "message_deleted");
+        }
+        if (st->fileIds.empty())
+            return fail(st, batch->failures);
+        batch->sharing = true;
         json::Writer files;
         files.beginArray();
         for (size_t i = 0; i < st->fileIds.size(); ++i)
@@ -950,13 +1051,27 @@ struct SlackBackend::Write {
         b.api(
             "files.completeUploadExternal",
             std::move(form),
-            [this, st](const json::Document &, const std::string &err) {
+            [this, st, failures = batch->failures](const json::Document &, const std::string &err) {
                 if (err == "cancelled")
                     return;
                 if (!err.empty() && !transient(err))
                     return fail(st, err);
-                // A lost completeUpload response may follow a successful share.
-                // Even a successful answer has no message ts: scan the share.
+                // Shared (or its answer was lost). Files that didn't go up are
+                // said, here and in the job; the share itself is found in
+                // history and confirms the pending copy.
+                if (err.empty()) {
+                    if (st->undone) {
+                        uploads.stopped(st->job);
+                    } else if (failures.empty()) {
+                        uploads.done(st->job);
+                    } else {
+                        const std::string why =
+                            i18n::arg(i18n::tr("Some files weren't sent: %1"), failures);
+                        uploads.failed(st->job, why);
+                        if (b.onError)
+                            b.onError(why);
+                    }
+                }
                 scanUpload(st);
             }
         );
@@ -983,8 +1098,13 @@ struct SlackBackend::Write {
                             continue;
                         for (json::Value f : o["files"])
                             if (std::find(st->fileIds.begin(), st->fileIds.end(), f["id"].str()) !=
-                                st->fileIds.end())
+                                st->fileIds.end()) {
+                                if (st->undone)
+                                    uploads.stopped(st->job);
+                                else
+                                    uploads.done(st->job);
                                 return confirm(st, mapjson::toMessage(o, store()));
+                            }
                     }
                 if (st->attempts < kUploadScans) {
                     later(retryBackoffMs(st->attempts++), [this, st] { scanUpload(st); });
@@ -1338,15 +1458,19 @@ void SlackBackend::editBlocks(ConvRef conv, Ts ts, std::string text, std::string
 
 void SlackBackend::remove(ConvRef conv, Ts ts) {
     // Still in flight (undo send): the copy goes now, the server's copy when
-    // the confirmation names its ts.
-    for (const auto &st : _write->sends)
-        if (st->conv == conv && st->local == ts) {
-            if (!st->undone) {
+    // the confirmation names its ts. An upload's bytes stop going up.
+    const auto it = std::find_if(_write->sends.begin(), _write->sends.end(), [&](const auto &st) {
+        return st->conv == conv && st->local == ts;
+    });
+    if (it != _write->sends.end()) {
+        const Write::SendPtr st = *it; // stopUpload may end it (sends changes)
+        if (!st->undone) {
+            if (!st->withFiles || !_write->stopUpload(st))
                 st->undone = true;
-                _store.removeMessage(conv, ts);
-            }
-            return;
+            _store.removeMessage(conv, ts);
         }
+        return;
+    }
     ts = _write->serverTs(conv, ts);
     std::erase_if(_write->confirmed, [&](const Write::Confirmed &c) {
         return c.conv == conv && c.server == ts;
@@ -1356,6 +1480,20 @@ void SlackBackend::remove(ConvRef conv, Ts ts) {
         restore = std::make_shared<model::Message>(m->clone());
     _store.removeMessage(conv, ts);
     _write->deleteMessage(conv, ts, std::move(restore));
+}
+
+// An upload can be stopped until it is being shared (as undo send does).
+bool SlackBackend::canStopJob(ConvRef conv, const std::string &jobId) const {
+    const Write::SendPtr st = _write->uploadOf(conv, jobId);
+    if (!st || st->undone)
+        return false;
+    const auto batch = st->batch.lock();
+    return !batch || !batch->sharing;
+}
+
+void SlackBackend::stopJob(ConvRef conv, const std::string &jobId) {
+    if (canStopJob(conv, jobId))
+        remove(conv, _write->uploadOf(conv, jobId)->local);
 }
 
 void SlackBackend::react(ConvRef conv, Ts ts, std::string_view name, bool add) {
@@ -2601,7 +2739,7 @@ uint64_t SlackBackend::commandsRevision(ConvRef) {
 }
 
 model::Backend::LocalResult SlackBackend::runLocalCommand(
-    ConvRef conv, Ts thread, const std::string &name, const std::string &args
+    ConvRef conv, Ts thread, const std::string &name, const std::string &args, FormDone formDone
 ) {
     LocalResult       r;
     const std::string cmd    = str::asciiLower(name);
@@ -2645,6 +2783,8 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
         }
         if (target == model::kNoUser) {
             r.error = i18n::arg(i18n::tr("No such user: %1"), who);
+            if (formDone)
+                formDone({}, {});
             return r;
         }
         openDm(target, [this, rest](ConvRef dm) {
@@ -2686,6 +2826,8 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
             r.error = i18n::tr(
                 "Usage: /dnd [duration, e.g. 30m or 2h] \xE2\x80\x94 or /dnd off to resume"
             );
+            if (formDone)
+                formDone({}, {});
             return r;
         }
         setDndSnooze(minutes, [failed](bool ok, const std::string &err) {
@@ -2695,23 +2837,11 @@ model::Backend::LocalResult SlackBackend::runLocalCommand(
                 ));
         });
     } else {
-        // A workspace or app command: chat.command, never retried (a repeat
-        // would run it twice).
-        std::string form;
-        addParam(form, "channel", convId(conv));
-        addParam(form, "command", "/" + cmd);
-        if (!args.empty())
-            addParam(form, "text", args);
-        // In a thread, as the official client sends it: the app answers there.
-        if (thread)
-            addParam(form, "thread_ts", model::formatTs(thread));
-        api("chat.command",
-            std::move(form),
-            [failed, cmd](const json::Document &, const std::string &err) {
-                if (!err.empty() && err != "cancelled")
-                    failed(i18n::arg(i18n::tr("Command /%1 failed: %2"), cmd, err));
-            });
+        runServiceCommand(conv, thread, cmd, args, std::move(formDone));
+        return r;
     }
+    if (formDone)
+        formDone({}, {});
     return r;
 }
 
