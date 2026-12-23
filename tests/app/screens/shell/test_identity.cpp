@@ -59,17 +59,17 @@ TEST("identity: Linux XDG directories") {
 #endif
 
 TEST("desktop entry: the launcher advertises both URL schemes") {
-    const std::string e = shell::desktopEntry("/opt/my apps/msga", "/d/icons/msga.png");
+    const std::string e = shell::desktopEntry("/opt/my apps/msga");
     CHECK(e.find("Exec=\"/opt/my apps/msga\" %u\n") != std::string::npos);
-    CHECK(e.find("Icon=/d/icons/msga.png\n") != std::string::npos);
+    CHECK(e.find("Icon=msga\n") != std::string::npos);
     CHECK(e.find("Name=MSGA\n") != std::string::npos);
     CHECK(e.find("StartupWMClass=msga\n") != std::string::npos);
     CHECK(e.find("MimeType=x-scheme-handler/msga;x-scheme-handler/slack;\n") != std::string::npos);
     CHECK(
-        shell::desktopEntry("/usr/bin/msga", "msga").find("Exec=\"/usr/bin/msga\" %u\n") !=
+        shell::desktopEntry("/usr/bin/msga").find("Exec=\"/usr/bin/msga\" %u\n") !=
         std::string::npos
     );
-    const std::string escaped = shell::desktopEntry("/opt/50% \\tools/\"msga\"", "msga");
+    const std::string escaped = shell::desktopEntry("/opt/50% \\tools/\"msga\"");
     const std::string expected = R"(Exec="/opt/50%% \\\\tools/\\"msga\\"" %u)" "\n";
     CHECK(escaped.find(expected) != std::string::npos);
 #ifdef __linux__
@@ -84,7 +84,7 @@ TEST("desktop entry: the launcher advertises both URL schemes") {
     for (int i = 0; i < 500 && !file::exists(path); ++i)
         app().pump(10);
     REQUIRE(file::exists(path));
-    CHECK(read(path).find("Icon=" + icon + "\n") != std::string::npos);
+    CHECK(read(path).find("Icon=msga\n") != std::string::npos);
     CHECK(str::startsWith(read(icon), "\x89PNG"));
 #else
     // A package installs the entry: the app writes none of its own.
