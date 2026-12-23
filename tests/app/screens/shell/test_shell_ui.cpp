@@ -1102,9 +1102,13 @@ TEST("files: the tab lists the conversation's files newest first; a click opens 
     const model::Ts replyTs = reply.ts;
     h.store.addMessage(general, std::move(reply));
     h.sh->showTab(shell::ConvTabs::kFiles);
-    CHECK_FALSE(goTo->visible());
     // A file in a reply: the reply, in its thread.
     REQUIRE(until([&] { return !fp.loading() && fp.file(0).id == "FREPLY"; }));
+    // Re-open rows are fresh (the first page rebuilt the list): none keeps a
+    // hover button for a pointer that is elsewhere.
+    goTo = buttonIn(buttonIn, &fp);
+    REQUIRE(goTo != nullptr);
+    CHECK_FALSE(goTo->visible());
     fp.goToMessage(0);
     REQUIRE(until([&] { return jumped != sharedTs; }));
     CHECK(jumped == replyTs);
