@@ -82,7 +82,8 @@ public:
     // hover toolbar) at the height that fits them: no scrolling, history,
     // day dividers, thread bars or read marking. A copy follows the Store's
     // message while the Store has one, and the reactions made here.
-    void    showFixed(ConvRef conv, std::vector<model::Message> messages);
+    // fullMenu: the message menu rather than the Threads card's compact menu.
+    void    showFixed(ConvRef conv, std::vector<model::Message> messages, bool fullMenu = false);
     bool    fixed() const { return _fixedMode; }
     // Adds or takes back my reaction (every place the list reacts from): a
     // fixed copy the Store doesn't hold changes at once.
@@ -441,7 +442,7 @@ private:
     // Fixed mode (showFixed): the copies shown, and the height they take.
     std::vector<model::Message> _fixed;
     int                         _jumpPages = 1; // jumpTo: pages it may still load
-    bool                        _fixedMode = false;
+    bool                        _fixedMode = false, _fixedMenuFull = false;
     float                       _fitH      = 0;
     Ts                          _fixedPressTs  = 0;
     ui::PointF                  _fixedPressPos;

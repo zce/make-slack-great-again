@@ -1007,6 +1007,10 @@ msgstr "スレッドを閉じる"
 msgid "%1 replied to a thread:"
 msgstr ""
 
+#: src/app/screens/messages/rows.cpp
+msgid "Sent using %1"
+msgstr "%1 を使用して送信"
+
 #: src/app/screens/messages/rows.cpp src/app/slack/slack_json.cpp
 msgid "A huddle happened"
 msgstr "ハドルが行われました"
@@ -2250,6 +2254,18 @@ msgid "Login failed"
 msgstr "ログインに失敗しました"
 
 #: src/app/screens/shell/accounts.cpp
+msgid "Sign in to Slack"
+msgstr "Slack にサインイン"
+
+#: src/app/screens/shell/accounts.cpp
+msgid "Choose %1 when Slack asks which workspace to authorize."
+msgstr "Slack で認証するワークスペースを選ぶときに %1 を選択してください。"
+
+#: src/app/screens/shell/accounts.cpp
+msgid "Continue to Slack"
+msgstr "Slack に進む"
+
+#: src/app/screens/shell/accounts.cpp
 msgid "This workspace needs an MSGA build with Mattermost support to open it."
 msgstr "このワークスペースを開くには、Mattermost に対応した MSGA ビルドが必要です。"
 
@@ -2806,12 +2822,20 @@ msgid "Sort"
 msgstr "並べ替え"
 
 #: src/app/screens/shell/files_page.cpp
+msgid "Go to message"
+msgstr "メッセージに移動"
+
+#: src/app/screens/shell/files_page.cpp
 msgid "Couldn't load the files."
 msgstr "ファイルを読み込めませんでした。"
 
 #: src/app/screens/shell/files_page.cpp
 msgid "No files have been shared here yet."
 msgstr "ここではまだファイルが共有されていません。"
+
+#: src/app/screens/shell/files_page.cpp
+msgid "Couldn't find the message with this file."
+msgstr "このファイルを含むメッセージが見つかりませんでした。"
 
 #: src/app/screens/shell/gif_search.cpp
 msgid "GIPHY rate limit reached. Try again shortly."
@@ -2930,6 +2954,10 @@ msgstr "ハドルが開催中です"
 msgid "Retry"
 msgstr ""
 
+#: src/app/screens/shell/overview_page.cpp src/app/screens/shell/shell.cpp
+msgid "Couldn't find the message."
+msgstr "メッセージが見つかりませんでした。"
+
 #: src/app/screens/shell/profile_card.cpp
 msgid "Workspace Owner"
 msgstr "ワークスペースのオーナー"
@@ -3031,6 +3059,14 @@ msgid "Add workspace"
 msgstr "ワークスペースを追加"
 
 #: src/app/screens/shell/shell.cpp
+msgid "Slack sign-in expired. Showing cached messages."
+msgstr "Slack のサインインの有効期限が切れました。キャッシュされたメッセージを表示しています。"
+
+#: src/app/screens/shell/shell.cpp
+msgid "Reconnect"
+msgstr "再接続"
+
+#: src/app/screens/shell/shell.cpp
 msgid "The same app keys are running on another device and keep interrupting your Slack connection."
 msgstr "同じアプリキーが別のデバイスで使用されており、Slack接続が繰り返し中断されています。"
 
@@ -3079,6 +3115,10 @@ msgid "Your %1 session has expired. Click to sign in again."
 msgstr "%1 のセッションの期限が切れました。クリックして再度サインインしてください。"
 
 #: src/app/screens/shell/shell.cpp
+msgid "Reconnect to send messages"
+msgstr "メッセージを送信するには再接続してください"
+
+#: src/app/screens/shell/shell.cpp
 msgid "That message or channel isn't available here."
 msgstr "そのメッセージまたはチャンネルはここでは利用できません。"
 
@@ -3093,10 +3133,6 @@ msgstr "チャットを開けませんでした。"
 #: src/app/screens/shell/shell.cpp
 msgid "This Slack file has no shareable link."
 msgstr "このSlackファイルには共有できるリンクがありません。"
-
-#: src/app/screens/shell/shell.cpp
-msgid "Couldn't find the message."
-msgstr "メッセージが見つかりませんでした。"
 
 #: src/app/screens/shell/shell.cpp
 msgid "Keep looking"

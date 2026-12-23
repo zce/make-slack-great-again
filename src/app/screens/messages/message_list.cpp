@@ -853,13 +853,14 @@ const model::Message *MessageList::message(Ts ts) const {
     return messageListLookup(_ctx.store(), _conv, _root, ts);
 }
 
-void MessageList::showFixed(ConvRef conv, std::vector<model::Message> messages) {
+void MessageList::showFixed(ConvRef conv, std::vector<model::Message> messages, bool fullMenu) {
     hideToolbar();
     hideFileBar();
     cancelFixedClick();
     clearSelection();
-    _fixedMode = true;
-    _fixed     = std::move(messages);
+    _fixedMode     = true;
+    _fixedMenuFull = fullMenu;
+    _fixed         = std::move(messages);
     _conv      = conv;
     _root      = 0;
     // Sized by its rows, inside a scrolling page: every row built and
@@ -936,7 +937,8 @@ void MessageList::subscribe() {
 
 void MessageList::clear() {
     _fixed.clear();
-    _fixedMode = false;
+    _fixedMode     = false;
+    _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
     saveAnchor();
@@ -966,7 +968,8 @@ void MessageList::clear() {
 void MessageList::showConversation(ConvRef conv) {
     hideToolbar();
     _fixed.clear();
-    _fixedMode = false;
+    _fixedMode     = false;
+    _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
     saveAnchor(); // where the one we leave was left
@@ -1001,7 +1004,6 @@ void MessageList::showConversation(ConvRef conv) {
         if (_openAnchor.conv.empty())
             _openLastRead = _ctx.store().conversation(conv).lastRead;
     }
-    _list->setHomeKeyEnabled(false); // Channel history can extend above the loaded page.
     _list->setBottomAligned(true);
     rebuild(false);
     resetRows();
@@ -1015,7 +1017,8 @@ void MessageList::showConversation(ConvRef conv) {
 void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     hideToolbar();
     _fixed.clear();
-    _fixedMode = false;
+    _fixedMode     = false;
+    _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
     saveAnchor();
@@ -1041,7 +1044,6 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _threadLoadPending = conv != model::kNoConv;
 
     // A thread reads from its root down; a short one sits at the top.
-    _list->setHomeKeyEnabled(root != 0);
     _list->setBottomAligned(false);
     rebuild(false);
     resetRows();
@@ -2412,7 +2414,7 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
     // Delete requires ownership or workspace administration, plus backend permission.
     const bool canDelete =
         screens::canDeleteMessage(st, *m, _ctx.backend().canDeleteMessage(_conv, ts));
-    if (_fixedMode) {
+    if (_fixedMode && !_fixedMenuFull) {
         // The Threads page's card keeps its established compact actions and
         // grouping: Open thread first (no nested Reply in thread), then the
         // frequent actions, copy, saved/pin/mute.
@@ -2486,8 +2488,10 @@ std::vector<ui::MenuItem> MessageList::menuItems(Ts ts, ui::PointF at) const {
     // "Move to thread…" is only for top-level messages the author can remove.
     if (_root == 0 && canDelete && !m->isReply() && m->replyCount == 0)
         addItem(items, kMoveToThread);
-    // Preserve the existing summary entry (including its disabled state).
-    addItem(items, kSummarize, _ctx.ai != nullptr);
+    // Preserve the existing summary entry (including its disabled state);
+    // a lone fixed copy has nothing below it.
+    if (_fixed.size() != 1)
+        addItem(items, kSummarize, _ctx.ai != nullptr);
     if (canDelete) {
         ui::addMenuSeparator(items);
         addItem(items, kDelete);

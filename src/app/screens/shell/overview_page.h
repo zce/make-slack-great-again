@@ -70,6 +70,10 @@ protected:
     void         setStatus(std::string text);
     void         setRetry(std::function<void()> action);
     void         setRefreshing(bool loading);
+    // The message list's menu for a message of the page (without Edit, which
+    // needs its composer); one the Store lacks is loaded first.
+    void         messageMenu(model::ConvRef, model::Ts ts, model::Ts thread, ui::PointF windowPos);
+    void         visibilityChanged(bool on) override;
 
     screens::Context    &_ctx;
     Avatars             &_avatars;
@@ -77,6 +81,7 @@ protected:
     ui::Label           *_status = nullptr;
     ui::Button          *_retry = nullptr;
     ui::View            *_list   = nullptr; // the cards
+    ui::View            *_menu   = nullptr; // messageMenu's MessageList, never shown
     std::shared_ptr<int> _alive  = std::make_shared<int>(0);
 
 private:
@@ -84,6 +89,7 @@ private:
     std::function<void()>    _retryAction;
     bool                     _refreshing = false;
     bool                     _rebuildQueued = false;
+    uint32_t                 _menuAsk       = 0; // the last messageMenu: an older load opens none
     model::Store::ObserverId _observer      = 0;
 };
 

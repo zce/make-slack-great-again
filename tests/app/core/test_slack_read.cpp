@@ -450,6 +450,8 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
         {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
          "user": "UMIRA", "text": "two", "subtype": "thread_broadcast"}]}
     ])");
+    // One saved before it was loaded.
+    e.store.setSaved(c, model::parseTs("1700000300.000000"), true, 0, 5);
     bool called = false, ok = false;
     e.be->loadThread(c, root, [&](bool o, const std::string &) {
         called = true;
@@ -460,8 +462,10 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
     REQUIRE(replies && replies->size() == 1);
     CHECK_STR((*replies)[0].text, "one");
     // A broadcast reply belongs to the thread and has its channel row too.
+    CHECK((*replies)[0].saved);
     const auto timeline = e.store.threadTimeline(c, root);
     REQUIRE(timeline.size() == 2);
+    CHECK_FALSE(timeline[1]->saved);
     CHECK_STR(timeline[1]->text, "two");
     CHECK(timeline[1]->threadTs == root && timeline[1]->isBroadcast());
     const auto &channel = e.store.conversation(c).messages;

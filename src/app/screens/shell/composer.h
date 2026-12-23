@@ -146,6 +146,9 @@ public:
     // A fixed placeholder, whatever the target (the forward dialog's); ""
     // goes back to the target's ("Message #design", "Reply in thread…").
     void               setPlaceholder(std::string text);
+    // A composer that cannot send right now (an expired workspace): the reason
+    // is shown as the placeholder and the editor is disabled; "" unlocks it.
+    void               setLockReason(std::string reason);
     // The conversation's name changed (a DM peer resolved later): "Message …"
     // follows, unless fixed.
     void               refreshPlaceholder();
@@ -248,7 +251,8 @@ public:
     // Set: Enter / Send call it instead of sending (the
     // forward dialog's composer).
     prim::Fn<bool()> onSendRequest;
-    // The messages above: PageUp/PageDown typed here scroll them.
+    // The messages above: PageUp/PageDown typed here scroll them, and
+    // Home/End while there is no text.
     ui::ScrollArea  *pageTarget = nullptr;
 
 private:
@@ -311,7 +315,7 @@ private:
     ui::View                *_seps[2]   = {};
     ui::View                *_editBar   = nullptr;
     std::string              _editStash; // the draft set aside while editing
-    std::string              _placeholder, _fixedPlaceholder;
+    std::string              _placeholder, _fixedPlaceholder, _lock;
     model::Ts                _editTs = 0;
     ui::View                *_box = nullptr, *_chips = nullptr;
     ui::View                *_chipRow  = nullptr;
