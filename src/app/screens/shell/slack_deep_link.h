@@ -21,6 +21,8 @@ struct SlackDeepLink {
 // when it is no such link. OAuth callbacks are not links.
 std::string    slackUrlOfAlias(std::string_view url);
 bool          isSlackUrl(std::string_view url);
+// Only the workspace host from an HTTPS desktop sign-in handoff.
+std::string   slackSigninWorkspace(std::string_view url);
 SlackDeepLink parseSlackDeepLink(std::string_view url);
 
 } // namespace shell

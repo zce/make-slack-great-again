@@ -72,6 +72,11 @@ public:
         size_t workspaces = 0, conversations = 0, messages = 0, replies = 0, bytes = 0;
     };
     HistoryStats historyStats() const; // across all attached workspace Stores
+    // The open workspace is signed out and shown from its cache: a banner
+    // with "Reconnect", locked composers.
+    void             setWorkspaceNeedsSignIn(bool on);
+    bool             workspaceNeedsSignIn() const { return _workspaceNeedsSignIn; }
+    prim::Fn<void()> onReconnectWorkspace;
 
     // Signed in to a workspace (the default), or not: then the rail shows no
     // workspace and the "Log in to workspace" page replaces the
@@ -520,7 +525,7 @@ private:
     void          waitForTray(int leftMs); // startHidden's: shows the window if none comes
     // The open chat is on screen and the window focused
     // (not hidden, minimized or in the background); updateReading tells the
-    // message list.
+    // message list and the thread panel's.
     bool          reading() const;
     void          updateReading();
     void          buildThreadsPage(ui::View *stack);
@@ -563,6 +568,9 @@ private:
     void storeSorts();
     void loadCollapsed();
     void storeCollapsed();
+    // Composer access for the open workspace and thread.
+    void applyComposerAccess();
+    void applyThreadAccess();
     void runCommand(
         model::ConvRef conv, model::Ts thread, const std::string &name, const std::string &args
     );
@@ -571,7 +579,7 @@ private:
     void                        showForm(model::Backend *be, model::Form form);
     // The workspace whose Store is `st` comes on screen (switched to when
     // it isn't); true once its Store is the open one.
-    bool showWorkspaceOf(const model::Store *st);
+    bool                     showWorkspaceOf(const model::Store *st);
     // Context::quickReactions: only emoji the open workspace has (another
     // workspace's custom one would fail), and the most used keep their
     // places as their order changes.
@@ -587,6 +595,7 @@ private:
 
     Sidebar               *_sidebar  = nullptr;
     Composer              *_composer = nullptr;
+    std::string            _composerLock;
     ui::View              *_titleBar = nullptr, *_rail = nullptr, *_windowFrame = nullptr;
     ui::View              *_titleSidebar = nullptr, *_titleActions = nullptr;
     ui::View              *_workspaceSwitch = nullptr;
@@ -604,7 +613,7 @@ private:
     std::string            _activeKey;
     bool                   _haveWorkspaces = false; // setWorkspaces was called
     ui::View              *_listHandle = nullptr, *_signedOut = nullptr, *_addBtn = nullptr;
-    bool                   _signedIn = true;
+    bool                   _signedIn = true, _workspaceNeedsSignIn = false;
     // The workspace whose collapsed sections the sidebar holds: they are
     // stored under it, and loaded again only for another one.
     std::optional<std::string> _collapsedFor;
@@ -724,6 +733,7 @@ private:
     std::shared_ptr<int>               _alive = std::make_shared<int>(0);
     // The error banner (5 s) and its close button.
     ui::View                  *_errorBar         = nullptr; // the banner: text + close
+    ui::View                  *_reconnectBar     = nullptr;
     ui::Label                 *_errorBanner      = nullptr;
     bool                       _ownsBackendError = false; // set ctx.backend.onError
     plat::TimerId              _errorTimer       = 0;

@@ -1322,6 +1322,7 @@ void Store::setThreadRoot(ConvRef ref, Message root) {
             return;
         *t->detachedRoot = std::move(root);
     } else {
+        root.saved      = findSaved(ref, ts) != nullptr;
         t->detachedRoot = std::make_unique<Message>(std::move(root));
     }
     // Only thread views should rebuild: the channel history has not changed.

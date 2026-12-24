@@ -69,6 +69,9 @@ TEST("slack OAuth: a callback delivered twice exchanges the code once") {
     const std::string state = net::queryValue(opened.substr(opened.find('?')), "state");
     REQUIRE(!state.empty());
     const std::string url = "msga://oauth/callback?code=c1&state=" + state;
+    // An earlier browser tab or sign-in coming back must not cancel this one.
+    CHECK_FALSE(flow->handleCallback("msga://oauth/callback?error=access_denied&state=earlier"));
+    CHECK_FALSE(flow->handleCallback("msga://oauth/callback?code=old&state=earlier"));
     CHECK(flow->handleCallback(url));
     CHECK_FALSE(flow->handleCallback(url)); // a second launch's copy
     REQUIRE(pumpUntil([&] { return called > 0; }));
