@@ -9,6 +9,8 @@
 
 #include <cmath>
 
+#include <cmath>
+
 using namespace uitest;
 
 namespace plat::testing_internal {

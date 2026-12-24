@@ -53,6 +53,10 @@ its media, the SVG fixtures).
   the tree over saved ~100 KB). A parameter that is only called before the
   function returns takes a `prim::FnRef`. Lambdas are fine where they carry
   real behaviour; don't wrap every trivial handler in its own object.
+- Sort with `prim::sort` (`prim/sort.h`, stable), not `std::sort` or
+  `std::stable_sort`: those are compiled again for every element type and
+  comparator (switching the tree over saved ~74 KB). Keep `std::sort` only
+  where a measured hot path needs it.
 - No bundled data the OS already has (fonts, emoji, spell dictionaries, CAs).
   Rarely used tables are stored compressed and unpacked on first use.
 - Every module reports its size; growth beyond the module budget fails CI.

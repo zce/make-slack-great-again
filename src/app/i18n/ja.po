@@ -627,6 +627,14 @@ msgid "Next"
 msgstr "次へ"
 
 #: src/app/screens/messages/message_list.cpp
+msgid "Page %1 of %2"
+msgstr "%2 ページ中 %1 ページ目"
+
+#: src/app/screens/messages/message_list.cpp
+msgid "Couldn't show this page"
+msgstr "このページを表示できませんでした"
+
+#: src/app/screens/messages/message_list.cpp
 msgid "No messages yet"
 msgstr "まだメッセージはありません"
 
@@ -4160,6 +4168,10 @@ msgstr "読み込めませんでした"
 #: src/app/slack/slack_actions.cpp
 msgid "Some files weren't sent: %1"
 msgstr "一部のファイルは送信されませんでした: %1"
+
+#: src/app/slack/slack_actions.cpp
+msgid "Couldn't also send to the channel: %1"
+msgstr "チャンネルにも送信できませんでした: %1"
 
 #: src/app/slack/slack_actions.cpp
 msgid "Couldn't delete the message: %1"

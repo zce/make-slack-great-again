@@ -597,6 +597,39 @@ TEST("slack read: the open chat's poll delivers new messages and deletions") {
     REQUIRE(pumpUntil([&] { return e.store.findMessage(c, hi) == nullptr; }, 3000));
 }
 
+TEST("slack read: a pending broadcast missing from the channel poll stays in both views") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(
+        R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000300.000000", "user": "UMIRA", "text": "newest"},
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "root"}]}})"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    model::Message m;
+    m.ts                       = model::parseTs("1700000200.000000");
+    m.threadTs                 = model::parseTs("1700000100.000000");
+    m.user                     = e.store.me;
+    m.text                     = "both";
+    m.pending                  = true;
+    m.delivery                 = model::DeliveryState::Sending;
+    m.extras().subtype         = "thread_broadcast";
+    const Ts ts   = m.ts;
+    const Ts root = m.threadTs;
+    e.store.addMessage(c, std::move(m));
+    REQUIRE(e.store.findMessage(c, ts) != nullptr);
+    e.be->setActiveConversation(c, 0);
+    pumpFor(300);
+    CHECK(e.store.findMessage(c, ts) != nullptr);
+    CHECK(e.store.findMessage(c, ts)->pending);
+    const auto timeline = e.store.threadTimeline(c, root);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline.front()->ts == ts);
+}
+
 // The head page the open chat's poll gets, unchanged between polls.
 constexpr const char *kSteadyPage = R"({"conversations.history?channel=C1": {"ok": true,
     "has_more": false, "messages": [

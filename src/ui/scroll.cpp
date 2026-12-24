@@ -1,5 +1,7 @@
 #include "ui/scroll.h"
 
+#include "ui/widgets.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -110,10 +112,10 @@ void ScrollArea::moved(float oldOffset, float newOffset, bool blit) {
             const float s = w->scale();
             const int   d =
                 int(std::lround(snapPx(newOffset) * s) - std::lround(snapPx(oldOffset) * s));
-            if (d && opaqueBackground())
+            if (d && opaqueBackground() && !(focused() && w->focusVisible()))
                 w->scrollBlit(this, d);
             else if (d)
-                update(); // transparent: what shows through does not move
+                update(); // what shows through, or the focus ring, does not move
         }
         revealBar();
         update(barZone());
@@ -159,6 +161,7 @@ View *ScrollArea::hitTest(PointF p) {
 }
 
 void ScrollArea::paintOver(gfx::Painter &p) {
+    paintFocusRing(*this, p, bounds(), 0);
     if (!canScroll() || !_barVisible)
         return;
     const RectF r = thumbRect();

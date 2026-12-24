@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdio>
 #include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 namespace mention = screens::mention;
@@ -779,7 +780,7 @@ bool Composer::keyDown(const Event &e) {
         ui::ScrollArea *target = wheel ? wheel : pageTarget;
         const bool      taken  = target->onEvent(page);
         if (jump && taken && target == pageTarget && _files.empty() && !_editTs)
-            pageTarget->focus();
+            window()->setFocus(pageTarget, true); // by a key: with its ring
         return taken;
     }
     // Pills are atomic: deleting into one removes the whole of it (a partly
@@ -1162,10 +1163,12 @@ bool Composer::send() {
         }
     }
     withdrawUndo(); // a new send supersedes the offer
-    const std::string              html  = _edit->empty() ? std::string() : _edit->html();
-    const std::vector<std::string> files = _files;
-    const bool broadcast = _files.empty() && _key.thread && broadcastWanted && broadcastWanted();
-    if (!_files.empty())
+    const std::string              html      = _edit->empty() ? std::string() : _edit->html();
+    const std::vector<std::string> files     = _files;
+    const bool                     broadcast = _key.thread && broadcastWanted && broadcastWanted();
+    if (!_files.empty() && broadcast)
+        _ctx.backend().sendFilesBroadcast(_key.conv, text, _key.thread, std::move(_files), nullptr);
+    else if (!_files.empty())
         _ctx.backend().sendWithFiles(_key.conv, text, _key.thread, std::move(_files), nullptr);
     else if (!composed.blocks.empty())
         _ctx.backend().sendBlocks(
@@ -2509,7 +2512,7 @@ void Composer::refreshCommands() {
     _cmdNames.clear();
     for (const auto &c : cmds)
         _cmdNames.push_back(c.name);
-    std::sort(cmds.begin(), cmds.end(), [](const auto &a, const auto &b) {
+    prim::sort(cmds.begin(), cmds.end(), [](const auto &a, const auto &b) {
         return a.name < b.name;
     });
     _cmdFolded.clear();

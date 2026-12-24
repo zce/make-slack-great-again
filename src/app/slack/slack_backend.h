@@ -113,6 +113,13 @@ public:
         Done                     done
     ) override;
     bool retryFailedMessage(model::ConvRef conv, model::Ts local) override;
+    void sendFilesBroadcast(
+        model::ConvRef           conv,
+        std::string              text,
+        model::Ts                threadTs,
+        std::vector<std::string> files,
+        Done                     done
+    ) override;
     void edit(model::ConvRef conv, model::Ts ts, std::string text) override;
     void remove(model::ConvRef conv, model::Ts ts) override;
     // A send's upload (its background job) stops as undo send does.

@@ -33,6 +33,7 @@
 #include <memory>
 #include <utility>
 #include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using model::ConvKind;
@@ -231,7 +232,7 @@ private:
         }
         // Stable: within a rank the workspace's order stands (people
         // without a DM after the DMs, alphabetically).
-        std::stable_sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
+        prim::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
             return a.rank < b.rank;
         });
         for (Hit &h : hits)
@@ -734,7 +735,7 @@ std::vector<std::string> listPictures(const std::string &dir, const std::string 
         for (const file::DirEntry &e : es)
             if (!e.isDir && str::startsWith(e.name, prefix))
                 out.push_back(file::join(dir, e.name));
-    std::sort(out.begin(), out.end());
+    prim::sort(out.begin(), out.end());
     return out;
 }
 

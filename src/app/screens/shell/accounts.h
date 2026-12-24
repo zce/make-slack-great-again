@@ -152,8 +152,10 @@ private:
     uint64_t                              _serial = 0, _staggerTimer = 0;
     // Deferred (next loop turn) owners: kept here too, so Accounts' own end
     // releases them while the client they use is still alive.
-    std::shared_ptr<std::vector<std::shared_ptr<void>>> _dying =
-        std::make_shared<std::vector<std::shared_ptr<void>>>();
+    using Dying = std::vector<std::shared_ptr<void>>;
+    template <class T>
+    void releaseLater(std::unique_ptr<T> &p);
+    std::shared_ptr<Dying> _dying = std::make_shared<Dying>();
     std::unique_ptr<slack::OAuthFlow>     _oauth;
     std::string                           _signinHost; // a sign-in link's, waiting or in the prompt
     ui::Popup                            *_signinPrompt = nullptr;

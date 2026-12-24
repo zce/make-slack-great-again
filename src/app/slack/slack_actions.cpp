@@ -28,6 +28,7 @@
 #include <functional>
 #include <utility>
 #include "prim/fn.h"
+#include "prim/sort.h"
 
 namespace slack {
 
@@ -783,6 +784,29 @@ struct SlackBackend::Write {
         );
     }
 
+    // sendWithFiles / sendFilesBroadcast.
+    void sendFiles(
+        ConvRef                  conv,
+        std::string              text,
+        Ts                       thread,
+        bool                     broadcast,
+        std::vector<std::string> files,
+        Done                     done
+    ) {
+        auto st = begin(conv, std::move(text), thread, broadcast, std::move(done));
+        if (!st)
+            return;
+        if (files.empty())
+            return postAttempt(std::move(st));
+        st->withFiles = true;
+        // The pending copy shows the files at once (local previews).
+        store().updateMessage(conv, st->local, [&files](model::Message &m) {
+            for (const std::string &p : files)
+                m.extras().files.push_back(model::fileFromPath(p));
+        });
+        upload(std::move(st), files);
+    }
+
     void    forget(const SendPtr &st) { std::erase(sends, st); }
     // The upload in flight whose job is `jobId`, or null.
     SendPtr uploadOf(ConvRef conv, const std::string &jobId) const {
@@ -827,6 +851,8 @@ struct SlackBackend::Write {
             confirmed.push_back({st->conv, st->local, ts});
             if (!reply) // my own message reads the conversation up to it
                 store().markRead(st->conv, ts);
+            if (st->broadcast && st->withFiles && !b._creds.sessionAuth())
+                broadcastShared(st);
         }
         st->finish(true, {});
     }
@@ -1040,39 +1066,124 @@ struct SlackBackend::Write {
                 .endObject();
         files.endArray();
         std::string form;
-        addParam(form, "channel_id", b.convId(st->conv));
         addParam(form, "files", files.str());
-        if (!st->text.empty())
-            addParam(form, "initial_comment", st->text);
-        if (st->thread)
-            addParam(form, "thread_ts", model::formatTs(st->thread));
+        // No channel: the files stay mine alone until shareBroadcast posts them.
+        const bool shareNext = st->broadcast && b._creds.sessionAuth();
+        if (!shareNext) {
+            addParam(form, "channel_id", b.convId(st->conv));
+            if (!st->text.empty())
+                addParam(form, "initial_comment", st->text);
+            if (st->thread)
+                addParam(form, "thread_ts", model::formatTs(st->thread));
+        }
         // One share for all files: a retransmit would post them twice, so a
         // failure here is reported, not retried.
         b.api(
             "files.completeUploadExternal",
             std::move(form),
-            [this, st, failures = batch->failures](const json::Document &, const std::string &err) {
-                if (err == "cancelled")
-                    return;
-                if (!err.empty() && !transient(err))
-                    return fail(st, err);
-                // Shared (or its answer was lost). Files that didn't go up are
-                // said, here and in the job; the share itself is found in
-                // history and confirms the pending copy.
-                if (err.empty()) {
-                    if (st->undone) {
-                        uploads.stopped(st->job);
-                    } else if (failures.empty()) {
-                        uploads.done(st->job);
-                    } else {
-                        const std::string why =
-                            i18n::arg(i18n::tr("Some files weren't sent: %1"), failures);
-                        uploads.failed(st->job, why);
-                        if (b.onError)
-                            b.onError(why);
-                    }
-                }
-                scanUpload(st);
+            [this, st, shareNext, failures = batch->failures](
+                const json::Document &, const std::string &err
+            ) {
+                if (shareNext && err.empty())
+                    shareBroadcast(st, failures);
+                else
+                    shared(st, failures, err);
+            }
+        );
+    }
+
+    // The answer to the call that shares an upload's files.
+    void shared(const SendPtr &st, const std::string &failures, const std::string &err) {
+        if (err == "cancelled")
+            return;
+        if (!err.empty() && !transient(err))
+            return fail(st, err);
+        // Shared (or its answer was lost). Files that didn't go up are said,
+        // here and in the job; the share itself is found in history and
+        // confirms the pending copy.
+        if (err.empty()) {
+            if (st->undone) {
+                uploads.stopped(st->job);
+            } else if (failures.empty()) {
+                uploads.done(st->job);
+            } else {
+                const std::string why =
+                    i18n::arg(i18n::tr("Some files weren't sent: %1"), failures);
+                uploads.failed(st->job, why);
+                if (b.onError)
+                    b.onError(why);
+            }
+        }
+        scanUpload(st);
+    }
+
+    // A thread reply with files, also sent to the channel. The public share
+    // (files.completeUploadExternal) can't broadcast; the web client's own
+    // can (session tokens only). Not retried either: it would post twice.
+    void shareBroadcast(const SendPtr &st, const std::string &failures) {
+        if (st->undone) { // taken back: nothing is shared
+            forget(st);
+            uploads.stopped(st->job);
+            return st->finish(false, "message_deleted");
+        }
+        std::string ids;
+        for (const std::string &id : st->fileIds)
+            ids.append(ids.empty() ? "" : ",").append(id);
+        std::string form;
+        addParam(form, "files", ids);
+        addParam(form, "channel", b.convId(st->conv));
+        addParam(form, "thread_ts", model::formatTs(st->thread));
+        addParam(form, "broadcast", "true");
+        if (!st->text.empty())
+            addParam(form, "blocks", mrkdwn::compose(st->text, true).blocks);
+        addParam(form, "client_msg_id", crypto::uuid4());
+        addParam(form, "resharing_aware", "true");
+        b.api(
+            "files.share",
+            std::move(form),
+            [this, st, failures](const json::Document &, const std::string &err) {
+                shared(st, failures, err);
+            }
+        );
+    }
+
+    // The same with an app's token, which has no files.share: the reply is in
+    // its thread, and an update sends that very message to the channel too.
+    // Without the text: Slack won't change a reply's content while it
+    // broadcasts it (no_dual_broadcast_content_update), and there may be no
+    // text at all. With it only if Slack asks for one (no_text). Refused, the
+    // channel's copy goes and the reply stays.
+    void broadcastShared(const SendPtr &st, bool withText = false) {
+        std::string form;
+        addParam(form, "channel", b.convId(st->conv));
+        addParam(form, "ts", model::formatTs(st->server));
+        addParam(form, "reply_broadcast", "true");
+        if (withText) {
+            addParam(form, "text", st->text);
+            addParam(form, "parse", "none"); // as edit(): mrkdwn, not "client"
+        }
+        b.api(
+            "chat.update",
+            std::move(form),
+            [this, st, withText](const json::Document &, const std::string &err) {
+                if (err.empty() || err == "cancelled" || transient(err))
+                    return; // an ambiguous write may have landed: no rollback
+                if (err == "no_text" && !withText && !st->text.empty())
+                    return broadcastShared(st, true);
+                LOG_WARN("slack", "chat.update (broadcast): %s", err.c_str());
+                const model::Message *m = store().findMessage(st->conv, st->server);
+                if (!m)
+                    return; // deleted meanwhile
+                store().updateMessage(st->conv, st->server, [](model::Message &x) {
+                    x.extras().subtype.clear();
+                });
+                if (b.onError)
+                    b.onError(
+                        i18n::arg(
+                            i18n::tr("Couldn't also send to the channel: %1"),
+                            friendlySendError(err)
+                        )
+                    );
             }
         );
     }
@@ -1359,18 +1470,13 @@ void SlackBackend::sendBlocks(
 void SlackBackend::sendWithFiles(
     ConvRef conv, std::string text, Ts threadTs, std::vector<std::string> files, Done done
 ) {
-    if (files.empty())
-        return send(conv, std::move(text), threadTs, std::move(done));
-    auto st = _write->begin(conv, std::move(text), threadTs, false, std::move(done));
-    if (!st)
-        return;
-    st->withFiles = true;
-    // The pending copy shows the files at once (local previews).
-    _store.updateMessage(conv, st->local, [&files](model::Message &m) {
-        for (const std::string &p : files)
-            m.extras().files.push_back(model::fileFromPath(p));
-    });
-    _write->upload(std::move(st), files);
+    _write->sendFiles(conv, std::move(text), threadTs, false, std::move(files), std::move(done));
+}
+
+void SlackBackend::sendFilesBroadcast(
+    ConvRef conv, std::string text, Ts threadTs, std::vector<std::string> files, Done done
+) {
+    _write->sendFiles(conv, std::move(text), threadTs, true, std::move(files), std::move(done));
 }
 
 bool SlackBackend::retryFailedMessage(ConvRef conv, Ts local) {
@@ -1390,7 +1496,9 @@ bool SlackBackend::retryFailedMessage(ConvRef conv, Ts local) {
     // The standard send path creates the replacement before this record is
     // removed. Uncertain deliveries cannot be retried automatically.
     const size_t before = _write->sends.size();
-    if (!paths.empty())
+    if (!paths.empty() && broadcast)
+        sendFilesBroadcast(conv, text, thread, std::move(paths), nullptr);
+    else if (!paths.empty())
         sendWithFiles(conv, text, thread, std::move(paths), nullptr);
     else if (!blocks.empty())
         sendBlocks(conv, text, blocks, thread, broadcast, nullptr);
@@ -2480,7 +2588,7 @@ void SlackBackend::loadConversationFiles(ConvRef conv, int page, prim::Fn<void(F
                 for (json::Value f : doc.root()["files"])
                     out.files.push_back(mapjson::toSharedFile(f, _store));
                 // Newest first: the pages are, the files within one not always.
-                std::stable_sort(
+                prim::sort(
                     out.files.begin(),
                     out.files.end(),
                     [](const model::SharedFile &a, const model::SharedFile &b) {

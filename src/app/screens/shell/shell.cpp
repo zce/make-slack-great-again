@@ -67,6 +67,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -176,9 +177,14 @@ public:
     }
     bool showsBitmap(const gfx::Bitmap *b) const override { return bitmap.get() == b; }
     void paint(gfx::Painter &p) override {
-        if (!lifted)
-            paintBubble(p, bounds(), hovered() && !pressed());
+        if (lifted)
+            return;
+        // The focus ring goes around the bubble, clear of the active one's
+        // own ring, and under the attention dot.
+        paintFocusRing(*this, p, {-4, -4, kSize + 8, kSize + 8}, kRadius + 4, C::SidebarText);
+        paintBubble(p, bounds(), hovered() && !pressed());
     }
+    void paintOver(gfx::Painter &) override {} // the ring: see paint()
     // The bubble in `r` (local to whoever paints it: this tile, or the rail
     // while it is lifted).
     void paintBubble(gfx::Painter &p, RectF r, bool hover) {
@@ -751,12 +757,12 @@ public:
             composer->edit().focus();
         };
         composer->pageTarget = &panel->list().list();
-        // "Also send to channel": one reply's worth; an edit or attachments
-        // untick it until they are gone.
+        // "Also send to channel": one reply's worth; an edit unticks it
+        // until it is done.
         composer->broadcastWanted      = [this] { return panel->broadcastWanted(); };
         composer->onSent               = [this] { panel->setBroadcastWanted(false); };
         composer->onCompositionChanged = [this] {
-            panel->setBroadcastBlocked(composer->editing() || !composer->attachments().empty());
+            panel->setBroadcastBlocked(composer->editing());
         };
 #else
         auto *head = add<View>();
@@ -5343,7 +5349,7 @@ void Shell::storeVisited() {
     for (const auto &[id, at] : _sidebar->visited())
         if (at >= horizon)
             _settings.visitedAt.emplace_back(id, at);
-    std::sort(_settings.visitedAt.begin(), _settings.visitedAt.end()); // a stable file
+    prim::sort(_settings.visitedAt.begin(), _settings.visitedAt.end()); // a stable file
 }
 
 void Shell::loadSorts() {

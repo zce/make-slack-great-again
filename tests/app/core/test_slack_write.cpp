@@ -241,6 +241,189 @@ TEST("slack write: a reconciled broadcast keeps its broadcast identity") {
     CHECK(timeline[0]->ts == m->ts && timeline[0]->isBroadcast());
 }
 
+
+TEST("slack write: a rejected broadcast remains a single failed copy for explicit retry") {
+    if (!haveServer())
+        return;
+    Env e;
+    script("chat.postMessage", R"([{"ok":false,"error":"restricted_action"}])");
+    Result r;
+    e.be->sendBroadcast(e.general, "also here", e.old, r.cb());
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    REQUIRE(pumpUntil([&] { return r.called; }));
+    CHECK(!r.ok);
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    const model::Message *failed = e.last(e.general);
+    REQUIRE(failed != nullptr);
+    CHECK(failed->delivery == model::DeliveryState::Failed);
+    CHECK(failed->isBroadcast() && failed->threadTs == e.old);
+    const Ts failedTs = failed->ts;
+    auto timeline = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline.front()->ts == failedTs);
+    CHECK(e.be->retryFailedMessage(e.general, failedTs));
+    REQUIRE(pumpUntil([&] {
+        const model::Message *x = e.last(e.general);
+        return !e.store.findMessage(e.general, failedTs) && Log().count("chat.postMessage") == 2 &&
+               x && !x->pending && x->ts != failedTs;
+    }));
+    const model::Message *m = e.last(e.general);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending && m->isBroadcast() && m->threadTs == e.old);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 1);
+    timeline = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline.front()->ts == m->ts);
+}
+
+TEST("slack write: a broadcast reply with files — a session shares them once, to both") {
+    if (!haveServer())
+        return;
+    Env               e;
+    const std::string path = file::join(base::env("HOME"), "both.txt");
+    REQUIRE(file::writeAtomic(path, "both"));
+    Result r;
+    e.be->sendFilesBroadcast(e.general, "see *this*", e.old, {path}, r.cb());
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending && p->files().size() == 1);
+    CHECK(p->isBroadcast() && p->threadTs == e.old);
+    const Ts local = p->ts;
+    const auto pendingTimeline = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(pendingTimeline.size() == 1);
+    CHECK(pendingTimeline.front()->ts == local && pendingTimeline.front()->pending);
+    REQUIRE(pumpUntil([&] { return !e.store.findMessage(e.general, local); }));
+    CHECK(r.ok);
+    Log         log;
+    json::Value done = log.get("files.completeUploadExternal")["form"];
+    CHECK(!done.has("channel_id") && !done.has("thread_ts") && !done.has("initial_comment"));
+    REQUIRE(log.count("files.share") == 1);
+    json::Value share = log.get("files.share")["form"];
+    CHECK_STR(share["files"].str(), "F0001");
+    CHECK_STR(share["channel"].str(), "C1");
+    CHECK(share["thread_ts"].str() == model::formatTs(e.old));
+    CHECK_STR(share["broadcast"].str(), "true");
+    CHECK(share["blocks"].str().find(R"("bold":true)") != std::string_view::npos);
+    CHECK(log.count("chat.postMessage") == 0);
+    CHECK(log.count("chat.update") == 0);
+    const model::Message *m = e.last(e.general);
+    REQUIRE(m && !m->pending && m->extra);
+    CHECK(m->isBroadcast() && m->threadTs == e.old);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 1);
+    const auto timeline = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline.front()->ts == m->ts && !timeline.front()->pending);
+    // A lost answer is recovered from history and never asked again.
+    script("files.share", R"([{"__partial": true, "__deliver": true}])");
+    Result lost;
+    e.be->sendFilesBroadcast(e.general, "again", e.old, {path}, lost.cb());
+    REQUIRE(pumpUntil([&] { return lost.called; }, 5000));
+    CHECK(lost.ok);
+    pumpFor(300);
+    CHECK(Log().count("files.share") == 2);
+    CHECK(e.store.conversation(e.general).messages.size() == 3);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 2);
+    const auto both = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(both.size() == 2);
+}
+
+TEST("slack write: a broadcast reply with files — an app shares in the thread, then broadcasts it") {
+    if (!haveServer())
+        return;
+    Env               e(true);
+    const std::string path = file::join(base::env("HOME"), "both.txt");
+    REQUIRE(file::writeAtomic(path, "both"));
+    std::vector<std::string> errors;
+    e.be->onError = [&](const std::string &msg) { errors.push_back(msg); };
+    script("chat.update", R"([{"ok": true}, {"ok": false, "error": "cant_update_message"}])");
+    e.be->sendFilesBroadcast(e.general, "look", e.old, {path}, nullptr);
+    REQUIRE(pumpUntil([&] { return Log().count("chat.update") == 1; }, 5000));
+    pumpFor(100);
+    Log log;
+    CHECK(log.count("files.share") == 0);
+    CHECK(log.count("files.completeUploadExternal") == 1);
+    json::Value done = log.get("files.completeUploadExternal")["form"];
+    CHECK(done["thread_ts"].str() == model::formatTs(e.old));
+    const model::Message *m = e.last(e.general);
+    REQUIRE(m && !m->pending && m->extra);
+    CHECK(m->isBroadcast() && m->threadTs == e.old);
+    json::Value up = log.get("chat.update")["form"];
+    CHECK(up["ts"].str() == model::formatTs(m->ts));
+    CHECK(!up.has("text")); // no content change may ride a broadcast
+    CHECK_STR(up["reply_broadcast"].str(), "true");
+    CHECK(errors.empty());
+    // Refused: the reply stays in its thread only, and the banner says so.
+    e.be->sendFilesBroadcast(e.general, "more", e.old, {path}, nullptr);
+    REQUIRE(pumpUntil([&] { return !errors.empty(); }, 5000));
+    CHECK(errors.size() == 1);
+    pumpFor(50);
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    const auto *replies = e.store.replies(e.general, e.old);
+    REQUIRE(replies && replies->size() == 1);
+    CHECK_STR(replies->front().text, "more");
+    CHECK(replies->front().subtype().empty());
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 2);
+    const auto timeline = e.store.threadTimeline(e.general, e.old);
+    REQUIRE(timeline.size() == 2);
+    CHECK_STR(timeline.back()->text, "more");
+    // Slack wants the text after all: once more, with it.
+    script("chat.update", R"([{"ok": false, "error": "no_text"}, {"ok": true}])");
+    e.be->sendFilesBroadcast(e.general, "third", e.old, {path}, nullptr);
+    REQUIRE(pumpUntil([&] { return Log().count("chat.update") == 4; }, 5000));
+    pumpFor(50);
+    CHECK_STR(Log().get("chat.update", 3)["form"]["text"].str(), "third");
+    CHECK(errors.size() == 1);
+    CHECK(e.store.conversation(e.general).messages.size() == 3);
+    // Deleted before Slack answered: gone, and no banner about the channel.
+    script("chat.update", R"([{"ok": false, "error": "message_not_found"}])");
+    e.be->sendFilesBroadcast(e.general, "fourth", e.old, {path}, nullptr);
+    REQUIRE(pumpUntil([&] {
+        const model::Message *x = e.last(e.general);
+        return x && x->text == "fourth" && !x->pending;
+    }, 5000));
+    e.be->remove(e.general, e.last(e.general)->ts);
+    REQUIRE(pumpUntil([&] { return Log().count("chat.update") == 5; }, 5000));
+    pumpFor(100);
+    CHECK(errors.size() == 1);
+    CHECK(e.store.conversation(e.general).messages.size() == 3);
+}
+
+TEST("slack write: a refused delete puts a broadcast reply back where it was") {
+    if (!haveServer())
+        return;
+    Env    e;
+    Result r;
+    e.be->sendBroadcast(e.general, "both", e.old, r.cb());
+    REQUIRE(pumpUntil([&] { return r.called; }));
+    const Ts ts = e.last(e.general)->ts;
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, ts);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 0);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, ts) != nullptr; }));
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    CHECK(e.store.findMessage(e.general, ts)->isBroadcast());
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 1);
+    // Its thread not loaded: only the channel's copy was here.
+    const Ts                    root = ts - 5;
+    const Ts                    ts2  = ts + 1;
+    std::vector<model::Message> page;
+    model::Message              copy;
+    copy.ts                 = ts2;
+    copy.threadTs           = root;
+    copy.user               = e.me;
+    copy.text               = "older";
+    copy.extras().subtype   = "thread_broadcast";
+    page.push_back(std::move(copy));
+    e.store.addPage(e.general, std::move(page));
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, ts2);
+    CHECK(!e.store.findMessage(e.general, ts2));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, ts2) != nullptr; }));
+    CHECK(e.store.replies(e.general, root) == nullptr);
+    const model::Message *back = e.store.findMessage(e.general, ts2);
+    REQUIRE(back != nullptr);
+    CHECK(back->isBroadcast() && back->threadTs == root);
+}
+
 TEST("slack write: replying in a thread follows it") {
     if (!haveServer())
         return;

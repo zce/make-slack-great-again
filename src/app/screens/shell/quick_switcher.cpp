@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <optional>
 #include <utility>
+#include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -143,7 +145,7 @@ std::vector<ConvRef> quickSwitchOrder(
              utf8::foldCase(store.displayName(c))}
         );
     }
-    std::sort(list.begin(), list.end(), [](const Entry &a, const Entry &b) {
+    prim::sort(list.begin(), list.end(), [](const Entry &a, const Entry &b) {
         if (a.activity != b.activity)
             return a.activity > b.activity; // most recent first
         return a.key < b.key;
@@ -197,7 +199,7 @@ QuickSwitcher::Scored scoreAll(
 
 // Best first; equal scores keep `order`.
 std::vector<ConvRef> ranked(QuickSwitcher::Scored scored) {
-    std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
+    prim::sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
         return a.first > b.first;
     });
     std::vector<ConvRef> out;
