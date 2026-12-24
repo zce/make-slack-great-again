@@ -132,12 +132,12 @@ struct Accounts::Running {
 #ifdef MSGA_MULTIBACKEND
     mattermost::Backend *mattermost = nullptr; // backend, a Mattermost team
 #endif
-    plat::TimerId                   retryTimer     = 0;
-    net::RequestId                  iconReq        = 0;
-    model::ConvRef                  lastOpen       = model::kNoConv; // shown when it was left
-    bool                            live           = false;          // connected once
-    bool                            connectionLost = false;
-    bool                            needsSignIn    = false; // signed out: the cache only
+    plat::TimerId   retryTimer     = 0;
+    net::RequestId  iconReq        = 0;
+    model::ConvRef  lastOpen       = model::kNoConv; // shown when it was left
+    bool            live           = false;          // connected once
+    bool            connectionLost = false;
+    bool            needsSignIn    = false; // signed out: the cache only
 };
 
 Accounts::Accounts(
