@@ -2,6 +2,7 @@
 #include "app/cache/workspace_cache.h"
 #include "app/screens/messages/image_cache.h"
 #include "app/screens/messages/message_list.h"
+#include "base/file.h"
 #include "base/time.h"
 #include "screens/shell/accounts.h"
 #include "screens/shell/composer.h"
@@ -121,8 +122,16 @@ TEST("expired workspace: the cached channel and thread stay available and read-o
     CHECK(accounts.handleUrl("https://expired.slack.com/ssb/redirect"));
     REQUIRE(win.topPopup());
     static_cast<ui::Dialog *>(win.topPopup())->reject();
+    const std::string firstCache  = cache::WorkspaceCache::dirFor(app->platform(), first);
+    const std::string secondCache = cache::WorkspaceCache::dirFor(app->platform(), second);
     accounts.signOut(second);
+    for (int i = 0; i < 20; ++i)
+        app->pump(2);
+    CHECK_FALSE(file::exists(secondCache));
     accounts.signOut(first);
+    for (int i = 0; i < 20; ++i)
+        app->pump(2);
+    CHECK_FALSE(file::exists(firstCache));
 }
 
 TEST("expired workspace: a load cut short by the sign-out doesn't leave the chat loading") {
