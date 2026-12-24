@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include "prim/fn.h"
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;

@@ -962,6 +962,16 @@ TEST("store: a hidden thread stays hidden until a newer reply, mine too") {
     CHECK(f.s.hiddenThreadMarks().empty());
 }
 
+TEST("store: a saved message kept beside the history has its saved mark") {
+    Fixture f;
+    f.s.addPage(f.c, page({500, 600}, f.mira));
+    f.s.setSaved(f.c, 100, true, 0, 5); // before the message is loaded
+    f.s.setThreadRoot(f.c, msg(100, f.mira, "old"));
+    f.s.setThreadRoot(f.c, msg(200, f.mira, "not saved"));
+    CHECK(f.s.findMessage(f.c, 100)->saved);
+    CHECK_FALSE(f.s.findMessage(f.c, 200)->saved);
+}
+
 TEST("store: a broadcast reply is a channel row of its original thread") {
     Fixture f;
     f.s.addPage(f.c, page({100}, f.mira));
@@ -1741,6 +1751,61 @@ TEST("store: setSaved sets the flag, the reminder and the item with one Update")
     CHECK(f.s.reminderAt(f.c, 100) == 0);
     CHECK_FALSE(f.s.findSaved(f.c, 100));
     CHECK(r.log.size() == 2);
+}
+
+TEST("store: a broadcast reply is one logical message in the channel and thread view") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    Message b = msg(200, f.me, "both", 100);
+    b.extras().subtype = "thread_broadcast";
+    f.s.addMessage(f.c, std::move(b));
+    REQUIRE(f.s.conversation(f.c).messages.size() == 2);
+    auto *m = f.s.findMessage(f.c, 200);
+    REQUIRE(m != nullptr);
+    CHECK(m->isBroadcast() && m->threadTs == 100);
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 1);
+    CHECK((f.s.replies(f.c, 100) == nullptr || f.s.replies(f.c, 100)->empty()));
+    auto timeline = f.s.threadTimeline(f.c, 100);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline[0]->ts == 200);
+    // Changes on it reach both views; there is never a second stored copy.
+    Recorder r;
+    f.s.observe(f.c, r.fn());
+    CHECK(f.s.setReaction(f.c, 200, "tada", f.me, true));
+    CHECK(f.s.findMessage(f.c, 200)->reactions.size() == 1);
+    f.s.setSaved(f.c, 200, true);
+    CHECK(f.s.findMessage(f.c, 200)->saved);
+    CHECK(f.s.updateMessage(f.c, 200, [](Message &x) { x.text = "edited"; }));
+    timeline = f.s.threadTimeline(f.c, 100);
+    REQUIRE(timeline.size() == 1);
+    CHECK_STR(timeline[0]->text, "edited");
+    CHECK(f.s.removeMessage(f.c, 200));
+    CHECK(f.s.conversation(f.c).messages.size() == 1);
+    CHECK(f.s.threadTimeline(f.c, 100).empty());
+    CHECK(f.s.findMessage(f.c, 100)->replyCount == 0);
+}
+
+TEST("store: a history page's broadcast updates one canonical row and its thread view") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    std::vector<Message> polled;
+    Message b = msg(200, f.mira, "both", 100);
+    b.extras().subtype = "thread_broadcast";
+    polled.push_back(std::move(b));
+    f.s.addPage(f.c, std::move(polled));
+    CHECK(f.s.conversation(f.c).messages.size() == 2);
+    auto timeline = f.s.threadTimeline(f.c, 100);
+    REQUIRE(timeline.size() == 1);
+    CHECK_STR(timeline[0]->text, "both");
+    std::vector<Message> edited;
+    Message b2 = msg(200, f.mira, "both edited", 100);
+    b2.extras().subtype = "thread_broadcast";
+    edited.push_back(std::move(b2));
+    f.s.addPage(f.c, std::move(edited));
+    CHECK(f.s.conversation(f.c).messages.size() == 2);
+    timeline = f.s.threadTimeline(f.c, 100);
+    REQUIRE(timeline.size() == 1);
+    CHECK_STR(timeline[0]->text, "both edited");
 }
 
 TEST("store: trimHistory keeps the newest and every unread, drops quiet old threads") {

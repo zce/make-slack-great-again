@@ -11,6 +11,7 @@
 #include <charconv>
 #include <limits>
 #include <cstdio>
+#include "prim/sort.h"
 #include <utility>
 
 namespace model {
@@ -1322,6 +1323,7 @@ void Store::setThreadRoot(ConvRef ref, Message root) {
             return;
         *t->detachedRoot = std::move(root);
     } else {
+        root.saved      = findSaved(ref, ts) != nullptr;
         t->detachedRoot = std::make_unique<Message>(std::move(root));
     }
     // Only thread views should rebuild: the channel history has not changed.
@@ -1887,11 +1889,9 @@ void Store::setReminderFired(ConvRef c, Ts ts, bool fired) {
 }
 
 void Store::setScheduled(std::vector<ScheduledItem> items) {
-    std::stable_sort(
-        items.begin(), items.end(), [](const ScheduledItem &a, const ScheduledItem &b) {
-            return a.at < b.at;
-        }
-    );
+    prim::sort(items.begin(), items.end(), [](const ScheduledItem &a, const ScheduledItem &b) {
+        return a.at < b.at;
+    });
     const auto same = [](const ScheduledItem &a, const ScheduledItem &b) {
         return a.id == b.id && a.version == b.version && a.conv == b.conv && a.thread == b.thread &&
                a.threadKnown == b.threadKnown && a.at == b.at && a.text == b.text;
@@ -2166,7 +2166,7 @@ void Store::setMentionKeywords(
         for (std::string &w : v)
             w = std::string(str::trim(w));
         std::erase_if(v, [](const std::string &w) { return w.empty(); });
-        std::sort(v.begin(), v.end());
+        prim::sort(v.begin(), v.end());
         v.erase(std::unique(v.begin(), v.end()), v.end());
     };
     clean(anyCase);
@@ -2302,8 +2302,8 @@ void Store::sortCustomEmoji() const {
         if (value.compare(0, 6, "alias:") != 0)
             _emojiImages.push_back({name, value});
     }
-    std::sort(_emojiNames.begin(), _emojiNames.end());
-    std::sort(_emojiImages.begin(), _emojiImages.end(), [](const auto &a, const auto &b) {
+    prim::sort(_emojiNames.begin(), _emojiNames.end());
+    prim::sort(_emojiImages.begin(), _emojiImages.end(), [](const auto &a, const auto &b) {
         return a.name < b.name;
     });
 }

@@ -450,6 +450,8 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
         {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
          "user": "UMIRA", "text": "two", "subtype": "thread_broadcast"}]}
     ])");
+    // One saved before it was loaded.
+    e.store.setSaved(c, model::parseTs("1700000300.000000"), true, 0, 5);
     bool called = false, ok = false;
     e.be->loadThread(c, root, [&](bool o, const std::string &) {
         called = true;
@@ -460,8 +462,10 @@ TEST("slack read: a thread loads every replies page and refreshes its root") {
     REQUIRE(replies && replies->size() == 1);
     CHECK_STR((*replies)[0].text, "one");
     // A broadcast reply belongs to the thread and has its channel row too.
+    CHECK((*replies)[0].saved);
     const auto timeline = e.store.threadTimeline(c, root);
     REQUIRE(timeline.size() == 2);
+    CHECK_FALSE(timeline[1]->saved);
     CHECK_STR(timeline[1]->text, "two");
     CHECK(timeline[1]->threadTs == root && timeline[1]->isBroadcast());
     const auto &channel = e.store.conversation(c).messages;
@@ -591,6 +595,39 @@ TEST("slack read: the open chat's poll delivers new messages and deletions") {
     set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
               {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "old"}]}})");
     REQUIRE(pumpUntil([&] { return e.store.findMessage(c, hi) == nullptr; }, 3000));
+}
+
+TEST("slack read: a pending broadcast missing from the channel poll stays in both views") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(
+        R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000300.000000", "user": "UMIRA", "text": "newest"},
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "root"}]}})"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    model::Message m;
+    m.ts                       = model::parseTs("1700000200.000000");
+    m.threadTs                 = model::parseTs("1700000100.000000");
+    m.user                     = e.store.me;
+    m.text                     = "both";
+    m.pending                  = true;
+    m.delivery                 = model::DeliveryState::Sending;
+    m.extras().subtype         = "thread_broadcast";
+    const Ts ts   = m.ts;
+    const Ts root = m.threadTs;
+    e.store.addMessage(c, std::move(m));
+    REQUIRE(e.store.findMessage(c, ts) != nullptr);
+    e.be->setActiveConversation(c, 0);
+    pumpFor(300);
+    CHECK(e.store.findMessage(c, ts) != nullptr);
+    CHECK(e.store.findMessage(c, ts)->pending);
+    const auto timeline = e.store.threadTimeline(c, root);
+    REQUIRE(timeline.size() == 1);
+    CHECK(timeline.front()->ts == ts);
 }
 
 // The head page the open chat's poll gets, unchanged between polls.

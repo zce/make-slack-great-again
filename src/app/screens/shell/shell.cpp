@@ -67,6 +67,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "prim/sort.h"
 
 using namespace ui;
 using gfx::Icon;
@@ -176,9 +177,14 @@ public:
     }
     bool showsBitmap(const gfx::Bitmap *b) const override { return bitmap.get() == b; }
     void paint(gfx::Painter &p) override {
-        if (!lifted)
-            paintBubble(p, bounds(), hovered() && !pressed());
+        if (lifted)
+            return;
+        // The focus ring goes around the bubble, clear of the active one's
+        // own ring, and under the attention dot.
+        paintFocusRing(*this, p, {-4, -4, kSize + 8, kSize + 8}, kRadius + 4, C::SidebarText);
+        paintBubble(p, bounds(), hovered() && !pressed());
     }
+    void paintOver(gfx::Painter &) override {} // the ring: see paint()
     // The bubble in `r` (local to whoever paints it: this tile, or the rail
     // while it is lifted).
     void paintBubble(gfx::Painter &p, RectF r, bool hover) {
@@ -751,12 +757,12 @@ public:
             composer->edit().focus();
         };
         composer->pageTarget = &panel->list().list();
-        // "Also send to channel": one reply's worth; an edit or attachments
-        // untick it until they are gone.
+        // "Also send to channel": one reply's worth; an edit unticks it
+        // until it is done.
         composer->broadcastWanted      = [this] { return panel->broadcastWanted(); };
         composer->onSent               = [this] { panel->setBroadcastWanted(false); };
         composer->onCompositionChanged = [this] {
-            panel->setBroadcastBlocked(composer->editing() || !composer->attachments().empty());
+            panel->setBroadcastBlocked(composer->editing());
         };
 #else
         auto *head = add<View>();
@@ -1796,8 +1802,10 @@ void Shell::rebuildMessageViews() {
 #else
     static_cast<MessageStandIn *>(_messages)->setTarget(_current, 0);
 #endif
-    if (threadOpen())
+    if (threadOpen()) {
         _thread->show(_thread->conv, _thread->root, 0);
+        applyThreadAccess();
+    }
 }
 
 // The text's scale as ui::font applies it (the OS's and the app's own).
@@ -1961,6 +1969,18 @@ void Shell::buildMain(View *parent, bool flushEdges) {
     }
     _errorBar->setVisible(false);
     _errorBanner->setVisible(false);
+    _reconnectBar = _mainPane->add<View>();
+    _reconnectBar->style().row().padding(12, 6).spacing(8).items(Align::Center).noShrink();
+    _reconnectBar->setBackground(C::FormError);
+    _reconnectBar
+        ->add<Label>(
+            tr("Slack sign-in expired. Showing cached messages."), Font::Control, C::FormBg
+        )
+        ->style()
+        .flex(1);
+    _reconnectBar->add<Button>(tr("Reconnect"), Button::Kind::Secondary, Button::Form::Small)
+        ->onClick = [this] { onReconnectWorkspace(); };
+    _reconnectBar->setVisible(false);
     // The parallel-usage banner: right under it, the same danger bar with
     // light text, a "How to solve this?" link to the setup docs and a close
     // button (xl/xs/sm/xs margins, md spacing); hidden until raised.
@@ -2100,7 +2120,19 @@ void Shell::setSignedIn(bool on) {
     _mainPane->setVisible(on);
     _signedOut->setVisible(!on);
     // A workspace opening with nothing loaded yet: the waiting state.
-    setWaiting(on && _ctx.store().conversationCount() == 0);
+    setWaiting(on && !_workspaceNeedsSignIn && _ctx.store().conversationCount() == 0);
+}
+
+void Shell::setWorkspaceNeedsSignIn(bool on) {
+    if (on == _workspaceNeedsSignIn)
+        return;
+    _workspaceNeedsSignIn = on;
+    _reconnectBar->setVisible(on);
+    if (on)
+        setWaiting(false);
+    updateRailVisible();
+    applyComposerAccess();
+    applyThreadAccess();
 }
 
 void Shell::setConnectionNotice(ConnectionNotice state) {
@@ -2316,6 +2348,28 @@ void Shell::workspaceChanged() {
     loadCollapsed();
 }
 
+// An expired workspace can be read from its cache, but not posted to; both
+// composers show the reason and stay disabled until the workspace signs in
+// again or another workspace is opened.
+void Shell::applyComposerAccess() {
+    if (_current == kNoConv || _current >= _ctx.store().conversationCount())
+        return;
+    const std::string reason =
+        _workspaceNeedsSignIn ? tr("Reconnect to send messages") : std::string();
+    if (reason == _composerLock && !reason.empty())
+        return;
+    _composerLock = reason;
+    _composer->setLockReason(reason);
+}
+
+void Shell::applyThreadAccess() {
+    if (!_thread || !_thread->composer)
+        return;
+    _thread->composer->setLockReason(
+        _workspaceNeedsSignIn ? tr("Reconnect to send messages") : std::string()
+    );
+}
+
 void Shell::open(ConvRef conv) {
     if (!_signedIn || conv == kNoConv || conv >= _ctx.store().conversationCount())
         return;
@@ -2336,6 +2390,8 @@ void Shell::open(ConvRef conv) {
     updateHuddleBanner();
     _composer->setTarget(conv, 0);
     _composer->setEnabled(conv != model::kNoConv); // disabled until one is open
+    _composerLock.clear();
+    applyComposerAccess();
     _typing->setTarget(conv, 0);
     _sidebar->select(conv);
     showCanvas(false);
@@ -2383,6 +2439,7 @@ void Shell::leaveWorkspace() {
         _pendingNav = {}; // a manual switch cancels a jump
     _composer->setTarget(kNoConv, 0);
     _composer->setEnabled(false);
+    _composerLock.clear();
     _typing->setTarget(kNoConv, 0);
     _sidebar->select(kNoConv);
     showCanvas(false);
@@ -2627,15 +2684,22 @@ bool typesText(const Event &e) {
            (k >= K::Kp0 && k <= K::KpAdd);
 }
 
+// Paste, plain or not, as TextEdit takes it.
+bool pastes(const Event &e) {
+    return e.key == plat::Key::V &&
+           (e.mods & ui::kModMask & ~uint32_t(plat::ModShift)) == plat::primaryMod();
+}
+
 } // namespace
 
 // The message list takes the focus on a click (its keys scroll it), and so
-// does nothing with typing. A character typed there goes to the composer
-// below it instead, which takes the focus and the key with it: after a click
-// on a message (or on the list to bring the window back after dropping a
-// file on it) typing just goes on.
+// does nothing with typing. A character typed there, or a paste, goes to the
+// composer below it instead, which takes the focus and the key with it: after
+// a click on a message (or on the list to bring the window back after dropping
+// a file on it) typing just goes on.
 void Shell::typeIntoComposer(const Event &e) {
-    if (e.type != EventType::KeyDown || !typesText(e) || topDialog() || settingsOverWindow())
+    if (e.type != EventType::KeyDown || !(typesText(e) || pastes(e)) || topDialog() ||
+        settingsOverWindow())
         return;
     View *f = _win.focusView();
     if (!f || f->role() == Role::TextInput)
@@ -2684,6 +2748,7 @@ void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
         open(conv);
     _ctx.releaseUnread(conv, root); // opened again (see open)
     _thread->show(conv, root, jumpTarget); // stashes the previous thread's draft
+    applyThreadAccess();
 #ifdef MSGA_HAVE_MESSAGES
     // Its reply bar in the list says "Close thread".
     static_cast<screens::MessageList *>(_messages)->setOpenThreadRoot(root);
@@ -2712,6 +2777,7 @@ void Shell::closeThread() {
     static_cast<ThreadBody *>(_thread->parent())->setFull(false);
     _thread->setReading(false);
     _thread->setVisible(false);
+    updateReading();
 #ifdef MSGA_HAVE_MESSAGES
     static_cast<screens::MessageList *>(_messages)->setOpenThreadRoot(0);
 #endif
@@ -3910,7 +3976,8 @@ bool Shell::reading() const {
 }
 
 // In the background the open chat
-// accrues unreads and notifies; back in front it is marked read.
+// accrues unreads and notifies; back in front it is marked read. The thread
+// panel the same, and a closed one (it keeps its thread) reads nothing.
 void Shell::updateReading() {
 #ifdef MSGA_HAVE_MESSAGES
     const bool on = reading();
@@ -4441,7 +4508,7 @@ void Shell::updateRailVisible() {
         _workspaceSwitch->setVisible(true);
     _rail->setVisible(false);
 #else
-    const bool show = _settings.showRail || !_signedIn || _waiting;
+    const bool show = _settings.showRail || !_signedIn || _waiting || _workspaceNeedsSignIn;
     if (_sidebar) {
         SidebarFooter &footer = _sidebar->footer();
         View *destination = show ? _rail : static_cast<View *>(_sidebar);
@@ -5282,7 +5349,7 @@ void Shell::storeVisited() {
     for (const auto &[id, at] : _sidebar->visited())
         if (at >= horizon)
             _settings.visitedAt.emplace_back(id, at);
-    std::sort(_settings.visitedAt.begin(), _settings.visitedAt.end()); // a stable file
+    prim::sort(_settings.visitedAt.begin(), _settings.visitedAt.end()); // a stable file
 }
 
 void Shell::loadSorts() {

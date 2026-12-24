@@ -113,6 +113,13 @@ public:
         Done                     done
     ) override;
     bool retryFailedMessage(model::ConvRef conv, model::Ts local) override;
+    void sendFilesBroadcast(
+        model::ConvRef           conv,
+        std::string              text,
+        model::Ts                threadTs,
+        std::vector<std::string> files,
+        Done                     done
+    ) override;
     void edit(model::ConvRef conv, model::Ts ts, std::string text) override;
     void remove(model::ConvRef conv, model::Ts ts) override;
     // A send's upload (its background job) stops as undo send does.
@@ -191,6 +198,9 @@ public:
     void markThreadUnread(model::ConvRef conv, model::Ts root, model::Ts ts) override;
     void loadBookmarks(model::ConvRef conv, BookmarksDone done) override;
     void loadFile(const std::string &id, FileDone done) override;
+    void findFileMessage(
+        model::ConvRef conv, const std::string &id, prim::Fn<void(model::Ts, model::Ts)> done
+    ) override;
     void
     loadConversationFiles(model::ConvRef conv, int page, prim::Fn<void(FilesPage)> done) override;
     void loadChannelCanvas(model::ConvRef conv, prim::Fn<void(std::string)> done) override;

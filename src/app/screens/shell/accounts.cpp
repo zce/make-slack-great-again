@@ -25,9 +25,12 @@
 #include "screens/shell/shell.h"
 #include "screens/shell/shell_dialogs.h"
 #include "screens/shell/signin_dialogs.h"
+#include "screens/shell/slack_deep_link.h"
+#include "ui/controls.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <utility>
 #include "prim/fn.h"
 
 namespace shell {
@@ -75,24 +78,6 @@ std::string iconCachePath(plat::App &app, const std::string &url) {
     );
 }
 
-// Destroyed on the next loop turn: these are often dropped from inside one
-// of their own callbacks. `held` keeps them until then, and Accounts' own end
-// drops it (before the client these backends hold a reference to goes).
-template <class T>
-void releaseLater(
-    plat::App                                                 &app,
-    std::unique_ptr<T>                                        &p,
-    const std::shared_ptr<std::vector<std::shared_ptr<void>>> &held
-) {
-    if (!p)
-        return;
-    held->emplace_back(std::shared_ptr<T>(std::move(p)));
-    app.post([keep = std::weak_ptr<std::vector<std::shared_ptr<void>>>(held)] {
-        if (auto v = keep.lock())
-            v->clear();
-    });
-}
-
 // Legacy Claude and unknown records may still exist in the workspace store.
 // Never activate them or let them hide a workspace this build can run.
 std::string selectedWorkspace(const auth::WorkspaceStore &store) {
@@ -104,6 +89,38 @@ std::string selectedWorkspace(const auth::WorkspaceStore &store) {
     return {};
 }
 
+// A signed-out workspace: its Store and cached messages, no requests.
+class CachedWorkspaceBackend final : public model::NullBackend {
+public:
+    CachedWorkspaceBackend(plat::App &app, model::Store &store, const std::string &key)
+        : NullBackend(store), _cache(app, store, cache::WorkspaceCache::dirFor(app, key)) {}
+
+    // Nothing tells who is online now, and a status can't be set.
+    Capabilities capabilities() const override {
+        Capabilities c;
+        c.presence = c.selfStatus = false;
+        return c;
+    }
+
+    void setActiveConversation(model::ConvRef conv, model::Ts) override {
+        _cache.loadMessages(conv);
+    }
+
+    void loadHistory(model::ConvRef conv, model::Ts, Done done) override {
+        _store.updateConversation(conv, [](model::Conversation &c) { c.hasMoreBefore = false; });
+        if (done)
+            done(true, {});
+    }
+
+    void loadThread(model::ConvRef, model::Ts, Done done) override {
+        if (done)
+            done(true, {});
+    }
+
+private:
+    cache::WorkspaceCache _cache;
+};
+
 } // namespace
 
 struct Accounts::Running {
@@ -111,15 +128,16 @@ struct Accounts::Running {
     std::string                     key;
     model::Store                    store; // before backend: it outlives it
     std::unique_ptr<model::Backend> backend;
-    slack::SlackBackend            *slack      = nullptr; // backend, a Slack workspace
+    slack::SlackBackend            *slack = nullptr; // backend, a Slack workspace
 #ifdef MSGA_MULTIBACKEND
     mattermost::Backend *mattermost = nullptr; // backend, a Mattermost team
 #endif
-    plat::TimerId                   retryTimer = 0;
-    net::RequestId                  iconReq    = 0;
-    model::ConvRef                  lastOpen   = model::kNoConv; // shown when it was left
-    bool                            live       = false;          // connected once
+    plat::TimerId                   retryTimer     = 0;
+    net::RequestId                  iconReq        = 0;
+    model::ConvRef                  lastOpen       = model::kNoConv; // shown when it was left
+    bool                            live           = false;          // connected once
     bool                            connectionLost = false;
+    bool                            needsSignIn    = false; // signed out: the cache only
 };
 
 Accounts::Accounts(
@@ -138,7 +156,20 @@ Accounts::Accounts(
     imageAuth();
 }
 
+template <class T>
+void Accounts::releaseLater(std::unique_ptr<T> &p) {
+    if (!p)
+        return;
+    _dying->push_back(std::shared_ptr<T>(std::move(p)));
+    _ctx.app.platform().post([weak = std::weak_ptr(_dying)] {
+        if (const auto dying = weak.lock())
+            std::exchange(*dying, {}).clear(); // moved out first: one's end may add another
+    });
+}
+
 Accounts::~Accounts() {
+    if (_signinPrompt)
+        _win.closePopup(_signinPrompt);
     if (auto sock = _socketMode.lock())
         sock->onConnectionChanged = nullptr;
     plat::App &pa = _ctx.app.platform();
@@ -160,7 +191,7 @@ Accounts::~Accounts() {
     if (_migration && _migration->req)
         _client.cancel(_migration->req);
     _running.clear();
-    _dying->clear(); // before the client these deferred backends hold
+    std::exchange(*_dying, {}).clear();
 }
 
 void Accounts::start() {
@@ -315,7 +346,7 @@ void Accounts::addSessionWorkspaces(std::vector<slack::Credentials> creds) {
                 _store.save(std::move(rec));
                 restart(key);
             }
-            releaseLater(_ctx.app.platform(), _remint, _dying);
+            releaseLater(_remint);
             activate(first);
         }
     );
@@ -325,10 +356,10 @@ void Accounts::loginWithAppKeys() {
     const slack::AppConfig cfg = slack::appConfig(
         _settings.slackClientId, _settings.slackClientSecret, _settings.slackAppToken
     );
-    releaseLater(_ctx.app.platform(), _oauth, _dying);
+            releaseLater(_oauth);
     _oauth = std::make_unique<slack::OAuthFlow>(_ctx.app.platform(), _client, cfg);
     _oauth->start([this](slack::Credentials c, std::string error) {
-        releaseLater(_ctx.app.platform(), _oauth, _dying);
+        releaseLater(_oauth);
         if (!error.empty()) {
             // A user's cancel is not an error.
             if (error != "cancelled")
@@ -383,10 +414,67 @@ void Accounts::updateConnectionNotice() {
 }
 
 bool Accounts::handleUrl(std::string_view url) {
-    // The OAuth redirect (msga://oauth/callback?code=…): the flow in progress
-    // answers it. The other msga:// URLs (MSGA's own spelling of Slack links)
-    // are the shell's: Shell::openSlackLink.
-    return _oauth && _oauth->handleCallback(url);
+    if (_oauth && _oauth->handleCallback(url))
+        return true;
+    const std::string host = slackSigninWorkspace(url);
+    if (host.empty())
+        return false;
+
+    if (_signinPrompt) {
+        if (host == _signinHost)
+            return true;
+        _win.closePopup(_signinPrompt); // it names another workspace
+    }
+    _signinHost = host;
+    resolveSignin();
+    return true;
+}
+
+void Accounts::resolveSignin() {
+    if (_signinHost.empty())
+        return;
+    bool connecting = false;
+    for (const auto &rec : _store.all()) {
+        if (rec.service != slack::kService)
+            continue;
+        const std::string key = rec.key();
+        const Running    *r   = find(key);
+        // Signed out, or neither running nor about to: its credentials are
+        // dead, sign in again.
+        if (r ? r->needsSignIn : std::find(_pending.begin(), _pending.end(), key) == _pending.end())
+            continue;
+        // The server's own once auth.test has answered, what sign-in stored until then.
+        const std::string url = r && !r->store.workspaceUrl.empty()
+                                    ? r->store.workspaceUrl
+                                    : slack::fromRecord(rec).workspaceUrl;
+        net::Url          workspace;
+        if (workspace.parse(url) && workspace.host == _signinHost) {
+            _signinHost.clear();
+            _win.closePopup(_signinPrompt); // signed in while it was up
+            switchTo(key);
+            return;
+        }
+        // An OAuth workspace's record has no address: only the server's.
+        connecting = connecting || (url.empty() && !(r && r->live));
+    }
+    if (connecting || _signinPrompt)
+        return; // asked again as each one connects or goes away
+    // A browser sign-in can be cancelled or belong to another workspace.
+    // Keep the active workspace until Slack completes our own OAuth flow. One
+    // already under way may have been abandoned in the browser: offer a new one.
+    auto d = ui::Dialog::confirm(
+        tr("Sign in to Slack"),
+        i18n::arg(tr("Choose %1 when Slack asks which workspace to authorize."), _signinHost),
+        tr("Continue to Slack"),
+        ui::Button::Kind::Primary,
+        ui::themed(ui::C::FormText)
+    );
+    d->onAccepted = [this] { loginWithAppKeys(); };
+    d->onClosed   = [this] {
+        _signinPrompt = nullptr;
+        _signinHost.clear();
+    };
+    _signinPrompt = _win.showPopup(std::move(d));
 }
 
 Accounts::Running *Accounts::find(const std::string &key) const {
@@ -560,12 +648,11 @@ void Accounts::drop(Running *r, bool keepCache) {
     if (r == _active)
         showSignedOut(); // the screens let go of it first
     shutdown(*r, keepCache);
-    plat::App &pa = _ctx.app.platform();
     for (auto it = _running.begin(); it != _running.end(); ++it)
         if (it->get() == r) {
             std::unique_ptr<Running> dying = std::move(*it);
             _running.erase(it);
-            releaseLater(pa, dying, _dying); // often from inside one of its own callbacks
+            releaseLater(dying);
             return;
         }
 }
@@ -622,6 +709,7 @@ void Accounts::activate(const std::string &key) {
     _ctx.store.setTarget(r->store);
     _activeKey = key;
     refreshRail();
+    _shell.setWorkspaceNeedsSignIn(r->needsSignIn);
     _shell.setSignedIn(true);
     updateConnectionNotice();
     _shell.setLive(r->live);
@@ -683,6 +771,7 @@ void Accounts::connect(uint64_t serial) {
                 if (first && _shell.current() == model::kNoConv)
                     restoreLast(*r);
             }
+            resolveSignin();
             return;
         }
         if (slack::SlackBackend::authError(error)) {
@@ -705,16 +794,40 @@ void Accounts::connect(uint64_t serial) {
     });
 }
 
-// The credentials are dead (signed out by the server): the record
-// stays (signing in again replaces it), the workspace stops; the open one
-// shows the signed-out page, the others keep running.
+// The credentials are dead (signed out by the server): the record stays
+// (signing in again replaces it), and so does a Slack workspace, read-only
+// from its cache.
 void Accounts::authLost(uint64_t serial, const std::string &error) {
     Running *r = bySerial(serial);
     if (!r)
         return;
     LOG_WARN("accounts", "%s: signed out (%s)", r->key.c_str(), error.c_str());
     _shell.notifySessionExpired(r->store.workspaceName);
-    drop(r, true);
+    if (!r->slack) {
+        drop(r, true);
+        resolveSignin();
+        return;
+    }
+    // The open one leaves the screens and comes back on its cache: they wait
+    // for answers of the old backend that never come now.
+    const bool open = r == _active;
+    if (open)
+        showSignedOut();
+    if (r->lastOpen == model::kNoConv)
+        r->lastOpen = r->slack->lastConversation();
+    shutdown(*r, true);
+    releaseLater(r->backend);
+    r->slack       = nullptr;
+    r->retryTimer  = 0;
+    r->iconReq     = 0;
+    r->serial      = ++_serial; // ignore callbacks from the retired backend
+    r->live        = false;
+    r->needsSignIn = true;
+    r->backend = std::make_unique<CachedWorkspaceBackend>(_ctx.app.platform(), r->store, r->key);
+    imageAuth();
+    if (open)
+        activate(r->key);
+    resolveSignin();
 }
 
 void Accounts::fetchIcon(Running &r) {
@@ -797,6 +910,7 @@ void Accounts::showSignedOut() {
     _active = nullptr;
     _activeKey.clear();
     refreshRail();
+    _shell.setWorkspaceNeedsSignIn(false);
     _shell.setSignedIn(false);
 }
 
@@ -858,7 +972,7 @@ void Accounts::migrateNext() {
             m.cookie,
             std::move(m.resolved),
             [this](std::vector<slack::Credentials> valid, std::string error) {
-                releaseLater(_ctx.app.platform(), _remint, _dying);
+                releaseLater(_remint);
                 migrateDone(std::move(valid), error);
             }
         );
@@ -996,6 +1110,7 @@ void Accounts::signOut(const std::string &key) {
     } else {
         refreshRail();
     }
+    resolveSignin();
 }
 
 void Accounts::signOut() {

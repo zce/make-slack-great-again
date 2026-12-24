@@ -272,6 +272,8 @@ def post_message(form):
         msg['thread_ts'] = form['thread_ts']
     if form.get('client_msg_id'):
         msg['client_msg_id'] = form['client_msg_id']
+    if form.get('reply_broadcast') == 'true':
+        msg['subtype'] = 'thread_broadcast'
     if form.get('metadata'):
         msg['metadata'] = json.loads(form['metadata'])
     state['history'].setdefault(ch, []).append(msg)
@@ -289,7 +291,8 @@ def history(form, replies):
         root = form.get('ts', '')
         msgs = [m for m in msgs if m['ts'] == root or m.get('thread_ts') == root]
     else:
-        msgs = [m for m in msgs if not m.get('thread_ts')]
+        msgs = [m for m in msgs
+                if not m.get('thread_ts') or m.get('subtype') == 'thread_broadcast']
     msgs = [m for m in msgs if float(m['ts']) > oldest]
     if form.get('include_all_metadata') != 'true':
         msgs = [without_metadata(m) for m in msgs]
@@ -304,8 +307,22 @@ def upload_url(handler, form):
             'upload_url': 'http://127.0.0.1:%d/upload/%s' % (port, fid)}
 
 
+def share_files(form):  # the web client's share of files already uploaded
+    ids = form.get('files', '').split(',')
+    msg = {'type': 'message', 'user': ME, 'text': 'from blocks', 'ts': next_ts(),
+           'files': [{'id': i, 'name': i} for i in ids]}
+    if form.get('thread_ts'):
+        msg['thread_ts'] = form['thread_ts']
+    if form.get('broadcast') == 'true':
+        msg['subtype'] = 'thread_broadcast'
+    state['history'].setdefault(form.get('channel', ''), []).append(msg)
+    return {'ok': True, 'file_msg_ts': msg['ts']}
+
+
 def complete_upload(form):
     files = json.loads(form.get('files', '[]'))
+    if not form.get('channel_id'):  # shared nowhere
+        return {'ok': True, 'files': [{'id': f['id']} for f in files]}
     msg = {'type': 'message', 'user': ME, 'text': escape(form.get('initial_comment', '')),
            'ts': next_ts(), 'files': [{'id': f['id'], 'name': f.get('title', '')} for f in files]}
     if form.get('thread_ts'):
@@ -326,6 +343,7 @@ DEFAULTS = {
     'conversations.replies': lambda h, f: history(f, True),
     'files.getUploadURLExternal': upload_url,
     'files.completeUploadExternal': lambda h, f: complete_upload(f),
+    'files.share': lambda h, f: share_files(f),
     'conversations.members': lambda h, f: members(f),
     'conversations.open': lambda h, f: {'ok': True, 'channel': {'id': 'D0NEW'}},
     'users.profile.get': lambda h, f: {'ok': True, 'profile': {

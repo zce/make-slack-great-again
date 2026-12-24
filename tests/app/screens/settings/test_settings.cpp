@@ -1364,6 +1364,27 @@ TEST(
 }
 #endif
 
+TEST("settings: switching text fields flushes the previous field's pending save") {
+    Harness h(testPath() + ".quick-typing");
+    auto   &dialog = h.open();
+    dialog.showPage(SettingsDialog::Page::Appearance);
+    auto *map  = static_cast<ui::TextField *>(dialog.find(":) :slightly_smiling_face:"));
+    auto *font = static_cast<ui::TextField *>(dialog.find("Default"));
+    REQUIRE(map != nullptr);
+    REQUIRE(font != nullptr);
+    map->setText({});
+    map->edit().insertText(":-) :wave:");
+    // Typing into another field before the debounce fires must not drop the
+    // smiley map's pending save.
+    font->setText("Maple Mono NF CN");
+    dialog.showPage(SettingsDialog::Page::Storage); // leaving the page saves at once
+    CHECK_STR(h.settings.smileyMap, ":-) :wave:");
+    CHECK_STR(h.settings.fontFamily, "Maple Mono NF CN");
+    CHECK_STR(h.saved().smileyMap, ":-) :wave:");
+    CHECK_STR(h.saved().fontFamily, "Maple Mono NF CN");
+    file::remove(testPath() + ".quick-typing");
+}
+
 TEST("settings: AI providers connect through the inline editor") {
     const std::string path = testPath();
     file::remove(path);
