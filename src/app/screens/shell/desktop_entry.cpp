@@ -39,9 +39,10 @@ std::string execArgument(std::string_view path) {
 
 } // namespace
 
-std::string desktopEntry(const std::string &exePath, const std::string &icon) {
+std::string desktopEntry(const std::string &exePath) {
     const std::string exec = execArgument(exePath);
-    // The template is gfx/msga.desktop.
+    // The template is gfx/msga.desktop. The icon lives in the user's hicolor
+    // theme (installDesktopEntry writes it there), so name it by theme key.
     return str::concat({
         "[Desktop Entry]\n"
         "Name=MSGA\n"
@@ -49,9 +50,7 @@ std::string desktopEntry(const std::string &exePath, const std::string &icon) {
         "Exec=",
         exec,
         " %u\n"
-        "Icon=",
-        icon,
-        "\n"
+        "Icon=msga\n"
         "Type=Application\n"
         "Categories=Network;InstantMessaging;\n"
         "StartupWMClass=msga\n"
@@ -90,14 +89,13 @@ void installDesktopEntry(plat::App &app) {
             if (data.empty() || exe.empty() || exe.find_first_of("\n\r") != std::string::npos)
                 return;
             const std::string icon = file::join(data, "icons/hicolor/256x256/apps/msga.png");
-            const bool        iconOk =
-                writeIfChanged(
-                    icon,
-                    std::string_view(reinterpret_cast<const char *>(kMsgaIconPng), kMsgaIconPngSize)
-                ) != Write::Error;
+            writeIfChanged(
+                icon,
+                std::string_view(reinterpret_cast<const char *>(kMsgaIconPng), kMsgaIconPngSize)
+            );
             const std::string path =
                 file::join(data, str::concat({"applications/", identity::appId(), ".desktop"}));
-            if (writeIfChanged(path, desktopEntry(exe, iconOk ? icon : "msga")) != Write::Written)
+            if (writeIfChanged(path, desktopEntry(exe)) != Write::Written)
                 return;
             // The launcher changed: refresh the MIME/desktop database (best
             // effort; a missing tool is fine).
