@@ -3436,12 +3436,23 @@ void MessageList::toggle(std::vector<Key> &v, Key k) {
 
 bool MessageList::attachmentHidden(const model::Message &m, size_t index) const {
     const model::Attachment &a = m.attachments()[index];
-    // Previews off: a shared-message permalink hides behind its compact link
-    // fallback; anything else stays visible so an empty message is never blank.
-    const bool previewHidden =
-        a.linkPreview && !_ctx.linkPreviews &&
-        (!m.text.empty() || (a.msgUnfurl && !a.link.empty()));
-    return previewHidden || has(_dismissed, {m.ts, int(index), -1});
+    bool                      hidden = false;
+    if (a.linkPreview && !_ctx.linkPreviews) {
+        // A shared-message permalink hides behind its compact link fallback.
+        // Otherwise hide link previews only when the message still has some
+        // visible content, so an empty message is never blank.
+        const bool sharedFallback = a.msgUnfurl && !a.link.empty();
+        bool       visibleElsewhere = !m.text.empty();
+        for (size_t i = 0; !visibleElsewhere && i < m.attachments().size(); ++i) {
+            if (i == index)
+                continue;
+            const model::Attachment &b = m.attachments()[i];
+            if (!b.linkPreview || (b.msgUnfurl && !b.link.empty()))
+                visibleElsewhere = true;
+        }
+        hidden = sharedFallback || visibleElsewhere;
+    }
+    return hidden || has(_dismissed, {m.ts, int(index), -1});
 }
 
 bool MessageList::removesPreviewServerSide(const model::Message &m) const {
