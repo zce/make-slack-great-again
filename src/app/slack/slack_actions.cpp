@@ -1281,6 +1281,7 @@ struct SlackBackend::Write {
         const bool                     wasListed = item != nullptr;
         const int64_t wasAt = item ? item->savedAt : 0, wasItemDue = item ? item->due : 0;
         store().setSaved(conv, ts, on, due);
+        b.savedChanged();
         std::string form = net::formEncode(
             {{"item_type", "message"}, {"item_id", b.convId(conv)}, {"ts", model::formatTs(ts)}}
         );
@@ -1312,13 +1313,13 @@ struct SlackBackend::Write {
                     store().reminderAt(conv, ts) != (on ? due : 0))
                     return;
                 store().setSavedItem(conv, ts, wasListed, wasItemDue, wasAt);
-                const model::Message *x = store().findMessage(conv, ts);
-                if (!x || x->saved != on)
-                    return;
-                store().updateMessage(conv, ts, [wasSaved](model::Message &y) {
-                    y.saved = wasSaved;
-                });
+                if (const model::Message *x = store().findMessage(conv, ts);
+                    x && x->saved == on)
+                    store().updateMessage(conv, ts, [wasSaved](model::Message &y) {
+                        y.saved = wasSaved;
+                    });
                 store().setReminderAt(conv, ts, wasDue);
+                b.savedChanged();
             }
         );
     }
@@ -1747,7 +1748,6 @@ void SlackBackend::setSaved(ConvRef conv, Ts ts, bool saved) {
 
 void SlackBackend::setReminder(ConvRef conv, Ts ts, int64_t dueSecs) {
     _write->saved(conv, ts, dueSecs > 0, dueSecs);
-    rearmReminders();
 }
 
 void SlackBackend::scheduleMessage(

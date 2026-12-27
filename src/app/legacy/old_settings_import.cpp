@@ -342,6 +342,11 @@ void importOldSettingsAndWorkspaces(
         store.importRecords(std::move(records), active);
         workspaces = store.all();
         importOldWorkspaceIcons(old, file::join(identity::dataDir(app), "workspace_icons"));
+    } else if (wantSettings && !workspacesPath.empty() && file::exists(workspacesPath)) {
+        // Settings-only import still needs the existing workspaces' auth to
+        // decide the connection default when the old settings never chose one.
+        auth::WorkspaceStore store(workspacesPath);
+        workspaces = store.all();
     }
     if (wantSettings) {
         Settings s = Settings::load({});

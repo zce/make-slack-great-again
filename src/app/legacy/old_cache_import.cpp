@@ -306,8 +306,7 @@ bool importSlackCache(plat::App &app, const std::string &from, const std::string
             writeColdExtras(w, m, followed, s);
     };
     wc.extrasChanged(); // meta.json, whatever else changed
-    wc.flush();
-    wc.close(false);
+    wc.close(true);     // flush and write it all before returning
     LOG_INFO(
         "legacy",
         "imported the old cache %s into %s (%s)",
@@ -337,12 +336,15 @@ void importOldCaches(
         const std::string key = service + ":" + id;
         if (service.empty() || id.empty() || std::find(done.begin(), done.end(), key) != done.end())
             continue;
-        done.push_back(key);
         const std::string from = oldCacheDir(app, key);
-        if (from.empty())
+        if (from.empty() || service != "slack") {
+            done.push_back(key);
             continue;
-        if (service == "slack")
-            importSlackCache(app, from, cache::WorkspaceCache::dirFor(app, key));
+        }
+        // Recorded done only once it really imported: a damaged old cache is
+        // tried again on the next start.
+        if (importSlackCache(app, from, cache::WorkspaceCache::dirFor(app, key)))
+            done.push_back(key);
     }
     if (done.size() == had)
         return;

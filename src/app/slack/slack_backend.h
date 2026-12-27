@@ -460,6 +460,8 @@ private:
     );
     // A reminder was set or moved here: the alarm re-arms (slack_backend.cpp).
     void rearmReminders();
+    // A local saved/reminder change: meta.json's extras and the alarm follow.
+    void savedChanged();
     // cancelScheduled's calls (slack_actions.cpp): a session's draft (retry:
     // once more on draft_has_conflict), a token's scheduled message, and
     // what either answer does to the Store's list.

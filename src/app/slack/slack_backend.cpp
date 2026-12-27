@@ -2569,14 +2569,17 @@ void SlackBackend::Read::fireDueReminders() {
     std::vector<std::pair<ConvRef, Ts>>        due;
     // A copy: marking one fired reorders the Store's list.
     const std::vector<model::Store::SavedItem> items = s.savedList();
+    bool                                       changed = false;
     for (const model::Store::SavedItem &it : items) {
         if (it.due <= 0 || it.fired || it.due > t)
             continue;
         s.setReminderFired(it.conv, it.ts, true);
+        changed = true;
         if (t - it.due <= kMaxReminderLatenessSecs)
             due.emplace_back(it.conv, it.ts);
     }
-    if (!due.empty())
+    // Even a week-late reminder fired quietly must persist its fired state.
+    if (changed)
         extrasChanged();
     armReminders();
     for (const auto &[c, ts] : due)
@@ -2601,11 +2604,13 @@ void SlackBackend::Read::announceReminder(ConvRef c, Ts ts) {
     }
     if (const model::Message *m = s.findMessage(c, ts)) {
         s.setSavedPreview(c, ts, m);
+        extrasChanged();
         emit();
         return;
     }
     b.loadMessage(c, ts, [this, c, ts, emit](bool ok, model::Message m) {
         s.setSavedPreview(c, ts, ok ? &m : nullptr);
+        extrasChanged();
         emit();
     });
 }
@@ -2993,24 +2998,29 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
     const auto conv = [this](const std::string &k) -> const std::string & {
         return b.convId(keyConv(k));
     };
+    // The Store holds the current saved/reminder state, including optimistic
+    // changes not yet in saved.list; serverSaved stays the diff baseline for
+    // refreshSaved.
     w.key("saved").beginArray();
-    for (const auto &[k, due] : serverSaved)
-        if (!conv(k).empty()) {
-            const model::Store::SavedItem *it = s.findSaved(keyConv(k), keyTs(k));
-            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).value(due);
-            w.value(it ? it->savedAt : int64_t(0)).value(it && it->fired);
-            // Reminder previews: what the message said, so the Saved
-            // page and a due reminder show it without fetching it again.
-            if (it && it->previewed &&
-                (!it->text.empty() || it->author != kNoUser || !it->botName.empty())) {
-                w.value(previewText(it->text))
-                    .value(it->author != kNoUser ? s.user(it->author).id : std::string())
-                    .value(int64_t(it->thread))
-                    .value(it->botName)
-                    .value(it->botAvatar);
-            }
-            w.endArray();
+    for (const model::Store::SavedItem &it : s.savedList()) {
+        if (it.conv >= s.conversationCount() || it.ts <= 0)
+            continue;
+        const std::string &id = s.conversation(it.conv).id;
+        if (id.empty())
+            continue;
+        w.beginArray().value(id).value(int64_t(it.ts)).value(it.due);
+        w.value(it.savedAt).value(it.fired);
+        // Reminder previews: what the message said, so the Saved page and a
+        // due reminder show it without fetching it again.
+        if (it.previewed) {
+            w.value(previewText(it.text))
+                .value(it.author != kNoUser ? s.user(it.author).id : std::string())
+                .value(int64_t(it.thread))
+                .value(it.botName)
+                .value(it.botAvatar);
         }
+        w.endArray();
+    }
     w.endArray().key("followed").beginArray();
     for (const std::string &k : followed)
         if (!conv(k).empty())
@@ -4682,6 +4692,13 @@ uint64_t SlackBackend::commandsRev() const {
 
 void SlackBackend::rearmReminders() {
     _read->armReminders();
+}
+
+void SlackBackend::savedChanged() {
+    if (!_read)
+        return;
+    _read->extrasChanged();
+    rearmReminders();
 }
 
 void SlackBackend::noteRateLimited(const std::string &method, int64_t secs) {

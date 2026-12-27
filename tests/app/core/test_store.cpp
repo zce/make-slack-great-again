@@ -1894,3 +1894,82 @@ TEST("store: the idle sweep skips a watched conversation and a short one") {
     f.s.unobserve(shown);
     CHECK(!f.s.watched(f.c));
 }
+
+TEST("store: saved changes move the local revision only when something changed") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    const uint64_t rev0 = f.s.localRevision();
+    f.s.setSavedItem(f.c, 100, true, 0, 5);
+    CHECK(f.s.localRevision() > rev0);
+    CHECK(f.s.findSaved(f.c, 100) != nullptr);
+    const uint64_t rev1 = f.s.localRevision();
+    f.s.setSavedItem(f.c, 100, true, 0, 5);
+    CHECK(f.s.localRevision() == rev1);
+    f.s.setSavedItem(f.c, 100, true, 1000, 5);
+    CHECK(f.s.localRevision() > rev1);
+    const uint64_t rev2 = f.s.localRevision();
+    f.s.setReminderFired(f.c, 100, true);
+    CHECK(f.s.findSaved(f.c, 100)->fired);
+    CHECK(f.s.localRevision() > rev2);
+    const uint64_t rev3 = f.s.localRevision();
+    f.s.setReminderFired(f.c, 100, true);
+    CHECK(f.s.localRevision() == rev3);
+    Message m = msg(100, f.mira, "changed");
+    f.s.setSavedPreview(f.c, 100, &m);
+    CHECK_STR(f.s.findSaved(f.c, 100)->text, "changed");
+    CHECK(f.s.localRevision() > rev3);
+    const uint64_t rev4 = f.s.localRevision();
+    f.s.setSavedPreview(f.c, 100, &m);
+    CHECK(f.s.localRevision() == rev4);
+    f.s.setSavedItem(f.c, 100, false);
+    CHECK(f.s.findSaved(f.c, 100) == nullptr);
+    CHECK(f.s.localRevision() > rev4);
+    const uint64_t rev5 = f.s.localRevision();
+    f.s.setReminderFired(f.c, 100, true);
+    CHECK(f.s.localRevision() == rev5);
+}
+
+TEST("store: clear drops drafts, saved items, marks, arrived and DirectElsewhere") {
+    Fixture f;
+    f.s.addPage(f.c, page({100}, f.mira));
+    f.s.setDraft(f.c, 0, "draft", {"/tmp/a"});
+    f.s.setSavedItem(f.c, 100, true, 123, 5);
+    f.s.setReminderAt(f.c, 100, 456);
+    f.s.setThreadMuted(f.c, 100, true);
+    f.s.setThreadHidden(f.c, 100, true, 0);
+#ifdef MSGA_MULTIBACKEND
+    f.s.setDirectElsewhere(true);
+    REQUIRE(f.s.directElsewhere());
+#endif
+    Recorder r;
+    f.s.observe(Store::kAnyConv, r.fn());
+    bool          arrivedCleared = false;
+    const Message m              = msg(100, f.mira, "reply", 50);
+    f.s.observe(Store::kAnyConv, [&](const Change &ch) {
+        if (ch.kind == ChangeKind::Arrived) {
+            f.s.clear();
+            arrivedCleared = f.s.arrived() == nullptr;
+        }
+    });
+    f.s.announceReply(f.c, m);
+    CHECK(arrivedCleared);
+    CHECK(f.s.drafts().empty());
+    CHECK(f.s.savedList().empty());
+    CHECK(f.s.reminders().empty());
+    CHECK(f.s.mutedThreads().empty());
+    CHECK(f.s.hiddenThreadMarks().empty());
+    CHECK(f.s.conversationCount() == 0);
+    CHECK(f.s.arrived() == nullptr);
+#ifdef MSGA_MULTIBACKEND
+    CHECK_FALSE(f.s.directElsewhere());
+#endif
+    bool roster = false, users = false, reset = false;
+    for (const Change &ch : r.log) {
+        roster = roster || ch.kind == ChangeKind::Roster;
+        users  = users || ch.kind == ChangeKind::Users;
+        reset  = reset || ch.kind == ChangeKind::Reset;
+    }
+    CHECK(roster);
+    CHECK(users);
+    CHECK_FALSE(reset);
+}

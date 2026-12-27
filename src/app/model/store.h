@@ -101,7 +101,7 @@ public:
     std::string conversationLink(ConvRef c) const;
     std::string permalink(ConvRef c, Ts ts, Ts thread = 0) const;
 
-    void clear(); // drop everything (sign-out, workspace switch); fires Reset/Roster/Users
+    void clear(); // drop everything (conversations, drafts, marks, saved items); fires Roster/Users
 
     // ── Users ───────────────────────────────────────────────────────────────
     // Adds or merges (same id keeps its UserRef; a placeholder is filled in).

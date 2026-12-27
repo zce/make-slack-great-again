@@ -319,8 +319,10 @@ void Store::clear() {
     _mutedThreads.clear();
     _hiddenThreads.clear();
     _reminders.clear();
+    _drafts.clear();
     _saved.clear();
     _scheduled.clear();
+    _arrived = nullptr;
     _sections.clear();
     _redactedSections.clear();
     _sectionsComplete = false;
@@ -336,6 +338,7 @@ void Store::clear() {
     _unreadThreadLatest.clear();
 #ifdef MSGA_MULTIBACKEND
     _unreadThreadMentions = 0;
+    _directElsewhere      = false;
 #endif
     _unreadActivity       = 0;
     _keysAnyCase.clear();
@@ -1822,6 +1825,7 @@ bool Store::putSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt
         if (it == _saved.end())
             return false;
         _saved.erase(it);
+        ++_localRev;
         return true;
     }
     bool changed = it == _saved.end();
@@ -1844,8 +1848,10 @@ bool Store::putSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt
             takePreview(*it, *m);
             changed = true;
         }
-    if (changed)
+    if (changed) {
         sortSaved();
+        ++_localRev;
+    }
     return changed;
 }
 
@@ -1873,10 +1879,17 @@ void Store::setSavedPreview(ConvRef c, Ts ts, const Message *m) {
     const auto it = findMark(_saved, c, ts);
     if (it == _saved.end())
         return;
+    SavedItem next = *it;
     if (m)
-        takePreview(*it, *m);
+        takePreview(next, *m);
     else
-        it->previewed = true; // gone: "No preview available"
+        next.previewed = true; // gone: "No preview available"
+    if (next.thread == it->thread && next.text == it->text && next.author == it->author &&
+        next.botName == it->botName && next.botAvatar == it->botAvatar &&
+        next.previewed == it->previewed)
+        return;
+    *it = std::move(next);
+    ++_localRev;
     emit({ChangeKind::Update, c, 0, ts});
 }
 
@@ -1885,6 +1898,7 @@ void Store::setReminderFired(ConvRef c, Ts ts, bool fired) {
     if (it == _saved.end() || it->fired == fired)
         return;
     it->fired = fired;
+    ++_localRev;
     emit({ChangeKind::Update, c, 0, ts});
 }
 
