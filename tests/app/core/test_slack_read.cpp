@@ -2277,4 +2277,116 @@ TEST("slack read: mappers — blocks, rich text, message_changed, conversations"
     CHECK_STR(c.canvasId, "F9");
 }
 
+
+TEST("slack read: an open root-only thread delivers its first live reply") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, /*session=*/false);
+    const Ts root  = model::parseTs("1700000200.000200");
+    const Ts reply = model::parseTs("1700000300.000300");
+    set(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root"}]},
+      "conversations.replies": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 0}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(e.history(c, 0));
+    REQUIRE(e.store.findMessage(c, root) != nullptr);
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    REQUIRE(e.store.replies(c, root) == nullptr);
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.conv == c && ch.ts == reply)
+            ++arrivals;
+    });
+    // The first reply arrives on the server: the root's latest_reply moves
+    // and the open thread refresh sees it.
+    set(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 1,
+         "latest_reply": "1700000300.000300"}]},
+      "conversations.replies": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 1,
+         "latest_reply": "1700000300.000300"},
+        {"type": "message", "ts": "1700000300.000300", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "new reply <@UME>"}]}
+    })");
+    e.be->setActiveConversation(c, root);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, reply) != nullptr; }, 3000));
+    CHECK(arrivals == 1);
+    CHECK(e.store.findMessage(c, root)->replyCount == 1);
+    CHECK(e.store.findMessage(c, root)->latestReply == reply);
+    CHECK(e.store.unreadThreads() == 1);
+    CHECK(e.store.conversation(c).unread == 1);
+    CHECK(e.store.conversation(c).mentions == 1);
+    e.store.unobserve(obs);
+}
+
+TEST("slack read: an open loaded thread's live refresh does not double its reply count") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, /*session=*/false);
+    const Ts root   = model::parseTs("1700000200.000200");
+    const Ts first  = model::parseTs("1700000250.000250");
+    const Ts second = model::parseTs("1700000300.000300");
+    set(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 1,
+         "latest_reply": "1700000250.000250"}]},
+      "conversations.replies": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 1,
+         "latest_reply": "1700000250.000250"},
+        {"type": "message", "ts": "1700000250.000250", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "first reply"}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(e.history(c, 0));
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    REQUIRE(e.store.replies(c, root) && e.store.replies(c, root)->size() == 1);
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.conv == c)
+            ++arrivals;
+    });
+    set(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 2,
+         "latest_reply": "1700000300.000300"}]},
+      "conversations.replies": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 2,
+         "latest_reply": "1700000300.000300"},
+        {"type": "message", "ts": "1700000250.000250", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "first reply"},
+        {"type": "message", "ts": "1700000300.000300", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "second reply <@UME>"}]}
+    })");
+    e.be->setActiveConversation(c, root);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, second) != nullptr; }, 3000));
+    CHECK(arrivals == 1);
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    CHECK(e.store.findMessage(c, root)->latestReply == second);
+    CHECK(e.store.unreadThreads() == 1);
+    CHECK(e.store.conversation(c).unread == 1);
+    CHECK(e.store.conversation(c).mentions == 1);
+    CHECK(e.store.findMessage(c, first) != nullptr);
+    e.store.unobserve(obs);
+}
+
 #endif // !_WIN32
