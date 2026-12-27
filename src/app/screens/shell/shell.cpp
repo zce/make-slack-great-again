@@ -1168,24 +1168,45 @@ Shell::Shell(
     _sidebar->onCreateChannel = [this] { openCreateChannel(); };
     ctx.forwardMessage        = [this](ConvRef c, Ts ts, const std::string &file) {
         // With two or more workspaces signed in, a picker chooses
-        // where it goes (starting on this one).
-        std::vector<ForwardWorkspace> targets;
-        for (const LiveWorkspace &w : liveWorkspaces())
-            targets.push_back(
-                {w.key, w.name, w.store, w.backend, [this, key = w.key, st = w.store] {
-                     const Running *r = findRunning(key);
-                     return r && r->store == st;
-                 }}
-            );
-        trackForward(showForwardDialog(
-            _ctx,
-            _win,
-            c,
-            ts,
-            file,
-            [this](const std::string &message) { showError(message); },
-            std::move(targets)
-        ));
+        // where it goes (starting on this one). A read-only cached workspace
+        // can be read, but cannot receive a forward.
+        const std::vector<LiveWorkspace> live = liveWorkspaces();
+        std::vector<ForwardWorkspace>    targets;
+        ForwardWorkspace                 source;
+        for (const LiveWorkspace &w : live) {
+            if (!w.store || !w.backend)
+                continue;
+            ForwardWorkspace fw{w.key, w.name, w.store, w.backend,
+                [this, key = w.key, st = w.store] {
+                    const Running *r = findRunning(key);
+                    return r && r->store == st;
+                }};
+            if (w.key == _activeKey && w.store == &_ctx.store())
+                source = fw;
+            if (w.backend->capabilities().send)
+                targets.push_back(std::move(fw));
+        }
+        if (live.empty()) // the demo, or tests without attached workspaces
+            trackForward(showForwardDialog(
+                _ctx,
+                _win,
+                c,
+                ts,
+                file,
+                [this](const std::string &message) { showError(message); }
+            ));
+        else if (!targets.empty())
+            trackForward(showForwardDialog(
+                _ctx,
+                _win,
+                c,
+                ts,
+                file,
+                [this](const std::string &message) { showError(message); },
+                std::move(targets),
+                std::move(source)
+            ));
+        // No sendable target: every running workspace is a read-only cache.
     };
     ctx.openAiSettings = [this] { openAiSettings(); };
     // What the screens report through the backend they hold (main's proxy:

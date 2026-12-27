@@ -478,26 +478,41 @@ public:
         model::Ts                                ts,
         std::string                              onlyFile,
         prim::Fn<void(const std::string &)> onError,
-        std::vector<ForwardWorkspace>            workspaces
+        std::vector<ForwardWorkspace>            workspaces,
+        ForwardWorkspace                         source
     )
         : Dialog(onlyFile.empty() ? tr("Forward this message") : tr("Forward this file")),
           _conv(conv), _ts(ts), _onlyFile(std::move(onlyFile)), _onError(std::move(onError)),
           _workspaces(std::move(workspaces)) {
-        // The message's workspace: the open one. Its own backend reads its
-        // files (not the screens' proxy, which follows the next switch).
-        model::Backend *srcBackend = &ctx.backend();
+        // The message's workspace: its own backend reads its files (not the
+        // screens' proxy, which follows the next switch). When callers pass
+        // the targets separately the source may be read-only, not a target.
+        model::Backend *srcBackend = source.backend ? source.backend : &ctx.backend();
+        model::Store   *srcStore   = source.store ? source.store : &ctx.store();
         int             at         = -1;
-        for (size_t i = 0; i < _workspaces.size(); ++i)
-            if (_workspaces[i].store == &ctx.store()) {
-                srcBackend = _workspaces[i].backend;
-                at         = int(i);
-            }
-        if (at < 0) { // the demo, tests: the open workspace alone
+        if (source.store) {
+            for (size_t i = 0; i < _workspaces.size(); ++i)
+                if (_workspaces[i].store == source.store &&
+                    _workspaces[i].backend == source.backend) {
+                    at = int(i);
+                    break;
+                }
+        } else {
+            for (size_t i = 0; i < _workspaces.size(); ++i)
+                if (_workspaces[i].store == &ctx.store()) {
+                    srcBackend = _workspaces[i].backend;
+                    at         = int(i);
+                }
+        }
+        if (_workspaces.empty()) { // the demo, tests: the open workspace alone
             _workspaces = {ForwardWorkspace{{}, {}, &ctx.store(), &ctx.backend(), {}}};
             at          = 0;
         }
-        _sourceIsSlack = _workspaces[size_t(at)].key.starts_with("slack:");
-        _src           = contextFor(ctx, ctx.store(), *srcBackend);
+        if (at < 0)
+            at = 0;
+        const std::string &sourceKey = source.store ? source.key : _workspaces[size_t(at)].key;
+        _sourceIsSlack               = sourceKey.starts_with("slack:");
+        _src                         = contextFor(ctx, *srcStore, *srcBackend);
         // A picker above the selector when there is a choice of
         // workspace, starting on the message's.
         if (_workspaces.size() > 1) {
@@ -1180,7 +1195,8 @@ Popup *showForwardDialog(
     model::Ts                                ts,
     const std::string                       &onlyFile,
     prim::Fn<void(const std::string &)> onError,
-    std::vector<ForwardWorkspace>            workspaces
+    std::vector<ForwardWorkspace>            workspaces,
+    ForwardWorkspace                         source
 ) {
     if (!ctx.store().findMessage(conv, ts))
         return nullptr;
@@ -1190,7 +1206,8 @@ Popup *showForwardDialog(
         ts,
         onlyFile,
         std::move(onError),
-        std::move(workspaces)
+        std::move(workspaces),
+        std::move(source)
     );
     auto *raw = d.get();
     w.showPopup(std::move(d));

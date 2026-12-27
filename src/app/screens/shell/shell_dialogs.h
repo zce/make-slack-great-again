@@ -44,7 +44,8 @@ ui::Popup *showForwardDialog(
     model::Ts                                ts,
     const std::string                       &onlyFile,
     prim::Fn<void(const std::string &)>       onError,
-    std::vector<ForwardWorkspace>            workspaces      = {}
+    std::vector<ForwardWorkspace>            workspaces      = {},
+    ForwardWorkspace                         source          = {}
 );
 // Share the original Slack file link after the user picks a conversation.
 ui::Popup *showSlackFileShareDialog(

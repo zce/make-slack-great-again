@@ -226,6 +226,7 @@ public:
         bool vips             = false; // the sidebar's "VIP unreads" section
         bool groupDms         = false; // People's "New group DM" (openDmGroup)
         bool workflows        = false; // featured/bookmarked workflows start (startWorkflow)
+        bool send             = true;  // can post messages (a read-only cached workspace cannot)
     };
     virtual Capabilities capabilities() const { return {}; }
 

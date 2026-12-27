@@ -1,16 +1,21 @@
 // Expired sessions keep the cache available after the network backend stops.
 #include "app/cache/workspace_cache.h"
+#include "app/model/jobs.h"
 #include "app/screens/messages/image_cache.h"
 #include "app/screens/messages/message_list.h"
 #include "base/file.h"
 #include "base/time.h"
+#include "plat/testing.h"
 #include "screens/shell/accounts.h"
 #include "screens/shell/composer.h"
+#include "screens/shell/quick_switcher.h"
 #include "screens/shell/settings.h"
 #include "screens/shell/shell.h"
 #include "support/fake_slack_server.h"
 #include "support/test.h"
 #include "ui/controls.h"
+
+#include <algorithm>
 
 TEST("expired workspace: the cached channel and thread stay available and read-only") {
     REQUIRE(!fakeslack::server().empty());
@@ -85,6 +90,18 @@ TEST("expired workspace: the cached channel and thread stay available and read-o
     CHECK(sh.signedIn());
     CHECK(!sh.waiting());
     CHECK(&ctx.store() == &cached);
+    const auto liveHas = [&](const std::string &key) {
+        const auto ws = sh.liveWorkspaces();
+        return std::any_of(ws.begin(), ws.end(), [&](const auto &w) { return w.key == key; });
+    };
+    const auto liveStore = [&](const std::string &key) -> model::Store * {
+        for (const auto &w : sh.liveWorkspaces())
+            if (w.key == key)
+                return w.store;
+        return nullptr;
+    };
+    CHECK(liveHas(first));
+    CHECK(liveStore(first) == &cached);
     CHECK(sh.current() == conv);
     CHECK(cached.findMessage(conv, ts) != nullptr);
     CHECK(!sh.composer().enabled());
@@ -111,6 +128,29 @@ TEST("expired workspace: the cached channel and thread stay available and read-o
     CHECK(sh.signedIn());
     CHECK(!sh.waiting());
     CHECK(&ctx.store() != &cached);
+    CHECK(liveHas(first));
+    CHECK(liveHas(second));
+    CHECK(liveStore(first) == &cached);
+    CHECK(liveStore(second) == &ctx.store());
+    // The background expired workspace is still observed: its rail dot follows.
+    cached.updateConversation(conv, [](model::Conversation &c) {
+        c.latest   = base::nowMicros();
+        c.unread   = 1;
+        c.mentions = 1;
+    });
+    for (int i = 0; i < 100 && sh.workspaceDot(first) == 0; ++i)
+        app->pump(5);
+    CHECK(sh.workspaceDot(first) != 0);
+    // The quick switcher reaches the cached workspace's conversations.
+    sh.showQuickSwitcher();
+    shell::QuickSwitcher *qs = sh.quickSwitcher();
+    REQUIRE(qs != nullptr);
+    qs->field().setText("CFIRST");
+    for (int i = 0; i < 50 && qs->results().empty(); ++i)
+        app->pump(5);
+    CHECK(!qs->results().empty());
+    win.closeAllPopups();
+    app->pump(2);
     accounts.switchTo(first);
     CHECK(&ctx.store() == &cached);
     CHECK(sh.current() == conv);
@@ -193,4 +233,279 @@ TEST("expired workspace: a load cut short by the sign-out doesn't leave the chat
     CHECK(waitFor([&] { return list.state() == State::Empty; }));
     CHECK(!sh.composer().enabled());
     accounts.signOut(key);
+}
+
+
+TEST("expired workspace: a session loss keeps notification routes; sign-out withdraws them") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "auth.test":{"ok":true,"team_id":"TNOTIFY","team":"Notify Co","user_id":"UME","url":"https://notify.slack.com/"},
+            "users.conversations":{"ok":true,"channels":[{"id":"C1","name":"general","is_member":true}]}
+        })")
+            .ok()
+    );
+    fakeslack::script("users.setPresence", R"([{"ok":false,"error":"invalid_auth"}])");
+
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    plat::TestHooks *hooks = app->platform().testHooks();
+    REQUIRE(hooks);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    const std::string   dir = base::test::makeTempDir("msga_notify_expired_");
+    REQUIRE(!dir.empty());
+    const std::string notifyPath = file::join(dir, "notifications.json");
+    ui::Window        win(plat::WindowDesc{});
+    shell::Shell      sh(ctx, win, settings, {}, notifyPath);
+    net::Client       client(app->platform());
+    shell::Accounts   accounts(ctx, sh, win, settings, {}, none, client, {});
+    slack::Credentials c;
+    c.teamId = "TNOTIFY" + std::to_string(base::monotonicMs());
+    c.token  = "xoxc-fixture";
+    c.cookie = "xoxd-fixture";
+    const auto rec = slack::toRecord(c);
+    const auto key = rec.key();
+    accounts.store().save(rec);
+    accounts.store().setActive(key);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    REQUIRE(waitFor([&] {
+        return sh.signedIn() && !sh.waiting() && ctx.store().findConversation("C1") != model::kNoConv;
+    }));
+    model::User other;
+    other.id          = "UOTHER";
+    other.name        = "other";
+    other.displayName = "Other";
+    const model::UserRef otherRef = ctx.store().addUser(std::move(other));
+    model::Conversation  dm;
+    dm.id     = "DNOTIFY";
+    dm.kind   = model::ConvKind::Dm;
+    dm.dmUser = otherRef;
+    dm.name   = "other";
+    const model::ConvRef dmRef = ctx.store().addConversation(std::move(dm));
+    const uint64_t       before = hooks->maxNotificationId();
+    model::Message       msg;
+    msg.ts   = base::nowMicros() + 1000;
+    msg.user = otherRef;
+    msg.text = "hello there";
+    ctx.store().addMessage(dmRef, std::move(msg));
+    REQUIRE(waitFor([&] { return hooks->maxNotificationId() > before; }));
+    const uint64_t id = hooks->maxNotificationId();
+    plat::TestHooks::NotificationProbe probe;
+    REQUIRE(hooks->notificationProbe(id, &probe));
+    const std::string idText = "\"id\":" + std::to_string(id);
+    REQUIRE(waitFor([&] {
+        std::string text;
+        return file::readAll(notifyPath, &text) && text.find(idText) != std::string::npos;
+    }));
+    ctx.backend().setPresence(false, nullptr);
+    REQUIRE(waitFor([&] { return sh.workspaceNeedsSignIn(); }));
+    const auto live = sh.liveWorkspaces();
+    CHECK(std::any_of(live.begin(), live.end(), [&](const auto &w) { return w.key == key; }));
+    for (int i = 0; i < 50; ++i)
+        app->pump(10);
+    CHECK(hooks->notificationProbe(id, &probe));
+    {
+        std::string text;
+        CHECK(file::readAll(notifyPath, &text) && text.find(idText) != std::string::npos);
+    }
+    accounts.signOut(key);
+    REQUIRE(waitFor([&] { return !hooks->notificationProbe(id, &probe); }));
+    REQUIRE(waitFor([&] {
+        std::string text;
+        return !file::readAll(notifyPath, &text) || text.find(idText) == std::string::npos;
+    }));
+}
+
+TEST("expired workspace: a session loss settles an in-flight send") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "auth.test":{"ok":true,"team_id":"TINFLIGHT","team":"In Flight Co","user_id":"UME","url":"https://inflight.slack.com/"},
+            "users.conversations":{"ok":true,"channels":[{"id":"C1","name":"general","is_member":true}]}
+        })")
+            .ok()
+    );
+    fakeslack::script(
+        "chat.postMessage",
+        R"([{"__delay":0.6,"ok":true,"ts":"1780000000.000001","message":{"text":"late","user":"UME"}}])"
+    );
+    fakeslack::script("users.setPresence", R"([{"ok":false,"error":"invalid_auth"}])");
+
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    ui::Window          win(plat::WindowDesc{});
+    shell::Shell        sh(ctx, win, settings, {});
+    net::Client         client(app->platform());
+    shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    slack::Credentials  c;
+    c.teamId = "TINFLIGHT" + std::to_string(base::monotonicMs());
+    c.token  = "xoxc-fixture";
+    c.cookie = "xoxd-fixture";
+    const auto rec = slack::toRecord(c);
+    const auto key = rec.key();
+    accounts.store().save(rec);
+    accounts.store().setActive(key);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    REQUIRE(waitFor([&] {
+        return sh.signedIn() && !sh.waiting() && ctx.store().findConversation("C1") != model::kNoConv;
+    }));
+    const model::ConvRef conv = ctx.store().findConversation("C1");
+    REQUIRE(conv != model::kNoConv);
+    int         calls = 0;
+    bool        ok    = true;
+    std::string sendErr;
+    ctx.backend().send(conv, "in flight", 0, [&](bool o, const std::string &why) {
+        ++calls;
+        ok      = o;
+        sendErr = why;
+    });
+    const model::Message *pending = &ctx.store().conversation(conv).messages.back();
+    REQUIRE(pending && pending->pending);
+    const model::Ts local = pending->ts;
+    REQUIRE(waitFor([&] { return fakeslack::Log().count("chat.postMessage") == 1; }));
+    ctx.backend().setPresence(false, nullptr);
+    REQUIRE(waitFor([&] { return sh.workspaceNeedsSignIn(); }));
+    REQUIRE(waitFor([&] { return calls > 0; }));
+    for (int i = 0; i < 70; ++i)
+        app->pump(10);
+    CHECK(calls == 1);
+    CHECK_FALSE(ok);
+    CHECK_STR(sendErr, "cancelled");
+    const model::Message *m = ctx.store().findMessage(conv, local);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending);
+    CHECK(m->delivery == model::DeliveryState::Uncertain);
+    CHECK(!m->sendError.empty());
+}
+
+TEST("expired workspace: a read-only cached workspace is not a Forward target") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "auth.test":[
+                {"ok":true,"team_id":"TLIVEFWD","team":"Live Forward Co","user_id":"UME","url":"https://live.slack.com/"},
+                {"ok":false,"error":"invalid_auth"}
+            ],
+            "users.conversations":{"ok":true,"channels":[{"id":"C1","name":"general","is_member":true}]}
+        })")
+            .ok()
+    );
+
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    ui::Window          win(plat::WindowDesc{});
+    shell::Shell        sh(ctx, win, settings, {});
+    net::Client         client(app->platform());
+    shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    const auto          saveWorkspace = [&](const char *team, const char *name) {
+        slack::Credentials c;
+        c.teamId    = std::string(team) + std::to_string(base::monotonicMs());
+        c.teamName  = name;
+        c.token     = "xoxc-fixture";
+        c.cookie    = "xoxd-fixture";
+        auto rec    = slack::toRecord(c);
+        const auto key = rec.key();
+        accounts.store().save(std::move(rec));
+        return key;
+    };
+    const std::string liveKey = saveWorkspace("TLIVEFWD", "Live Forward Co");
+    const std::string oldKey  = saveWorkspace("TOLDFWD", "Old Forward Co");
+    accounts.store().setActive(liveKey);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    REQUIRE(waitFor([&] {
+        return sh.signedIn() && !sh.waiting() && ctx.store().findConversation("C1") != model::kNoConv;
+    }));
+    const auto oldAttached = [&] {
+        const auto ws = sh.liveWorkspaces();
+        for (const auto &w : ws)
+            if (w.key == oldKey && w.backend && !w.backend->capabilities().send)
+                return true;
+        return false;
+    };
+    REQUIRE(waitFor(oldAttached, 5000));
+    const model::ConvRef conv = ctx.store().findConversation("C1");
+    REQUIRE(conv != model::kNoConv);
+    model::Message msg;
+    msg.ts   = base::nowMicros() + 2000;
+    msg.user = ctx.store().me;
+    msg.text = "forward me";
+    ctx.store().addMessage(conv, std::move(msg));
+    const model::Ts ts = ctx.store().conversation(conv).messages.back().ts;
+    ctx.forwardMessage(conv, ts, {});
+    app->pump(5);
+    ui::Popup *dlg = win.topPopup();
+    REQUIRE(dlg != nullptr);
+    prim::Fn<ui::View *(ui::View *, std::string_view)> named =
+        [&](ui::View *v, std::string_view name) -> ui::View * {
+        if (v->accessibleName() == name)
+            return v;
+        for (size_t i = 0; i < v->childCount(); ++i)
+            if (ui::View *f = named(v->child(i), name))
+                return f;
+        return nullptr;
+    };
+    CHECK(named(dlg, "Live Forward Co") == nullptr); // only one sendable target: no picker
+    CHECK(named(dlg, "Old Forward Co") == nullptr);
+}
+
+TEST("expired workspace: destroying Accounts does not stop later background delivery") {
+    REQUIRE(!fakeslack::server().empty());
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    {
+        model::Store        blank;
+        model::NullBackend  none(blank);
+        screens::ImageCache images(app->platform());
+        screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+        shell::Settings     settings;
+        ui::Window          win(plat::WindowDesc{});
+        shell::Shell        sh(ctx, win, settings, {});
+        net::Client         client(app->platform());
+        shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    }
+    bool called = false;
+    model::runInBackground(app->platform(), [] {}, [&] { called = true; });
+    const double end = app->nowMs() + 3000;
+    while (!called && app->nowMs() < end)
+        app->pump(2);
+    CHECK(called);
 }

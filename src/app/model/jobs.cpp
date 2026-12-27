@@ -73,6 +73,12 @@ void stopBackground() {
     b.stopped = true;
 }
 
+bool backgroundStopped() {
+    Background &b = background();
+    base::Lock  lock(b.mutex);
+    return b.stopped;
+}
+
 void waitBackground() {
     Background &b = background();
     base::Lock  lock(b.mutex);

@@ -40,6 +40,9 @@ namespace {
 constexpr int kUploadScans     = 6; // history scans for a finished upload
 constexpr int kSendScans       = 2; // bounded confirmation probes, no re-post
 constexpr int kUploadTimeoutMs = 300000;
+// An in-flight post whose answer will never arrive (backend teardown).
+constexpr const char *kDeliveryUnconfirmed =
+    "Message delivery unconfirmed. Check Slack before sending again.";
 
 // The request may have reached Slack or not: a transport failure or a rate
 // limit. Anything else is Slack's own verdict.
@@ -151,6 +154,30 @@ int parseDndMinutes(std::string_view args) {
 
 struct SlackBackend::Write {
     explicit Write(SlackBackend &b) : b(b) {}
+    ~Write() {
+        // Backend teardown with sends still in flight: settle the optimistic
+        // copy so it is not left Sending forever, end upload jobs, and deliver
+        // each callback on a later turn (never inside the destructor). A
+        // confirmed or failed send was removed from `sends` already.
+        for (const SendPtr &st : sends) {
+            uploads.stopped(st->job);
+            if (!st->undone) {
+                if (const model::Message *m = store().findMessage(st->conv, st->local);
+                    m && m->delivery == model::DeliveryState::Sending) {
+                    store().updateMessage(st->conv, st->local, [](model::Message &x) {
+                        if (x.delivery != model::DeliveryState::Sending)
+                            return;
+                        x.pending   = false;
+                        x.delivery  = model::DeliveryState::Uncertain;
+                        x.sendError = kDeliveryUnconfirmed;
+                    });
+                }
+            }
+            if (Done fn = std::exchange(st->done, nullptr))
+                b._app.post([fn = std::move(fn)] { fn(false, "cancelled"); });
+        }
+        sends.clear();
+    }
 
     struct Batch;
     // One send from the pending copy to the confirmed message.
@@ -873,11 +900,7 @@ struct SlackBackend::Write {
             return;
         }
         const std::string why = friendlySendError(err);
-        uploads.failed(
-            st->job,
-            uncertain ? std::string("Message delivery unconfirmed. Check Slack before sending again.")
-                      : why
-        );
+        uploads.failed(st->job, uncertain ? std::string(kDeliveryUnconfirmed) : why);
         store().updateMessage(st->conv, st->local, [&](model::Message &m) {
             m.pending   = false;
             m.delivery  = uncertain ? model::DeliveryState::Uncertain
@@ -887,7 +910,7 @@ struct SlackBackend::Write {
         if (b.onError)
             b.onError(
                 uncertain
-                    ? "Message delivery unconfirmed. Check Slack before sending again."
+                    ? kDeliveryUnconfirmed
                     : st->withFiles
                           ? i18n::arg(i18n::tr("Upload failed: %1"), why)
                           : i18n::arg(i18n::tr("Couldn't send message: %1"), why)

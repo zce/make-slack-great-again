@@ -666,6 +666,77 @@ TEST("slack write: rejected send remains available for explicit retry") {
     CHECK(!e.be->retryFailedMessage(e.general, failed));
 }
 
+TEST("slack write: destroying the backend settles an in-flight send as uncertain") {
+    if (!haveServer())
+        return;
+    Env e;
+    script(
+        "chat.postMessage",
+        R"([{"__delay":0.4,"ok":true,"ts":"1780000000.000001","message":{"text":"in flight","user":"UME"}}])"
+    );
+    int         calls = 0;
+    bool        ok    = true;
+    std::string err;
+    e.be->send(e.general, "in flight", 0, [&](bool o, const std::string &why) {
+        ++calls;
+        ok  = o;
+        err = why;
+    });
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending);
+    const Ts local = p->ts;
+    REQUIRE(pumpUntil([&] { return Log().count("chat.postMessage") == 1; }));
+    e.be.reset();
+    CHECK(calls == 0); // delivered later, never synchronously from teardown
+    const model::Message *m = e.store.findMessage(e.general, local);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending);
+    CHECK(m->delivery == model::DeliveryState::Uncertain);
+    CHECK(!m->sendError.empty());
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
+    pumpFor(500);
+    CHECK(calls == 1);
+    CHECK_FALSE(ok);
+    CHECK_STR(err, "cancelled");
+}
+
+TEST("slack write: destroying the backend settles an in-flight upload and ends its job") {
+    if (!haveServer())
+        return;
+    Env               e;
+    const std::string path = file::join(base::env("HOME"), "in-flight-upload.txt");
+    REQUIRE(file::writeAtomic(path, "slow upload bytes"));
+    script("upload", R"([{"__delay":0.4}])");
+    int         calls = 0;
+    bool        ok    = true;
+    std::string err;
+    e.be->sendWithFiles(e.general, "look", 0, {path}, [&](bool o, const std::string &why) {
+        ++calls;
+        ok  = o;
+        err = why;
+    });
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending && p->files().size() == 1);
+    const Ts local = p->ts;
+    REQUIRE(pumpUntil([&] { return Log().count("upload") == 1; }));
+    CHECK(model::jobs().count() == 1);
+    e.be.reset();
+    CHECK(calls == 0);
+    const model::Message *m = e.store.findMessage(e.general, local);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending);
+    CHECK(m->delivery == model::DeliveryState::Uncertain);
+    CHECK(!m->sendError.empty());
+    CHECK(model::jobs().count() == 0);
+    REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
+    pumpFor(500);
+    CHECK(calls == 1);
+    CHECK_FALSE(ok);
+    CHECK_STR(err, "cancelled");
+    CHECK(Log().count("files.completeUploadExternal") == 0);
+}
+
 TEST("slack write: undo while in flight deletes the server copy when it lands") {
     if (!haveServer())
         return;

@@ -38,6 +38,8 @@ void runInBackground(plat::App &app, prim::Fn<void()> work, prim::Fn<void()> the
 // The app is shutting down: results still to come are dropped, never posted
 // to a loop that may be gone. Call before the plat::App is destroyed.
 void stopBackground();
+// True once stopBackground() ran: process shutdown skips waiting for workers.
+bool backgroundStopped();
 // Blocks until every worker under way has finished and posted its result
 // (left in the loop, to run or be dropped with it). Before a plat::App that
 // workers were started on goes while the process goes on (tests make one per

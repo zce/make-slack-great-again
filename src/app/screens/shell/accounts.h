@@ -127,11 +127,15 @@ private:
     // "Convert them to session": the OAuth workspaces, resolved to their
     // workspace URLs one by one, then their tokens derived from the cookie.
     struct Migration {
+        uint64_t                        gen = 0;
         std::string                     cookie, lastError;
         std::vector<slack::Credentials> items;
         size_t                          index = 0;
         std::vector<slack::TeamSession> resolved;
         net::RequestId                  req = 0;
+        std::unique_ptr<slack::TokenDeriver> deriver;
+        // Each saved Slack record's auth blob when conversion began.
+        std::vector<std::pair<std::string, std::string>> snapshots;
     };
     std::unique_ptr<Migration> _migration;
 
@@ -160,6 +164,7 @@ private:
     std::string                           _signinHost; // a sign-in link's, waiting or in the prompt
     ui::Popup                            *_signinPrompt = nullptr;
     std::unique_ptr<slack::TokenDeriver>  _remint;
+    uint64_t                              _remintGen = 0, _migrationGen = 0;
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends
     bool _socketEverConnected = false;
     void updateConnectionNotice();

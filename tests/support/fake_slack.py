@@ -522,12 +522,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Location', target)
             self.send_header('Content-Length', '0')
             self.end_headers()
-        elif self.path.startswith('/boot/'):  # a workspace's boot page: the table's "boot/<name>"
+        elif self.path == '/' or self.path.startswith('/boot/'):
+            # A workspace's boot page: the table's "boot/<name>"; a bare root
+            # (a workspace URL with no path) uses the table's "boot".
             with lock:
                 state['log'].append({'method': 'boot', 'form': {'path': self.path},
                                      'auth': '', 'cookie': self.headers.get('Cookie', ''),
                                      'ctype': '', 'len': 0})
-                answers = state['table'].get(self.path[1:].split('?')[0].rstrip('/'))
+                key = ('boot' if self.path == '/'
+                       else self.path[1:].split('?')[0].rstrip('/'))
+                answers = state['table'].get(key)
             if answers:
                 self.send_json(answers[0])
             else:
