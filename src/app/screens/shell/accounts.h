@@ -154,6 +154,7 @@ private:
     bool                                  _networkOffline = false;
     std::vector<std::string>              _pending; // not started yet (startNext)
     uint64_t                              _serial = 0, _staggerTimer = 0;
+    uint64_t                              _activateGen = 0; // cancels an activation a callback preempted
     // Deferred (next loop turn) owners: kept here too, so Accounts' own end
     // releases them while the client they use is still alive.
     using Dying = std::vector<std::shared_ptr<void>>;

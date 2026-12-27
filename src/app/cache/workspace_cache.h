@@ -67,6 +67,8 @@ public:
     static constexpr int kSlowDelayMs  = 60'000; // cursors, badges and profiles
     // Tests shorten the slow cadence (0: back to kSlowDelayMs).
     static void          setSlowDelayForTest(int ms);
+    // Tests make the next `count` file writes fail (0: off).
+    static void          setFailWritesForTest(int count);
 
     // `dir` is this workspace's directory (dirFor); "" keeps nothing.
     WorkspaceCache(plat::App &app, model::Store &store, std::string dir);

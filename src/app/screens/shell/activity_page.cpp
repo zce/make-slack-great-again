@@ -248,7 +248,7 @@ void ActivityPage::open() {
 }
 
 void ActivityPage::clear() {
-    invalidateMenuRequest();
+    closeMenu();
     ++_generation; // an answer in flight is dropped
     _loading = false;
     setRefreshing(false);
@@ -260,7 +260,10 @@ void ActivityPage::clear() {
 }
 
 void ActivityPage::reload(bool filterChanged) {
-    invalidateMenuRequest();
+    if (filterChanged)
+        closeMenu();
+    else
+        invalidateMenuRequest();
     if (_loading && !filterChanged)
         return; // Refresh is single-flight; a tab switch supersedes the old request.
     if (filterChanged) {

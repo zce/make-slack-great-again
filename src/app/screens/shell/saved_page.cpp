@@ -85,7 +85,7 @@ public:
     }
     // The saved item goes, reminder or not.
     void remove() {
-        _page.invalidateMenuRequest();
+        _page.closeMenu();
         if (_item.due > 0)
             _page._ctx.backend().setReminder(_item.conv, _item.ts, 0);
         else
@@ -187,7 +187,7 @@ void SavedPage::open() {
 }
 
 void SavedPage::clear() {
-    invalidateMenuRequest();
+    closeMenu();
     _list->clearChildren();
     _cards.clear();
     _items.clear();

@@ -712,7 +712,10 @@ void Accounts::restart(const std::string &key) {
 // running in the background), `key`'s takes its place — started first if
 // it wasn't — and its last chat opens again.
 void Accounts::activate(const std::string &key) {
-    Running *r = ensure(key);
+    const uint64_t gen = ++_activateGen;
+    Running       *r   = ensure(key);
+    if (gen != _activateGen)
+        return;
     if (!r) {
         // A workspace that can't be opened never leaves the window without
         // one: stay in the open one, else the signed-out page.
@@ -738,6 +741,8 @@ void Accounts::activate(const std::string &key) {
         _active->lastOpen = _shell.current();
         _active->backend->setActiveConversation(model::kNoConv, 0); // no foreground poll
         _shell.leaveWorkspace(); // drafts stashed, nothing points into its Store
+        if (gen != _activateGen)
+            return;
     }
     // The backend first: the views the Store's slot wakes ask it what it can do.
     _ctx.backend.setTarget(*r->backend);
@@ -749,11 +754,19 @@ void Accounts::activate(const std::string &key) {
     _activeKey = key;
     refreshRail();
     _shell.setWorkspaceNeedsSignIn(r->needsSignIn);
+    if (gen != _activateGen || _active != r)
+        return;
     _shell.setSignedIn(true);
+    if (gen != _activateGen || _active != r)
+        return;
     updateConnectionNotice();
     _shell.setLive(r->live);
+    if (gen != _activateGen || _active != r)
+        return;
     updateLoadingConnection();
     _shell.workspaceChanged();
+    if (gen != _activateGen || _active != r)
+        return;
     restoreLast(*r);
 }
 
@@ -945,6 +958,7 @@ void Accounts::imageAuth() {
 // The screens show no workspace: the rail stays,
 // nothing selected; the background workspaces keep running.
 void Accounts::showSignedOut() {
+    ++_activateGen; // an activation still in flight must not continue after this
     if (_active) {
         _active->lastOpen = _shell.current();
         _active->backend->setActiveConversation(model::kNoConv, 0);
@@ -1163,7 +1177,10 @@ void Accounts::signOut(const std::string &key) {
         return;
     const bool open = k == _activeKey;
     removeCustomWorkspaceIcon(_ctx.app.platform(), rec->id);
-    drop(find(k), false);
+    if (Running *r = find(k))
+        drop(r, false);
+    else
+        _shell.detachWorkspace(k, false); // never attached: still clear its notification routes
     cache::WorkspaceCache::remove(_ctx.app.platform(), k); // its drafts go with it
     _shell.purgeHistory(k);
     _shell.forgetSidebarPrefs(k);

@@ -1133,6 +1133,33 @@ TEST("slack cache: failed file writes are retried on flush and close(true)") {
     wipe();
 }
 
+TEST("slack cache: close(true) retries a failed final write once") {
+    wipe();
+    const std::string dir      = cacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    {
+        model::Store          s;
+        model::Conversation   c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        s.addConversation(std::move(c));
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(!wc.load(nullptr)); // observe, then only meta is dirty
+        wc.extrasChanged();
+        struct ResetFailures {
+            ~ResetFailures() { cache::WorkspaceCache::setFailWritesForTest(0); }
+        } reset;
+        cache::WorkspaceCache::setFailWritesForTest(1);
+        wc.close(true);
+    }
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("\"v\"") != std::string::npos);
+    wipe();
+}
+
 TEST("slack cache: close(false) drops queued writes and stops the writer") {
     wipe();
     const std::string dir = cacheDir();

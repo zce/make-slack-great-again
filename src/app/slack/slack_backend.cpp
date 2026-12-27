@@ -3739,10 +3739,16 @@ void SlackBackend::Read::pollConversation(
     }
     const bool knownEmptyNow = knownEmpty.count(s.conversation(c).id) != 0;
     Ts         lastKnown     = c < pollBaseline.size() ? pollBaseline[c] : 0;
-    if (!lastKnown) {
+    if (fromEmpty) {
+        // An activity diff from a zero baseline (or an empty conversation's
+        // first activity) is authoritative: everything past its floor is new,
+        // even if a background priming poll already advanced pollBaseline
+        // through the same page before this diff arrived.
+        lastKnown = hint;
+    } else if (!lastKnown) {
         if (hint)
             lastKnown = hint;
-        else if (!fromEmpty && !knownEmptyNow)
+        else if (!knownEmptyNow)
             lastKnown = s.conversation(c).latest;
     }
     // Never scanned: record the head without injecting (that page is old news).

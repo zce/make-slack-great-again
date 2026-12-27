@@ -4876,6 +4876,170 @@ TEST("threads page: Mark all as read refused restores the cards") {
     CHECK(page.markAllButton()->enabled());
 }
 
+TEST("threads page: Mark all failure after a card is removed restores the others") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    // A second followed thread of my own so removing one still leaves a card.
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const auto markUnread = [&](size_t i, ConvRef &conv, Ts &root) {
+        conv                  = page.card(i).conv();
+        root                  = page.card(i).root();
+        const auto *replies   = h.store.replies(conv, root);
+        REQUIRE(replies && !replies->empty());
+        REQUIRE(rb.canMarkThreadUnread(conv, root));
+        rb.markThreadUnread(conv, root, replies->back().ts);
+    };
+    ConvRef c0 = kNoConv, c1 = kNoConv;
+    Ts      r0 = 0, r1 = 0;
+    markUnread(0, c0, r0);
+    markUnread(1, c1, r1);
+    REQUIRE(c0 != c1 || r0 != r1);
+    page.open();
+    waitForThreads(page);
+    auto *card0 = findCard(page, c0, r0);
+    auto *card1 = findCard(page, c1, r1);
+    REQUIRE(card0 != nullptr && card1 != nullptr);
+    REQUIRE(card0->unread() && card1->unread());
+    const Ts oldRead1 = card1->lastRead();
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    REQUIRE(h.store.removeMessage(c0, r0));
+    pump();
+    CHECK(findCard(page, c0, r0) == nullptr);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    auto *left = findCard(page, c1, r1);
+    REQUIRE(left != nullptr);
+    CHECK(left->unread());
+    CHECK(left->newPill()->visible());
+    CHECK(left->lastRead() == oldRead1);
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure keeps a read advanced meanwhile") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const ConvRef conv    = page.card(0).conv();
+    const Ts      root    = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    page.setUnreadOnly(true);
+    REQUIRE(card->visible());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    const Ts newer = replies->back().ts + 1000000;
+    h.store.threadRead(conv, root, newer);
+    REQUIRE(card->lastRead() == newer);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    auto *now = findCard(page, conv, root);
+    REQUIRE(now != nullptr);
+    CHECK(now->lastRead() == newer);
+    CHECK_FALSE(now->unread());
+    CHECK_FALSE(now->newPill()->visible());
+    CHECK_FALSE(now->visible());
+}
+
+TEST("threads page: a reload or clear invalidates an in-flight Mark all failure") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const auto markUnread = [&](size_t i) {
+        const ConvRef conv    = page.card(i).conv();
+        const Ts      root    = page.card(i).root();
+        const auto   *replies = h.store.replies(conv, root);
+        REQUIRE(replies && !replies->empty());
+        REQUIRE(rb.canMarkThreadUnread(conv, root));
+        rb.markThreadUnread(conv, root, replies->back().ts);
+    };
+    markUnread(0);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0 && page.card(0).unread());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    auto first = std::move(rb.pendingMarkAll);
+    page.open();
+    waitForThreads(page);
+    first(false);
+    pump();
+    CHECK_STR(page.statusText(), "");
+
+    markUnread(0);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0 && page.card(0).unread());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    auto second = std::move(rb.pendingMarkAll);
+    page.clear();
+    second(false);
+    pump();
+    CHECK(page.cardCount() == 0);
+    CHECK_STR(page.statusText(), "");
+}
+
 TEST("threads page: cards follow live replies and arrivals") {
     Harness h;
     h.sh->showPage(shell::Shell::Page::Threads);
@@ -7545,6 +7709,61 @@ TEST("activity page: a pending menu after a refresh does not open or change the 
     CHECK_FALSE(w.sh->errorBanner()->visible());
 }
 
+TEST("activity and saved pages: an open message menu survives a rebuild and closes with the page") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      ts   = w.a.conversation(conv).messages.back().ts;
+    const auto rightClick = [&](ui::View *v) {
+        const ui::RectF r = v->windowRect();
+        auto           *h = app().platform().testHooks();
+        h->injectPointerMove(w.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+        h->injectButton(w.win->native(), plat::Button::Right, true);
+        h->injectButton(w.win->native(), plat::Button::Right, false);
+        until([&] { return w.win->topPopup() != nullptr; });
+        return static_cast<ui::Menu *>(w.win->topPopup());
+    };
+    const auto pick = [&](ui::Menu *m, std::string_view label) {
+        REQUIRE(m != nullptr);
+        const auto &items = m->items();
+        const auto  it    = std::find_if(items.begin(), items.end(), [&](const ui::MenuItem &i) {
+            return i.label == label;
+        });
+        REQUIRE(it != items.end());
+        m->setCurrent(int(it - items.begin()));
+        ui::Event enter{ui::EventType::KeyDown};
+        enter.key = plat::Key::Enter;
+        m->onEvent(enter);
+        pump();
+    };
+    // Saved page: a rebuild from a list change keeps the open menu's action
+    // working instead of leaving a visible but dead popup.
+    w.a.setSavedItem(conv, ts, true, 0, 5);
+    w.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    shell::SavedPage &saved = *w.sh->savedPage();
+    REQUIRE(saved.cardCount() == 1);
+    ui::Menu *menu = rightClick(saved.card(0));
+    REQUIRE(menu != nullptr);
+    const Ts other = w.a.conversation(conv).messages.front().ts;
+    REQUIRE(other != ts);
+    w.a.setSavedItem(conv, other, true, 0, 5);
+    pump(); // queued rebuild replaces the cards under the open menu
+    CHECK(w.win->topPopup() == menu);
+    pick(menu, "Pin to channel");
+    const auto *pinned = w.a.findMessage(conv, ts);
+    REQUIRE(pinned != nullptr);
+    CHECK(pinned->pinned);
+    // Hiding the page closes the menu rather than leaving it visible and dead.
+    w.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    REQUIRE(saved.cardCount() >= 2);
+    menu = rightClick(saved.card(0));
+    REQUIRE(menu != nullptr);
+    w.sh->showPage(shell::Shell::Page::Activity);
+    pump();
+    CHECK(w.win->topPopup() == nullptr);
+}
+
 TEST("message jumps: a permalink without thread metadata can still reach a cold reply") {
     TwoWorkspaces w;
     const ConvRef conv   = w.a.findConversation("C0DESIGN");
@@ -8842,6 +9061,42 @@ TEST("notifications: detaching a workspace withdraws its shown notifications and
         std::string text;
         return file::readAll(path, &text) && text.find(idText) != std::string::npos;
     }));
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(!shown(id));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+}
+
+TEST("notifications: removing an unattached workspace withdraws its routes") {
+    const std::string dir = base::test::makeTempDir("msga_notify_unattached_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b      = w.b;
+    const uint64_t    before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "remove my route later");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    auto                              shown = [&](uint64_t x) {
+        return app().platform().testHooks()->notificationProbe(x, &n);
+    };
+    REQUIRE(shown(id));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) != std::string::npos;
+    }));
+    // A restart keeps the notification and route, but this Shell only
+    // attaches the other workspace: the key stays known from notifications.json.
+    w.sh->detachWorkspace(kKeyB, true);
+    pump();
+    CHECK(shown(id));
+    // Removing that unattached workspace still withdraws it and forgets the route.
     w.sh->detachWorkspace(kKeyB);
     pump();
     CHECK(!shown(id));

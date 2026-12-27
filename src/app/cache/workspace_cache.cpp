@@ -29,6 +29,7 @@ namespace {
 // (workers check it too).
 std::atomic<uint32_t> g_clearGen{0};
 int                   g_slowDelayMs = WorkspaceCache::kSlowDelayMs;
+std::atomic<int>      g_failWritesForTest{0};
 
 // Held around every cache file write and every wipe: a wipe never races a
 // write under way on a worker (it would bring the directory back), and two
@@ -512,6 +513,43 @@ struct WorkspaceCache::Disk {
     bool              draining = false; // a worker is asked to drain
     bool              closed   = false; // close(false): drop and write nothing more
 
+    bool writeFile(const File &f) {
+        if (const int left = g_failWritesForTest.load(std::memory_order_relaxed); left > 0) {
+            int expected = left;
+            if (g_failWritesForTest.compare_exchange_strong(
+                    expected, expected - 1, std::memory_order_relaxed
+                ))
+                return false;
+        }
+        return file::writeAtomic(file::join(dir, f.name), f.data, 0600, false);
+    }
+
+    void record(File &f, bool ok) {
+        if (ok) {
+            base::Lock lock(mutex);
+            for (size_t i = 0; i < failed.size();) {
+                if (failed[i].name == f.name)
+                    failed.erase(failed.begin() + long(i));
+                else
+                    ++i;
+            }
+            return;
+        }
+        LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
+        base::Lock lock(mutex);
+        if (closed)
+            return;
+        bool replaced = false;
+        for (File &x : failed)
+            if (x.name == f.name) {
+                x        = std::move(f);
+                replaced = true;
+                break;
+            }
+        if (!replaced)
+            failed.push_back(std::move(f));
+    }
+
     // Writes the queue out, oldest first.
     void drain() {
         base::Lock io(diskMutex());
@@ -528,29 +566,51 @@ struct WorkspaceCache::Disk {
             }
             if (clearGen != g_clearGen.load())
                 continue; // Clear cache ran since: nothing more
-            if (!file::writeAtomic(file::join(dir, f.name), f.data, 0600, false)) {
-                LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
-                base::Lock lock(mutex);
-                if (!closed) {
-                    bool replaced = false;
-                    for (File &x : failed)
-                        if (x.name == f.name) {
-                            x        = std::move(f);
-                            replaced = true;
-                            break;
-                        }
-                    if (!replaced)
-                        failed.push_back(std::move(f));
+            const bool ok = writeFile(f);
+            record(f, ok);
+        }
+    }
+
+    // close(true): wait out any in-flight worker (diskMutex), write the queue,
+    // retry the files that failed once, then stop every worker from writing.
+    void drainFinal() {
+        base::Lock io(diskMutex());
+        const auto pass = [this] {
+            for (;;) {
+                File f;
+                {
+                    base::Lock lock(mutex);
+                    if (queue.empty())
+                        return;
+                    f = std::move(queue.front());
+                    queue.erase(queue.begin());
                 }
-            } else {
-                base::Lock lock(mutex);
-                for (size_t i = 0; i < failed.size();) {
-                    if (failed[i].name == f.name)
-                        failed.erase(failed.begin() + long(i));
-                    else
-                        ++i;
-                }
+                if (clearGen != g_clearGen.load())
+                    continue;
+                const bool ok = writeFile(f);
+                record(f, ok);
             }
+        };
+        pass();
+        {
+            base::Lock lock(mutex);
+            for (File &f : failed)
+                queue.push_back(std::move(f));
+            failed.clear();
+        }
+        pass(); // the one bounded retry of failed files
+        {
+            base::Lock lock(mutex);
+            if (!failed.empty()) {
+                LOG_WARN(
+                    "cache", "%zu file(s) could not be written under %s at close",
+                    failed.size(), dir.c_str()
+                );
+                failed.clear();
+            }
+            queue.clear();
+            closed   = true; // waiting workers leave without writing
+            draining = false;
         }
     }
 };
@@ -566,6 +626,10 @@ WorkspaceCache::WorkspaceCache(plat::App &app, model::Store &store, std::string 
 
 void WorkspaceCache::setSlowDelayForTest(int ms) {
     g_slowDelayMs = ms > 0 ? ms : kSlowDelayMs;
+}
+
+void WorkspaceCache::setFailWritesForTest(int count) {
+    g_failWritesForTest = count > 0 ? count : 0;
 }
 
 WorkspaceCache::~WorkspaceCache() {
@@ -1228,9 +1292,9 @@ void WorkspaceCache::close(bool keep) {
         }
         base::Lock io(diskMutex());
     } else {
-        // What is still queued is written now, here: nothing of this cache is
-        // written after close() (a sign-out removes the directory next).
-        _disk->drain();
+        // What is still queued is written now, here, with one bounded retry
+        // of failed files: nothing of this cache is written after close().
+        _disk->drainFinal();
     }
 }
 

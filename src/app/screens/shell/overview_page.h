@@ -74,9 +74,12 @@ protected:
     // The message list's menu for a message of the page (without Edit, which
     // needs its composer); one the Store lacks is loaded first.
     void         messageMenu(model::ConvRef, model::Ts ts, model::Ts thread, ui::PointF windowPos);
-    // Drops a pending messageMenu lookup: a reload, rebuild, filter, card
-    // removal or clear changed what the menu would act on.
+    // Drops a pending messageMenu lookup. An already open menu keeps its
+    // fixed snapshot valid across rebuilds.
     void         invalidateMenuRequest();
+    // Page hidden or an item removed: close the open menu (if any) and drop
+    // its snapshot as well as any pending lookup.
+    void         closeMenu();
     void         visibilityChanged(bool on) override;
 
     screens::Context    &_ctx;
@@ -95,6 +98,7 @@ private:
     bool                     _rebuildQueued = false;
     uint32_t                 _menuAsk       = 0; // the last messageMenu: an older load opens none
     model::Store::ObserverId _observer      = 0;
+    ui::Menu                *_menuPopup     = nullptr;
 };
 
 // The conversation line over a card: its glyph and name, a click on the

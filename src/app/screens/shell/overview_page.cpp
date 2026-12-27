@@ -132,13 +132,27 @@ void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thre
     if (const model::Message *m = _ctx.store().findMessage(conv, ts)) {
         std::vector<model::Message> copy;
         copy.push_back(m->clone());
+        if (_menuPopup) {
+            ui::Menu *old = _menuPopup;
+            _menuPopup     = nullptr;
+            if (old->window())
+                old->close();
+        }
         if (!_menu) {
             _menu = add<screens::MessageList>(_ctx);
             _menu->setVisible(false);
         }
         auto *list = static_cast<screens::MessageList *>(_menu);
         list->showFixed(conv, std::move(copy), true);
-        list->openMenu(ts, at);
+        ui::Menu *menu = nullptr;
+        if (list->openMenu(ts, at, {}, &menu) && menu) {
+            _menuPopup = menu;
+            std::weak_ptr<int> alive = _alive;
+            menu->onClosed = [this, alive, menu] {
+                if (!alive.expired() && _menuPopup == menu)
+                    _menuPopup = nullptr;
+            };
+        }
         return;
     }
     auto loaded = [=, this, alive = std::weak_ptr(_alive), ws = _ctx.store().workspaceId](
@@ -167,6 +181,18 @@ void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thre
 void OverviewPage::invalidateMenuRequest() {
 #ifdef MSGA_HAVE_MESSAGES
     ++_menuAsk;
+#endif
+}
+
+void OverviewPage::closeMenu() {
+#ifdef MSGA_HAVE_MESSAGES
+    ++_menuAsk;
+    if (_menuPopup) {
+        ui::Menu *p = _menuPopup;
+        _menuPopup   = nullptr;
+        if (p->window())
+            p->close();
+    }
     if (_menu)
         static_cast<screens::MessageList *>(_menu)->clear();
 #endif
@@ -175,7 +201,7 @@ void OverviewPage::invalidateMenuRequest() {
 // Hidden (another page, conversation or workspace): lets go of the message.
 void OverviewPage::visibilityChanged(bool on) {
     if (!on)
-        invalidateMenuRequest();
+        closeMenu();
 }
 
 // ── Card parts ──────────────────────────────────────────────────────────────

@@ -3073,6 +3073,10 @@ msgid "Log in to workspace"
 msgstr "Zaloguj się do workspace’a"
 
 #: src/app/screens/shell/shell.cpp
+msgid "You can't forward messages in a read-only workspace."
+msgstr ""
+
+#: src/app/screens/shell/shell.cpp
 msgid "Refresh"
 msgstr ""
 

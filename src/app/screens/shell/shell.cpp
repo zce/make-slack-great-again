@@ -1206,7 +1206,8 @@ Shell::Shell(
                 std::move(targets),
                 std::move(source)
             ));
-        // No sendable target: every running workspace is a read-only cache.
+        else // every running workspace is a read-only cache
+            showError(tr("You can't forward messages in a read-only workspace."));
     };
     ctx.openAiSettings = [this] { openAiSettings(); };
     // What the screens report through the backend they hold (main's proxy:
@@ -3654,18 +3655,40 @@ void Shell::resolvePendingNotification(uint64_t id) {
         return;
     }
 
-    // Another workspace's: switch to it first, then resolve against its Store.
+    // Another workspace's: switch to it first (posted, never re-entered from
+    // inside the Shell/Accounts activation callbacks), then resolve against
+    // its Store.
     if (!to.key.empty() && !(to.key == _activeKey && _signedIn)) {
-        if (onSwitchWorkspace) {
-            onSwitchWorkspace(to.key);
-            pit = _pendingNotifications.find(id);
-            if (pit == _pendingNotifications.end())
+        if (onSwitchWorkspace && !pit->second.switchTried) {
+            if (pit->second.switchQueued)
                 return;
-            nit = _notified.find(id);
-            if (nit == _notified.end()) {
-                _pendingNotifications.erase(pit);
-                return;
-            }
+            pit->second.switchQueued = true;
+            std::weak_ptr<int> alive   = _alive;
+            const uint64_t     pendingId = id;
+            const std::string  targetKey = to.key;
+            _ctx.app.platform().post([this, alive, pendingId, targetKey] {
+                if (alive.expired())
+                    return;
+                auto p = _pendingNotifications.find(pendingId);
+                if (p == _pendingNotifications.end())
+                    return;
+                if (_notified.find(pendingId) == _notified.end()) {
+                    _pendingNotifications.erase(p);
+                    return;
+                }
+                p->second.switchQueued = false;
+                p->second.switchTried  = true;
+                const bool wasResolving = _resolvingNotification;
+                _resolvingNotification  = true;
+                if (onSwitchWorkspace)
+                    onSwitchWorkspace(targetKey);
+                _resolvingNotification = wasResolving;
+                applyPendingNotifications();
+                if (auto q = _pendingNotifications.find(pendingId);
+                    q != _pendingNotifications.end())
+                    q->second.switchTried = false;
+            });
+            return;
         }
         const bool activeTarget = to.key == _activeKey && _signedIn;
         Running   *r            = findRunning(to.key);
@@ -4943,7 +4966,9 @@ bool Shell::showWorkspaceOf(const model::Store *st) {
 }
 
 void Shell::attachWorkspace(const std::string &key, model::Store &store, model::Backend &backend) {
-    detachWorkspace(key);
+    // A first attach or a re-attach (session loss) keeps routes restored from
+    // disk or shown for this workspace: only a real removal withdraws them.
+    detachWorkspace(key, true);
     auto r      = std::make_unique<Running>();
     r->key      = key;
     r->store    = &store;
@@ -4961,24 +4986,8 @@ void Shell::attachWorkspace(const std::string &key, model::Store &store, model::
 }
 
 void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
-    const auto it = std::find_if(_running.begin(), _running.end(), [&](const auto &r) {
-        return r->key == key;
-    });
-    if (it == _running.end())
-        return;
-    const std::string workspaceId = (*it)->store->workspaceId;
-    (*it)->store->unobserve((*it)->observer);
-    _running.erase(it);
-    // Cached bookmarks and workflow titles belong to that workspace's Store
-    // and must not leak into a later sign-in or another workspace.
-    const std::string prefix = workspaceId + "/";
-    std::erase_if(_bookmarks, [&](const auto &e) { return e.first.starts_with(prefix); });
-    std::erase_if(_workflowInfo, [&](const auto &e) { return e.first.starts_with(prefix); });
-    // A Store attached again for it is new: its collapsed sections load anew.
-    if (_collapsedFor == key) {
-        _collapsedFor.reset();
-        _sidebar->forgetStore();
-    }
+    // Routes may belong to a workspace not currently running (loaded from
+    // disk, or left read-only): a real removal must still withdraw them.
     if (!keepNotifications) {
         std::vector<uint64_t> gone;
         for (const auto &[id, n] : _notified)
@@ -5006,6 +5015,24 @@ void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
             } else
                 ++it;
         }
+    }
+    const auto it = std::find_if(_running.begin(), _running.end(), [&](const auto &r) {
+        return r->key == key;
+    });
+    if (it == _running.end())
+        return;
+    const std::string workspaceId = (*it)->store->workspaceId;
+    (*it)->store->unobserve((*it)->observer);
+    _running.erase(it);
+    // Cached bookmarks and workflow titles belong to that workspace's Store
+    // and must not leak into a later sign-in or another workspace.
+    const std::string prefix = workspaceId + "/";
+    std::erase_if(_bookmarks, [&](const auto &e) { return e.first.starts_with(prefix); });
+    std::erase_if(_workflowInfo, [&](const auto &e) { return e.first.starts_with(prefix); });
+    // A Store attached again for it is new: its collapsed sections load anew.
+    if (_collapsedFor == key) {
+        _collapsedFor.reset();
+        _sidebar->forgetStore();
     }
     const std::string threadPrefix = str::concat({key, "\x1F"});
     std::erase_if(_threadReadFloors, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
@@ -5300,13 +5327,11 @@ void Shell::openJoining(ConvRef c) {
 }
 
 void Shell::openBrowseDialog(int tab) {
-    std::weak_ptr<int>  alive   = _alive;
-    const model::Store *store   = &_ctx.store();
-    const std::string   key     = _activeKey;
-    const uint64_t      request = _messageJump;
-    const auto live = [this, alive, store, key, request] {
-        return !alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn &&
-               request == _messageJump;
+    std::weak_ptr<int>  alive = _alive;
+    const model::Store *store = &_ctx.store();
+    const std::string   key   = _activeKey;
+    const auto live = [this, alive, store, key] {
+        return !alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn;
     };
     showFindChannel(
         _ctx,
@@ -5317,22 +5342,21 @@ void Shell::openBrowseDialog(int tab) {
             if (live())
                 openJoining(c);
         },
-        [this, live, alive, store, key, request](model::UserRef u) {
+        [this, live, alive, store, key](model::UserRef u) {
             if (!live())
                 return;
             // The DM, created by conversations.open if never messaged.
-            _ctx.backend().openDm(u, [this, alive, store, key, request](ConvRef c) {
+            _ctx.backend().openDm(u, [this, alive, store, key](ConvRef c) {
                 if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
-                    _signedIn && request == _messageJump && c != kNoConv)
+                    _signedIn && c != kNoConv)
                     open(c);
             });
         },
-        [this, live, alive, store, key, request] {
+        [this, live, alive, store, key] {
             if (!live())
                 return;
-            _ctx.app.platform().post([this, alive, store, key, request] {
-                if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
-                    _signedIn && request == _messageJump)
+            _ctx.app.platform().post([this, alive, store, key] {
+                if (!alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn)
                     openCreateChannel();
             });
         },
@@ -5340,16 +5364,13 @@ void Shell::openBrowseDialog(int tab) {
         // backend without group DMs gets no "New group DM" button.
         _ctx.backend().capabilities().groupDms
             ? prim::Fn<void(const std::vector<model::UserRef> &)>(
-                  [this, live, alive, store, key, request](
-                      const std::vector<model::UserRef> &people
-                  ) {
+                  [this, live, alive, store, key](const std::vector<model::UserRef> &people) {
                       if (!live())
                           return;
                       _ctx.backend().openDmGroup(
-                          people, [this, alive, store, key, request](ConvRef c) {
+                          people, [this, alive, store, key](ConvRef c) {
                               if (!alive.expired() && store == &_ctx.store() &&
-                                  key == _activeKey && _signedIn &&
-                                  request == _messageJump && c != kNoConv)
+                                  key == _activeKey && _signedIn && c != kNoConv)
                                   open(c);
                           }
                       );
@@ -5360,22 +5381,20 @@ void Shell::openBrowseDialog(int tab) {
 }
 
 void Shell::openCreateChannel() {
-    std::weak_ptr<int>  alive   = _alive;
-    const model::Store *store   = &_ctx.store();
-    const std::string   key     = _activeKey;
-    const uint64_t      request = _messageJump;
+    std::weak_ptr<int>  alive = _alive;
+    const model::Store *store = &_ctx.store();
+    const std::string   key   = _activeKey;
     showCreateChannel(
         _win, _ctx.store().workspaceName,
-        [this, alive, store, key, request](const std::string &name, bool priv) {
-            if (alive.expired() || store != &_ctx.store() || key != _activeKey || !_signedIn ||
-                request != _messageJump)
+        [this, alive, store, key](const std::string &name, bool priv) {
+            if (alive.expired() || store != &_ctx.store() || key != _activeKey || !_signedIn)
                 return;
             // Created, and the list shows it; nothing opens.
             _ctx.backend().createChannel(
                 name, priv,
-                [this, alive, store, key, request](ConvRef, const std::string &err) {
+                [this, alive, store, key](ConvRef, const std::string &err) {
                     if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
-                        _signedIn && request == _messageJump && !err.empty())
+                        _signedIn && !err.empty())
                         showError(err);
                 }
             );

@@ -2194,6 +2194,114 @@ TEST("slack realtime: background rotation delivers the first message of an empty
     e.store.unobserve(obs);
 }
 
+TEST("slack realtime: a priming background poll does not swallow the first roster activity") {
+    if (!haveServer())
+        return;
+    Env e(
+        false,
+        false,
+        {},
+        R"({"users.conversations": {"ok": true, "channels": [
+              {"id": "C1", "name": "general", "is_channel": true, "is_member": true}],
+            "response_metadata": {"next_cursor": ""}},
+            "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "user": "UMIRA", "text": "first after empty",
+               "ts": "1800000300.000000"}]}})",
+        "200"
+    );
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(e.store.conversation(c).latest == 0);
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.conv == c)
+            ++arrivals;
+    });
+    // The first background rotation sees the non-empty page and only primes.
+    REQUIRE(pumpUntil(
+        [&] { return Log().count("conversations.history", "channel", "C1") >= 1; }, 2500
+    ));
+    pumpFor(100);
+    const Ts ts = model::parseTs("1800000300.000000");
+    CHECK(e.store.findMessage(c, ts) == nullptr);
+    // The roster then reports its first real activity from the zero baseline.
+    set(R"({"users.conversations": {"ok": true, "channels": [
+        {"id": "C1", "name": "general", "is_channel": true, "is_member": true,
+         "latest": "1800000300.000000", "last_read": "1700000000.000000", "unread_count": 1}],
+      "response_metadata": {"next_cursor": ""}}})");
+    e.be->reloadConversationsForTest();
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, ts) != nullptr; }, 3000));
+    CHECK(arrivals == 1);
+    CHECK(e.store.conversation(c).unread == 1);
+    CHECK(e.store.conversation(c).mentions == 0);
+    CHECK(e.store.conversation(c).latest == ts);
+    pumpFor(200);
+    CHECK(arrivals == 1);
+    CHECK(e.store.conversation(c).unread == 1);
+    e.store.unobserve(obs);
+}
+
+TEST("slack realtime: a priming poll does not swallow counts activity for an unloaded chat") {
+    if (!haveServer())
+        return;
+    const std::string extra = R"({
+      "client.counts": {"ok": true, "channels": [],
+        "ims": [{"id": "D1", "latest": "0", "last_read": "0", "dm_count": 0,
+                 "has_unreads": false}],
+        "mpims": []},
+      "users.conversations": {"ok": true, "channels": [],
+        "response_metadata": {"next_cursor": ""}},
+      "conversations.history?channel=D1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "user": "UMIRA", "text": "first dm in unloaded chat",
+         "ts": "1800000400.000000"}]}
+    })";
+    Env e(true, false, {}, extra.c_str(), "200");
+    REQUIRE(e.connect());
+    REQUIRE(pumpUntil([&] { return Log().count("client.counts") >= 1; }, 1000));
+    pumpFor(50);
+    REQUIRE(e.conv("D1") == kNoConv);
+    // Hold the next zero counts answer across the background priming poll.
+    script(
+        "client.counts",
+        R"([{"ok": true, "channels": [], "ims": [{"id": "D1", "latest": "0",
+            "last_read": "0", "dm_count": 0, "has_unreads": false}],
+            "mpims": [], "__delay": 2.0}])"
+    );
+    set(R"({"users.conversations": {"ok": true, "channels": [
+        {"id": "D1", "is_im": true, "user": "UMIRA", "latest": "0", "last_read": "0",
+         "dm_count": 0, "has_unreads": false}],
+      "response_metadata": {"next_cursor": ""}}})");
+    e.be->reloadConversationsForTest();
+    REQUIRE(pumpUntil([&] { return e.conv("D1") != kNoConv; }, 1000));
+    const ConvRef d = e.conv("D1");
+    REQUIRE(pumpUntil(
+        [&] { return Log().count("conversations.history", "channel", "D1") >= 1; }, 2500
+    ));
+    pumpFor(100);
+    const Ts    ts = model::parseTs("1800000400.000000");
+    CHECK(e.store.findMessage(d, ts) == nullptr);
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(d, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.conv == d)
+            ++arrivals;
+    });
+    // The first non-zero counts snapshot is authoritative: the DM is unread.
+    set(R"({"client.counts": {"ok": true, "channels": [],
+        "ims": [{"id": "D1", "latest": "1800000400.000000",
+                 "last_read": "1700000000.000000", "dm_count": 1, "has_unreads": true}],
+        "mpims": []}})");
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(d, ts) != nullptr; }, 5000));
+    CHECK(arrivals == 1);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+    CHECK(e.store.conversation(d).latest == ts);
+    pumpFor(300);
+    CHECK(arrivals == 1);
+    CHECK(e.store.conversation(d).unread == 1);
+    e.store.unobserve(obs);
+}
+
 TEST("slack realtime: a zero activity baseline does not announce old read history") {
     if (!haveServer())
         return;

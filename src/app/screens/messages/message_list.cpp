@@ -2821,7 +2821,9 @@ std::vector<Ts> MessageList::threadRoots(Ts except) const {
     return out;
 }
 
-bool MessageList::openMenu(Ts ts, ui::PointF at, const std::string &link) {
+bool MessageList::openMenu(Ts ts, ui::PointF at, const std::string &link, ui::Menu **popup) {
+    if (popup)
+        *popup = nullptr;
     if (!window())
         return false;
     std::vector<ui::MenuItem> items = menuItems(ts, at);
@@ -2837,10 +2839,14 @@ bool MessageList::openMenu(Ts ts, ui::PointF at, const std::string &link) {
     }
     std::weak_ptr<char> alive = _alive;
     const ConvRef       conv  = _conv;
-    ui::Menu::popupAt(*window(), at, std::move(items), [this, alive, conv, ts, at, link](int id) {
-        if (!alive.expired() && conv == _conv)
-            runMenuAction(ts, id, link, at);
-    });
+    ui::Menu           *menu  = ui::Menu::popupAt(
+        *window(), at, std::move(items), [this, alive, conv, ts, at, link](int id) {
+            if (!alive.expired() && conv == _conv)
+                runMenuAction(ts, id, link, at);
+        }
+    );
+    if (popup)
+        *popup = menu;
     return true;
 }
 

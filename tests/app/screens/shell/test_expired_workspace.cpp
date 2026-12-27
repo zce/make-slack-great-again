@@ -509,3 +509,271 @@ TEST("expired workspace: destroying Accounts does not stop later background deli
         app->pump(2);
     CHECK(called);
 }
+
+TEST("expired workspace: a pending notification switched during activation leaves the workspace consistent") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "users.list":{"ok":true,"members":[{"id":"UME","name":"me"}],"response_metadata":{"next_cursor":""}},
+            "users.getPresence":{"ok":true,"presence":"active"},
+            "stars.list":{"ok":true,"items":[]},
+            "emoji.list":{"ok":true,"emoji":{}},
+            "usergroups.list":{"ok":true,"usergroups":[]},
+            "conversations.history":{"ok":true,"has_more":false,"messages":[]}
+        })")
+            .ok()
+    );
+    fakeslack::script(
+        "auth.test",
+        R"([
+            {"ok":true,"team_id":"TPENDA","team":"Pending A","user_id":"UME","url":"https://pending-a.slack.com/"},
+            {"__delay":0.9,"ok":true,"team_id":"TPENDB","team":"Pending B","user_id":"UME","url":"https://pending-b.slack.com/"}
+        ])"
+    );
+    fakeslack::script(
+        "users.conversations",
+        R"([
+            {"ok":true,"channels":[
+                {"id":"CA0","name":"ca0","is_channel":true,"is_member":true},
+                {"id":"CA1","name":"ca1","is_channel":true,"is_member":true}],
+             "response_metadata":{"next_cursor":""}},
+            {"ok":true,"channels":[
+                {"id":"CB0","name":"cb0","is_channel":true,"is_member":true},
+                {"id":"CB1","name":"cb1","is_channel":true,"is_member":true},
+                {"id":"CB2","name":"cb2","is_channel":true,"is_member":true}],
+             "response_metadata":{"next_cursor":""}}
+        ])"
+    );
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    const std::string   dir = base::test::makeTempDir("msga_pending_activate_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    const auto        saveRecord = [&](const char *team, const char *name) {
+        slack::Credentials c;
+        c.teamId    = std::string(team) + std::to_string(base::monotonicMs());
+        c.teamName  = name;
+        c.token     = "xoxc-fixture";
+        c.cookie    = "xoxd-fixture";
+        return slack::toRecord(c);
+    };
+    const auth::WorkspaceRecord recA = saveRecord("TPENDA", "Pending A");
+    const auth::WorkspaceRecord recB = saveRecord("TPENDB", "Pending B");
+    const std::string           keyA = recA.key(), keyB = recB.key();
+    const auto                  seedCache = [&](
+        const std::string &key, const std::vector<std::string> &ids, const std::string &last
+    ) {
+        model::Store          saved;
+        cache::WorkspaceCache disk(
+            app->platform(), saved, cache::WorkspaceCache::dirFor(app->platform(), key)
+        );
+        json::Document metadata;
+        disk.load(&metadata);
+        for (const std::string &id : ids) {
+            model::Conversation c;
+            c.id            = id;
+            c.name          = id;
+            c.member        = true;
+            c.hasMoreBefore = false;
+            saved.addConversation(std::move(c));
+        }
+        disk.setLastConversation(saved.findConversation(last));
+        disk.close(true);
+    };
+    // B's cache lacks CB0 (the target arrives with its roster) and remembers
+    // CB1 as its last chat; A remembers CA1 (index 1).
+    seedCache(keyA, {"CA0", "CA1"}, "CA1");
+    seedCache(keyB, {"CB1", "CB2"}, "CB1");
+    const int64_t now = base::nowSecs();
+    const std::string route =
+        std::string(R"({"nextId":50,"entries":[{"id":49,"key":")") + keyB +
+        R"(","convId":"CB0","postedAt":)" + std::to_string(now) + R"(}]})";
+    REQUIRE(file::writeAtomic(path, route, 0600));
+    ui::Window     win(plat::WindowDesc{});
+    shell::Shell   sh(ctx, win, settings, {}, path);
+    net::Client    client(app->platform());
+    shell::Accounts accounts(ctx, sh, win, settings, {}, none, client, {});
+    sh.onSwitchWorkspace = [&accounts](const std::string &key) { accounts.switchTo(key); };
+    accounts.store().save(recA);
+    accounts.store().save(recB);
+    accounts.store().setActive(keyA);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    // A's initial roster is consumed before the click; then the click targets
+    // B while its roster/target conversation is still missing (pending).
+    REQUIRE(waitFor([&] { return fakeslack::Log().count("users.conversations") >= 1; }, 2000));
+    app->pump(5);
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = 49;
+    sh.handleAppEvent(click);
+    REQUIRE(waitFor([&] {
+        const model::ConvRef cur = sh.current();
+        return cur != model::kNoConv && ctx.store().conversation(cur).id == "CB1";
+    }, 1000));
+    // The user switches back to A while the click for B is still pending:
+    // A's activation must not open A's cached last-conversation index in B.
+    accounts.switchTo(keyA);
+    for (int i = 0; i < 100; ++i)
+        app->pump(2);
+    const auto live = sh.liveWorkspaces();
+    const auto findLive = [&](const std::string &key) -> const shell::Shell::LiveWorkspace * {
+        for (const auto &w : live)
+            if (w.key == key)
+                return &w;
+        return nullptr;
+    };
+    const auto *b = findLive(keyB);
+    REQUIRE(b != nullptr);
+    CHECK(b->store == &ctx.store());
+    // Still B's own last chat (CB1), not CB2 opened from A's ConvRef; the
+    // click route is still pending because CB0 has not arrived yet.
+    CHECK_STR(ctx.store().conversation(sh.current()).id, "CB1");
+    sh.saveState(true);
+    std::string savedText;
+    REQUIRE(file::readAll(path, &savedText));
+    CHECK(savedText.find(R"("id":49)") != std::string::npos);
+    // B connects and its roster brings CB0: the pending click now lands on it
+    // and its route is consumed once.
+    REQUIRE(waitFor([&] {
+        const model::ConvRef cur = sh.current();
+        return cur != model::kNoConv && ctx.store().conversation(cur).id == "CB0" &&
+               ctx.store().me != model::kNoUser;
+    }, 5000));
+    CHECK_STR(ctx.store().conversation(sh.current()).id, "CB0");
+    sh.saveState(true);
+    REQUIRE(file::readAll(path, &savedText));
+    CHECK(savedText.find(R"("id":49)") == std::string::npos);
+}
+
+TEST("expired workspace: signing out an unattached workspace withdraws its notification route") {
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    plat::TestHooks *hooks = app->platform().testHooks();
+    REQUIRE(hooks);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    const std::string   dir = base::test::makeTempDir("msga_notify_unattached_accounts_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    slack::Credentials c;
+    c.teamId = "TUNATTACHED" + std::to_string(base::monotonicMs());
+    c.token  = "xoxc-fixture";
+    c.cookie = "xoxd-fixture";
+    const auto rec = slack::toRecord(c);
+    const auto key = rec.key();
+    const int64_t now = base::nowSecs();
+    const std::string text =
+        std::string(R"({"nextId":12,"entries":[{"id":11,"key":")") + key +
+        R"(","convId":"CGONE","postedAt":)" + std::to_string(now) + R"(}]})";
+    REQUIRE(file::writeAtomic(path, text, 0600));
+    ui::Window     win(plat::WindowDesc{});
+    shell::Shell   sh(ctx, win, settings, {}, path);
+    net::Client    client(app->platform());
+    shell::Accounts accounts(ctx, sh, win, settings, {}, none, client, {});
+    accounts.store().save(rec);
+    plat::Notification n;
+    n.title = "Unattached";
+    n.body  = "notice";
+    REQUIRE(app->platform().notify(11, n));
+    plat::TestHooks::NotificationProbe probe;
+    REQUIRE(hooks->notificationProbe(11, &probe));
+    accounts.signOut(key);
+    CHECK(!hooks->notificationProbe(11, &probe));
+    sh.saveState(true);
+    std::string saved;
+    REQUIRE(file::readAll(path, &saved));
+    CHECK(saved.find(R"("id":11)") == std::string::npos);
+    CHECK(saved.find(key) == std::string::npos);
+}
+
+TEST("expired workspace: forwarding with only read-only workspaces says so") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "auth.test":{"ok":false,"error":"invalid_auth"},
+            "users.conversations":{"ok":false,"error":"invalid_auth"}
+        })")
+            .ok()
+    );
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    ui::Window          win(plat::WindowDesc{});
+    shell::Shell        sh(ctx, win, settings, {});
+    net::Client         client(app->platform());
+    shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    slack::Credentials c;
+    c.teamId = "TFWDONLY" + std::to_string(base::monotonicMs());
+    c.token  = "xoxc-fixture";
+    c.cookie = "xoxd-fixture";
+    const auto rec = slack::toRecord(c);
+    const auto key = rec.key();
+    accounts.store().save(rec);
+    {
+        model::Store          saved;
+        cache::WorkspaceCache disk(
+            app->platform(), saved, cache::WorkspaceCache::dirFor(app->platform(), key)
+        );
+        json::Document metadata;
+        disk.load(&metadata);
+        model::Conversation channel;
+        channel.id            = "C1";
+        channel.name          = "general";
+        channel.hasMoreBefore = false;
+        const auto conv       = saved.addConversation(std::move(channel));
+        disk.track(conv);
+        model::Message msg;
+        msg.ts   = 1780000000000099;
+        msg.text = "cached";
+        saved.addMessage(conv, std::move(msg));
+        disk.setLastConversation(conv);
+        disk.close(true);
+    }
+    accounts.store().setActive(key);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    REQUIRE(waitFor([&] {
+        return sh.signedIn() && !sh.waiting() && ctx.store().findConversation("C1") != model::kNoConv;
+    }));
+    REQUIRE(waitFor([&] { return sh.workspaceNeedsSignIn(); }));
+    const model::ConvRef conv = ctx.store().findConversation("C1");
+    REQUIRE(conv != model::kNoConv);
+    const auto live = sh.liveWorkspaces();
+    REQUIRE(!live.empty());
+    for (const auto &w : live)
+        CHECK(w.backend && !w.backend->capabilities().send);
+    const model::Ts ts = ctx.store().conversation(conv).messages.back().ts;
+    ctx.forwardMessage(conv, ts, {});
+    app->pump(5);
+    CHECK(win.topPopup() == nullptr);
+    CHECK(sh.errorBanner()->visible());
+    CHECK_STR(sh.errorBanner()->text(), "You can't forward messages in a read-only workspace.");
+}

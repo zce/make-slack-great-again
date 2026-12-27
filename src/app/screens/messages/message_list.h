@@ -191,7 +191,9 @@ public:
     // Tests: how many times a message row was (re)bound so far.
     int                   rowBinds() const { return _rowBinds; }
     bool                  flashing(Ts ts) const { return ts == _flashTs; }
-    bool                  openMenu(Ts ts, ui::PointF windowPos, const std::string &link = {});
+    bool                  openMenu(
+        Ts ts, ui::PointF windowPos, const std::string &link = {}, ui::Menu **popup = nullptr
+    );
     // The menus as data, and what their items do (tests drive these). Items,
     // order, wording and icons are in message_list.cpp.
     enum MenuId : int {

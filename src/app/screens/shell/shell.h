@@ -726,6 +726,8 @@ private:
         std::string token;
         int64_t     at       = 0; // base::nowSecs(), for stale cleanup
         bool        restored = false; // window already brought forward once
+        bool        switchQueued = false; // a workspace switch is posted
+        bool        switchTried  = false; // resolving just after that switch
     };
     std::unordered_map<uint64_t, PendingNotification> _pendingNotifications;
     bool                                              _resolvingNotification = false;

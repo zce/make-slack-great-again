@@ -953,6 +953,52 @@ TEST("shell: a failed channel creation after a workspace switch stays silent") {
     h.ctx.store.setTarget(h.store);
 }
 
+TEST("shell: unrelated navigation does not cancel Find or Create dialog actions") {
+    Harness h;
+    // Find a channel: the row is picked after an unrelated navigation cancel.
+    const ConvRef random = h.conv("C0RANDOM");
+    h.store.updateConversation(random, [](Conversation &c) { c.member = false; });
+    h.sh->openBrowseDialog(0);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "rand");
+    h.sh->showTab(0);
+    press(*h.win, K::Down);
+    press(*h.win, K::Enter);
+    pump(30);
+    CHECK(h.win->topPopup() == nullptr);
+    CHECK(h.store.conversation(random).member);
+    CHECK(h.sh->current() == random);
+
+    // Find people: the DM opens despite the same unrelated navigation.
+    h.sh->openBrowseDialog(1);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "jonas");
+    h.sh->showTab(0);
+    press(*h.win, K::Down);
+    press(*h.win, K::Enter);
+    pump(30);
+    CHECK(h.sh->current() == h.conv("D0JONAS"));
+
+    // Create a channel.
+    h.sh->openCreateChannel();
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    h.sh->showTab(0);
+    typeInto(*h.win, "new-room");
+    press(*h.win, K::Enter);
+    pump();
+    ui::View *create = findButton(h.win->topPopup(), "Create");
+    REQUIRE(create != nullptr);
+    static_cast<ui::Clickable *>(create)->activate();
+    pump(30);
+    bool made = false;
+    for (ConvRef c = 0; c < h.store.conversationCount(); ++c)
+        made = made || h.store.conversation(c).name == "new-room";
+    CHECK(made);
+}
+
 TEST("shell: choosing a find-channel row after a workspace switch does not join the new workspace") {
     Harness h;
     const ConvRef random = h.conv("C0RANDOM");

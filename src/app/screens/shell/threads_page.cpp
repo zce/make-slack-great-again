@@ -530,7 +530,6 @@ void ThreadsPage::removeCard(size_t index) {
     _cards.erase(_cards.begin() + static_cast<ptrdiff_t>(index));
     if (c->parent())
         _list->remove(c);
-    ++_markAllGen; // a pending Mark all's rollback snapshot no longer names live cards
     applyFilter();
     refreshMarkAll();
 }
@@ -626,17 +625,28 @@ void ThreadsPage::markAllRead() {
     // The cards first (each its own thread's cursor), then the rest the
     // service counts. All at once, without waiting for the answer.
     struct Snapshot {
-        Card *card;
-        Ts    lastRead;
-        bool  visible;
+        ConvRef conv;
+        Ts      root;
+        Ts      lastRead;
+        Ts      markedRead;
+        bool    visible;
     };
     std::vector<Snapshot> before;
     before.reserve(_cards.size());
     for (Card *c : _cards)
-        before.push_back({c, c->lastRead(), c->visible()});
+        before.push_back({c->conv(), c->root(), c->lastRead(), c->lastRead(), c->visible()});
     for (Card *c : _cards)
         if (c->unread())
             c->markRead();
+    const auto findCard = [this](ConvRef conv, Ts root) -> Card * {
+        for (Card *c : _cards)
+            if (c->conv() == conv && c->root() == root)
+                return c;
+        return nullptr;
+    };
+    for (Snapshot &s : before)
+        if (Card *c = findCard(s.conv, s.root))
+            s.markedRead = c->lastRead();
     if (_unreadOnly) {
         for (Card *c : _cards)
             c->setVisible(false);
@@ -654,8 +664,22 @@ void ThreadsPage::markAllRead() {
                 return;
             if (!ok) {
                 for (const Snapshot &s : before) {
-                    s.card->restoreRead(s.lastRead);
-                    s.card->setVisible(s.visible);
+                    Card *c = nullptr;
+                    for (Card *x : _cards)
+                        if (x->conv() == s.conv && x->root() == s.root) {
+                            c = x;
+                            break;
+                        }
+                    if (!c)
+                        continue; // removed meanwhile
+                    if (c->lastRead() != s.markedRead) {
+                        // Read further meanwhile: keep the newer read state.
+                        if (_unreadOnly)
+                            c->setVisible(c->unread());
+                        continue;
+                    }
+                    c->restoreRead(s.lastRead);
+                    c->setVisible(s.visible);
                 }
                 setStatus(tr("Couldn't mark threads as read. Try again later."));
             }
