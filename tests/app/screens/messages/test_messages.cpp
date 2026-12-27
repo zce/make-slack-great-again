@@ -7569,6 +7569,64 @@ TEST("messages: saved scroll anchors are scoped to the workspace's conversation 
     CHECK(e.list->list().lastVisible() == int(e.list->items().size()) - 1);
 }
 
+
+TEST("messages: clearing a fixed snapshot does not overwrite the conversation's reading anchor") {
+    Env e(false);
+    const int64_t start = sameDayStart(7200);
+    std::vector<model::Message> first;
+    for (int i = 0; i < 60; ++i)
+        first.push_back(msg(0, start + i * 60, "first workspace message"));
+    const ConvRef c = addConv(e.store, std::move(first));
+    model::Conversation other;
+    other.id            = "C2";
+    other.name          = "other";
+    other.hasMoreBefore = false;
+    const ConvRef c2    = e.store.addConversation(std::move(other));
+    e.list->showConversation(c);
+    pump(8);
+    REQUIRE(e.list->list().canScroll());
+    const Ts anchorTs = model::Ts(start + 20 * 60) * 1000000;
+    int      anchorIndex = -1;
+    for (size_t i = 0; i < e.list->items().size(); ++i)
+        if (e.list->items()[i].ts == anchorTs && e.list->items()[i].kind == Kind::Message)
+            anchorIndex = int(i);
+    REQUIRE(anchorIndex >= 0);
+    e.list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!e.list->list().pinned());
+    e.list->showConversation(c2);
+    pump(4);
+    const model::Message *otherMsg = e.store.findMessage(c, model::Ts(start + 55 * 60) * 1000000);
+    REQUIRE(otherMsg != nullptr);
+    // What OverviewPage::closeMenu() does to its hidden fixed MessageList.
+    std::vector<model::Message> copies;
+    copies.push_back(otherMsg->clone());
+    e.list->showFixed(c, std::move(copies));
+    pump(2);
+    e.list->clear();
+    e.list->showConversation(c);
+    pump(10);
+    CHECK_FALSE(e.list->list().pinned());
+    const int after = e.list->list().firstVisible();
+    REQUIRE(after >= 0 && size_t(after) < e.list->items().size());
+    CHECK(e.list->items()[size_t(after)].ts == anchorTs);
+    CHECK(after == anchorIndex);
+
+    // A fixed list switched straight to a conversation must not save the
+    // hidden snapshot position as that conversation's anchor either.
+    copies.clear();
+    copies.push_back(otherMsg->clone());
+    e.list->showFixed(c, std::move(copies));
+    pump(2);
+    e.list->showConversation(c);
+    pump(10);
+    CHECK_FALSE(e.list->list().pinned());
+    const int after2 = e.list->list().firstVisible();
+    REQUIRE(after2 >= 0 && size_t(after2) < e.list->items().size());
+    CHECK(e.list->items()[size_t(after2)].ts == anchorTs);
+    CHECK(after2 == anchorIndex);
+}
+
 TEST("messages: dismissed previews, folded images and expanded cards clear on switch, clear and remove") {
     Env e(false);
     const int64_t t0 = sameDayStart(3600);

@@ -69,6 +69,8 @@ public:
     static void          setSlowDelayForTest(int ms);
     // Tests make the next `count` file writes fail (0: off).
     static void          setFailWritesForTest(int count);
+    // Tests pause a file write before it starts (runs on the writer; null: off).
+    static void          setWriteHookForTest(prim::Fn<void(std::string_view)> hook);
 
     // `dir` is this workspace's directory (dirFor); "" keeps nothing.
     WorkspaceCache(plat::App &app, model::Store &store, std::string dir);

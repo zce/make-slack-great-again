@@ -1032,12 +1032,14 @@ void MessageList::subscribe() {
 }
 
 void MessageList::clear() {
+    const bool wasFixed = _fixedMode;
     _fixed.clear();
     _fixedMode     = false;
     _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
-    saveAnchor();
+    if (!wasFixed)
+        saveAnchor();
     clearUiState();
     clearSelection();
     if (_observer)
@@ -1069,12 +1071,14 @@ void MessageList::clear() {
 
 void MessageList::showConversation(ConvRef conv) {
     hideToolbar();
+    const bool wasFixed = _fixedMode;
     _fixed.clear();
     _fixedMode     = false;
     _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
-    saveAnchor(); // where the one we leave was left
+    if (!wasFixed)
+        saveAnchor(); // where the one we leave was left
     _selAnchor = _selFocus = {};
     _selDragging           = false;
     stopDragScroll();
@@ -1125,12 +1129,14 @@ void MessageList::showConversation(ConvRef conv) {
 
 void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     hideToolbar();
+    const bool wasFixed = _fixedMode;
     _fixed.clear();
     _fixedMode     = false;
     _fixedMenuFull = false;
     _fitH      = 0;
     cancelFixedClick();
-    saveAnchor();
+    if (!wasFixed)
+        saveAnchor();
     _selAnchor = _selFocus = {};
     _selDragging           = false;
     stopDragScroll();

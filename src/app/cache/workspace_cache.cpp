@@ -31,6 +31,16 @@ std::atomic<uint32_t> g_clearGen{0};
 int                   g_slowDelayMs = WorkspaceCache::kSlowDelayMs;
 std::atomic<int>      g_failWritesForTest{0};
 
+struct WriteHook {
+    base::Mutex                      mutex;
+    prim::Fn<void(std::string_view)> fn;
+};
+
+WriteHook &writeHook() {
+    static WriteHook *h = new WriteHook;
+    return *h;
+}
+
 // Held around every cache file write and every wipe: a wipe never races a
 // write under way on a worker (it would bring the directory back), and two
 // writes of one file never cross. Never destroyed: a worker may still hold
@@ -502,6 +512,7 @@ void readUsergroups(const json::Value &arr, std::vector<model::Store::Usergroup>
 struct WorkspaceCache::Disk {
     struct File {
         std::string name, data;
+        uint64_t    hash = 0;
     };
     std::string              dir;
     uint32_t                 clearGen = 0;
@@ -510,10 +521,43 @@ struct WorkspaceCache::Disk {
     // Failed files keep their bytes for the next flush()/close(true); a drain
     // itself never retries them in a loop.
     std::vector<File> failed;
+    // The newest content asked for per file: a write, failed write or retry
+    // for an older hash is stale and must not reach the disk or the retry list.
+    std::unordered_map<std::string, uint64_t> latest;
     bool              draining = false; // a worker is asked to drain
     bool              closed   = false; // close(false): drop and write nothing more
 
+    bool currentLocked(const File &f) const {
+        const auto it = latest.find(f.name);
+        return it == latest.end() || it->second == f.hash;
+    }
+    bool queuedLocked(const std::string &name) const {
+        for (const File &q : queue)
+            if (q.name == name)
+                return true;
+        return false;
+    }
+    bool popCurrentLocked(File *out) {
+        while (!queue.empty()) {
+            *out = std::move(queue.front());
+            queue.erase(queue.begin());
+            if (currentLocked(*out))
+                return true;
+        }
+        return false;
+    }
+
     bool writeFile(const File &f) {
+        {
+            WriteHook &h = writeHook();
+            prim::Fn<void(std::string_view)> hook;
+            {
+                base::Lock lock(h.mutex);
+                hook = h.fn;
+            }
+            if (hook)
+                hook(f.name);
+        }
         if (const int left = g_failWritesForTest.load(std::memory_order_relaxed); left > 0) {
             int expected = left;
             if (g_failWritesForTest.compare_exchange_strong(
@@ -528,7 +572,7 @@ struct WorkspaceCache::Disk {
         if (ok) {
             base::Lock lock(mutex);
             for (size_t i = 0; i < failed.size();) {
-                if (failed[i].name == f.name)
+                if (failed[i].name == f.name && failed[i].hash == f.hash)
                     failed.erase(failed.begin() + long(i));
                 else
                     ++i;
@@ -537,7 +581,7 @@ struct WorkspaceCache::Disk {
         }
         LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
         base::Lock lock(mutex);
-        if (closed)
+        if (closed || !currentLocked(f) || queuedLocked(f.name))
             return;
         bool replaced = false;
         for (File &x : failed)
@@ -557,12 +601,10 @@ struct WorkspaceCache::Disk {
             File f;
             {
                 base::Lock lock(mutex);
-                if (closed || queue.empty()) {
+                if (closed || !popCurrentLocked(&f)) {
                     draining = false;
                     return;
                 }
-                f = std::move(queue.front());
-                queue.erase(queue.begin());
             }
             if (clearGen != g_clearGen.load())
                 continue; // Clear cache ran since: nothing more
@@ -580,10 +622,8 @@ struct WorkspaceCache::Disk {
                 File f;
                 {
                     base::Lock lock(mutex);
-                    if (queue.empty())
+                    if (!popCurrentLocked(&f))
                         return;
-                    f = std::move(queue.front());
-                    queue.erase(queue.begin());
                 }
                 if (clearGen != g_clearGen.load())
                     continue;
@@ -595,7 +635,8 @@ struct WorkspaceCache::Disk {
         {
             base::Lock lock(mutex);
             for (File &f : failed)
-                queue.push_back(std::move(f));
+                if (currentLocked(f) && !queuedLocked(f.name))
+                    queue.push_back(std::move(f));
             failed.clear();
         }
         pass(); // the one bounded retry of failed files
@@ -630,6 +671,12 @@ void WorkspaceCache::setSlowDelayForTest(int ms) {
 
 void WorkspaceCache::setFailWritesForTest(int count) {
     g_failWritesForTest = count > 0 ? count : 0;
+}
+
+void WorkspaceCache::setWriteHookForTest(prim::Fn<void(std::string_view)> hook) {
+    WriteHook &h = writeHook();
+    base::Lock lock(h.mutex);
+    h.fn = std::move(hook);
 }
 
 WorkspaceCache::~WorkspaceCache() {
@@ -1036,15 +1083,23 @@ void WorkspaceCache::write(const char *name, std::string data) {
         if (d.closed)
             return;
         _written[name] = h;
-        bool queued    = false;
+        d.latest[name] = h;
+        for (size_t i = 0; i < d.failed.size();) {
+            if (d.failed[i].name == name)
+                d.failed.erase(d.failed.begin() + long(i));
+            else
+                ++i;
+        }
+        bool queued = false;
         for (Disk::File &f : d.queue)
             if (f.name == name) { // still waiting: the newer bytes instead
                 f.data = std::move(data);
+                f.hash = h;
                 queued = true;
                 break;
             }
         if (!queued)
-            d.queue.push_back({name, std::move(data)});
+            d.queue.push_back({name, std::move(data), h});
         if (d.draining)
             return;
         d.draining = true;
@@ -1082,14 +1137,9 @@ void WorkspaceCache::writePending() {
         if (d.closed)
             return;
         for (Disk::File &f : d.failed) {
-            bool queued = false;
-            for (const Disk::File &q : d.queue)
-                if (q.name == f.name) {
-                    queued = true;
-                    break;
-                }
-            if (!queued)
-                d.queue.push_back(std::move(f));
+            if (!d.currentLocked(f) || d.queuedLocked(f.name))
+                continue;
+            d.queue.push_back(std::move(f));
         }
         d.failed.clear();
         if (!d.queue.empty() && !d.draining) {

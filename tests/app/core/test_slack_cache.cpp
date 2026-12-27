@@ -12,9 +12,11 @@
 #include "support/test.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -1157,6 +1159,99 @@ TEST("slack cache: close(true) retries a failed final write once") {
     std::string text;
     REQUIRE(file::readAll(metaPath, &text));
     CHECK(text.find("\"v\"") != std::string::npos);
+    wipe();
+}
+
+
+TEST("slack cache: a stale failed write cannot overwrite newer bytes") {
+    wipe();
+    const std::string dir      = cacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    struct Gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     calls     = 0;
+        bool                    release1  = false;
+        bool                    release2  = false;
+        bool waitFor(int n, int ms = 5000) {
+            std::unique_lock lock(mutex);
+            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return calls >= n; });
+        }
+        void enter(std::string_view name) {
+            if (name != "meta.json")
+                return;
+            std::unique_lock lock(mutex);
+            const int        n = ++calls;
+            cv.notify_all();
+            if (n == 1)
+                cv.wait(lock, [&] { return release1; });
+            else if (n == 2)
+                cv.wait(lock, [&] { return release2; });
+        }
+        void releaseFirst() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseSecond() {
+            {
+                std::lock_guard lock(mutex);
+                release2 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseAll() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = release2 = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    model::Store          s;
+    cache::WorkspaceCache wc(app(), s, dir);
+    struct Cleanup {
+        std::shared_ptr<Gate> gate;
+        ~Cleanup() {
+            if (gate)
+                gate->releaseAll();
+            cache::WorkspaceCache::setWriteHookForTest(nullptr);
+            cache::WorkspaceCache::setFailWritesForTest(0);
+            model::waitBackground();
+        }
+    } cleanup{gate};
+    REQUIRE(!wc.load(nullptr));
+    cache::WorkspaceCache::setWriteHookForTest(
+        [gate](std::string_view name) { gate->enter(name); }
+    );
+    model::Conversation c;
+    c.id     = "C1";
+    c.name   = "general";
+    c.member = true;
+    const ConvRef ref = s.addConversation(std::move(c));
+    s.setDraft(ref, 0, "stale-draft", {});
+    wc.flush(); // queues roster and meta; meta v1 blocks in the write hook
+    REQUIRE(gate->waitFor(1));
+    // v1 is in flight; queue v2 for the same file while it is out of the queue.
+    s.setDraft(ref, 0, "fresh-draft", {});
+    wc.flush();
+    // Let v1 fail; the worker then pops v2 and blocks in the write hook.
+    cache::WorkspaceCache::setFailWritesForTest(1);
+    gate->releaseFirst();
+    REQUIRE(gate->waitFor(2));
+    // Flushing while v2 is in flight must not put the stale v1 failure back.
+    wc.flush();
+    gate->releaseSecond();
+    // close(true) waits out the worker and drains anything still queued.
+    wc.close(true);
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("fresh-draft") != std::string::npos);
+    CHECK(text.find("stale-draft") == std::string::npos);
     wipe();
 }
 

@@ -674,12 +674,11 @@ void ThreadsPage::markAllRead() {
                         continue; // removed meanwhile
                     if (c->lastRead() != s.markedRead) {
                         // Read further meanwhile: keep the newer read state.
-                        if (_unreadOnly)
-                            c->setVisible(c->unread());
+                        c->setVisible(_unreadOnly ? c->unread() : s.visible);
                         continue;
                     }
                     c->restoreRead(s.lastRead);
-                    c->setVisible(s.visible);
+                    c->setVisible(_unreadOnly ? c->unread() : s.visible);
                 }
                 setStatus(tr("Couldn't mark threads as read. Try again later."));
             }

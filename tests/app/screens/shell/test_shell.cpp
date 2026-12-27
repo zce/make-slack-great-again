@@ -4990,6 +4990,94 @@ TEST("threads page: Mark all failure keeps a read advanced meanwhile") {
     CHECK_FALSE(now->visible());
 }
 
+
+TEST("threads page: Mark all failure keeps a reply that arrived meanwhile visible") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const ConvRef unreadConv = page.card(0).conv();
+    const Ts      unreadRoot = page.card(0).root();
+    const ConvRef readConv   = page.card(1).conv();
+    const Ts      readRoot   = page.card(1).root();
+    const auto   *replies    = h.store.replies(unreadConv, unreadRoot);
+    REQUIRE(replies && !replies->empty());
+    const auto *readReplies = h.store.replies(readConv, readRoot);
+    REQUIRE(readReplies && !readReplies->empty());
+    REQUIRE(rb.canMarkThreadUnread(unreadConv, unreadRoot));
+    // This Holding backend never connected, so prime its read cursor: the
+    // second card starts read and hidden under Unread only.
+    rb.markThreadRead(readConv, readRoot, readReplies->back().ts);
+    rb.markThreadUnread(unreadConv, unreadRoot, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *unreadCard = findCard(page, unreadConv, unreadRoot);
+    auto *readCard   = findCard(page, readConv, readRoot);
+    REQUIRE(unreadCard != nullptr && readCard != nullptr);
+    REQUIRE(unreadCard->unread());
+    REQUIRE(!readCard->unread());
+    const Ts oldRead = readCard->lastRead();
+    page.setUnreadOnly(true);
+    REQUIRE(unreadCard->visible());
+    CHECK_FALSE(readCard->visible());
+    REQUIRE(page.markAllButton()->enabled());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    CHECK_FALSE(readCard->visible());
+    // A new reply lands on the originally read/hidden card while Mark all
+    // is in flight: it becomes unread and is shown by the filter.
+    const Message *rootMsg = h.store.findMessage(readConv, readRoot);
+    const Ts       latest  = std::max(readRoot, rootMsg ? rootMsg->latestReply : Ts(0));
+    Message        fresh;
+    fresh.ts       = latest + 60000000;
+    fresh.threadTs = readRoot;
+    fresh.user     = h.store.findUser("U0JONAS");
+    REQUIRE(fresh.user != kNoUser);
+    fresh.text     = "new reply during mark all";
+    h.store.addMessage(readConv, std::move(fresh));
+    REQUIRE(readCard->unread());
+    REQUIRE(readCard->visible());
+    REQUIRE(readCard->lastRead() == oldRead);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(unreadCard->unread());
+    CHECK(unreadCard->visible());
+    CHECK(readCard->unread());
+    CHECK(readCard->newPill()->visible());
+    CHECK(readCard->visible());
+    CHECK(readCard->lastRead() == oldRead);
+    CHECK(page.shownCount() >= 2);
+    CHECK(page.markAllButton()->enabled());
+}
+
 TEST("threads page: a reload or clear invalidates an in-flight Mark all failure") {
     struct Holding : fake::FakeBackend {
         using FakeBackend::FakeBackend;
@@ -7763,6 +7851,63 @@ TEST("activity and saved pages: an open message menu survives a rebuild and clos
     pump();
     CHECK(w.win->topPopup() == nullptr);
 }
+
+
+#ifdef MSGA_HAVE_MESSAGES
+TEST("saved page: closing a message menu keeps the conversation's reading anchor") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef eng    = h.conv("C0ENG");
+    REQUIRE(design != kNoConv && eng != kNoConv);
+    auto *list = static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(list != nullptr);
+    h.sh->open(design);
+    pump(10);
+    REQUIRE(list->list().canScroll());
+    int anchorIndex = -1;
+    for (int i = int(list->items().size()) / 3; i < int(list->items().size()); ++i) {
+        using Kind = screens::MessageList::ItemKind;
+        if (list->items()[size_t(i)].kind == Kind::Message) {
+            anchorIndex = i;
+            break;
+        }
+    }
+    REQUIRE(anchorIndex >= 0);
+    const Ts anchorTs = list->items()[size_t(anchorIndex)].ts;
+    list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!list->list().pinned());
+    // Save that anchor by leaving for another conversation.
+    h.sh->open(eng);
+    pump(6);
+    const Ts savedTs = h.store.conversation(design).messages.back().ts;
+    REQUIRE(savedTs != anchorTs);
+    h.backend.setSaved(design, savedTs, true);
+    pump(4);
+    h.sh->showPage(shell::Shell::Page::Saved);
+    pump(10);
+    shell::SavedPage &saved = *h.sh->savedPage();
+    REQUIRE(saved.cardCount() == 1);
+    const ui::RectF r = saved.card(0)->windowRect();
+    auto           *hooks = app().platform().testHooks();
+    hooks->injectPointerMove(h.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+    hooks->injectButton(h.win->native(), plat::Button::Right, true);
+    hooks->injectButton(h.win->native(), plat::Button::Right, false);
+    REQUIRE(until([&] { return h.win->topPopup() != nullptr; }));
+    // Hiding the page closes the menu and clears its hidden fixed list.
+    h.sh->showPage(shell::Shell::Page::Activity);
+    pump(8);
+    CHECK(h.win->topPopup() == nullptr);
+    h.sh->open(design);
+    pump(10);
+    REQUIRE(list->conversation() == design);
+    CHECK_FALSE(list->list().pinned());
+    const int first = list->list().firstVisible();
+    REQUIRE(first >= 0 && size_t(first) < list->items().size());
+    CHECK(list->items()[size_t(first)].ts == anchorTs);
+    CHECK(first == anchorIndex);
+}
+#endif
 
 TEST("message jumps: a permalink without thread metadata can still reach a cold reply") {
     TwoWorkspaces w;
