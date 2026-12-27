@@ -1258,8 +1258,14 @@ struct SlackBackend::Write {
         std::vector<model::Message> page;
         page.push_back(std::move(m));
         store().addPage(conv, std::move(page)); // a page: no unread bump
-        if (root)                               // addPage leaves the root's counter alone
-            store().updateMessage(conv, root, [](model::Message &r) { ++r.replyCount; });
+        if (root) {                             // addPage leaves the root's derived fields alone
+            const auto timeline = store().threadTimeline(conv, root);
+            const Ts   latest   = timeline.empty() ? 0 : timeline.back()->ts;
+            store().updateMessage(conv, root, [latest](model::Message &r) {
+                ++r.replyCount;
+                r.latestReply = latest;
+            });
+        }
     }
 
     // ── Saved items (saved.*: "Save for later" and "Remind me") ─────────────

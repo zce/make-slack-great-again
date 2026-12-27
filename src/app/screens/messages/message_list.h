@@ -167,6 +167,8 @@ public:
     enum class State : uint8_t { None, Loading, Reconnecting, Empty, Error };
     State              state() const;
     std::string        stateText() const;
+    // Retries the failed first page or thread load (clicking the error state).
+    void               retry();
     const std::string &typingText() const;
     // The shell shows typing in its own indicator above the
     // composer: off, the list keeps no typing row.
@@ -270,6 +272,9 @@ public:
     // thread: hidden (Store::threadHidden).
     bool               threadHiddenHere(Ts root) const;
     bool               inlineOpen(Ts root) const { return has(_inlineThreads, root); }
+    bool               inlineFailed(Ts root) const { return has(_inlineFailed, root); }
+    bool               inlineLoaded(Ts root) const;
+    void               retryInline(Ts root);
     void               replyBarClicked(Ts root);
     // Link previews off (Settings), or dismissed with the "×".
     bool               attachmentHidden(const model::Message &m, size_t index) const;
@@ -356,6 +361,7 @@ private:
     void        rowsChanged(int index, int n); // itemsChanged, new epoch
     void        resetRows();                   // reset, new epoch
     void        loadInline(Ts root);
+    void        pruneSelection();
     void        copySelection();
     bool        selectionAt(Ts ts, ui::PointF windowPos) const;
     // The list's keys, before it scrolls: Up/Down choose a message.
@@ -429,6 +435,7 @@ private:
     MessageRow                *_rows = nullptr; // every message row (live, kept, spare), linked
     bool                       _loadingOlder = false, _loadingThread = false;
     bool                       _threadLoadPending = false;
+    bool                       _threadFailed = false;  // a thread load failed: show Error, retry
     bool                       _historyFailed = false; // a first page failed: stop auto-paging
     State                      _workspaceState = State::None;
     // The hidden threads' roots as last drawn, at this Store local revision.
@@ -452,7 +459,9 @@ private:
     bool                        _threadsInline  = false;
     Ts                          _openThreadRoot = 0;
     // Not "_inline": a keyword to MSVC, and a macro (__inline) in mingw's CRT.
-    std::vector<Ts>             _inlineThreads;
+    std::vector<Ts>             _inlineThreads, _inlineFailed, _inlineLoaded;
+    std::vector<std::pair<Ts, uint64_t>> _inlineLoads;
+    uint64_t                    _inlineSeq = 0;
     std::vector<Key>            _dismissed, _folded, _expanded;
     std::vector<CanvasPreview>  _canvasPreviews;
     // Fixed mode (showFixed): the copies shown, and the height they take.

@@ -4488,9 +4488,34 @@ TEST("loading: a failed thread page reports the error without staying loading") 
     REQUIRE(e.backend.threads.size() == 1);
     e.backend.threads.front()(false, "thread_not_found");
     pump();
-    CHECK(e.list->state() != State::Loading);
+    CHECK(e.list->state() == State::Error);
+    CHECK_STR(e.list->stateText(), "Couldn't load messages");
     REQUIRE(errors.size() == 1);
     CHECK_STR(errors.front(), "Couldn't load messages: thread_not_found");
+
+    // Retry from the error state asks again and shows the replies on success.
+    ui::View *error = findLeaf(e.list, "Couldn't load messages");
+    REQUIRE(error != nullptr);
+    const ui::RectF er = error->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {er.x + er.w / 2, er.y + er.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump();
+    REQUIRE(e.backend.threads.size() == 2);
+    CHECK(e.list->state() == State::Loading);
+    model::Message reply = msgAt(e.mira, rootTs + 1000000, "retried reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads.back()(true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    bool shown = false;
+    for (const auto &it : e.list->items())
+        shown = shown || (it.kind == Kind::Message && it.ts == rootTs + 1000000);
+    CHECK(shown);
 }
 
 TEST("loading: reopening a channel keeps its new jump when the old request finishes") {
@@ -4698,16 +4723,21 @@ TEST("loading: a thread jump is discarded after a failed refresh") {
     const Ts root = model::parseTs("1792674458.384049");
     const Ts target = model::parseTs("1793818271.076489");
     e.store.addMessage(c, msgAt(e.mira, root, "root"));
-    e.list->showThread(c, root, target);
+    bool missing = false;
+    e.list->showThread(c, root);
+    e.list->jumpTo(target, [&] { missing = true; });
     REQUIRE(e.backend.threads.size() == 1);
     e.backend.threads[0](false, "network_error");
     pump(8);
+    CHECK_FALSE(missing); // a failed load is not a missing message
+    CHECK(e.list->state() == MessageList::State::Error);
 
     model::Message late = msgAt(e.mira, target, "late reply");
     late.threadTs = root;
     e.store.addMessage(c, std::move(late));
     pump(8);
     CHECK_FALSE(e.list->flashing(target));
+    CHECK_FALSE(missing);
 }
 
 TEST("loading: an older same-thread callback cannot finish a newer request") {
@@ -5045,6 +5075,45 @@ TEST("selection: drag positions, across messages, Ctrl+C copies, Escape clears")
     CHECK(lab->selectionTo() == 0);
     ui::Event copy2 = key(plat::Key::C, plat::primaryMod());
     CHECK_FALSE(e.list->onEvent(copy2)); // nothing selected: not ours
+}
+
+TEST("selection: removing a selected message clears it and an empty copy keeps the clipboard") {
+    Env           e(false);
+    const int64_t t0 = sameDayStart(3600);
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, "first keep"));
+    ms.push_back(msg(1, t0 + 60, "second remove"));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+    const Ts a = t0 * 1000000, b = (t0 + 60) * 1000000;
+    e.list->select({a, 0}, {b, 7});
+    REQUIRE(e.list->hasSelection());
+    app().platform().setClipboardText("marker");
+    e.store.removeMessage(c, b);
+    pump(4);
+    CHECK_FALSE(e.list->hasSelection());
+    ui::Event copy = key(plat::Key::C, plat::primaryMod());
+    CHECK_FALSE(e.list->onEvent(copy));
+    CHECK_STR(clipboard(), "marker");
+
+    // Two messages with no selectable text: Ctrl+C must not clear the clipboard.
+    Env                         empty(false);
+    const int64_t               t1 = sameDayStart(3600);
+    std::vector<model::Message> none;
+    none.push_back(msg(0, t1, ""));
+    none.push_back(msg(1, t1 + 60, ""));
+    const ConvRef ec = addConv(empty.store, std::move(none));
+    empty.list->showConversation(ec);
+    pump(8);
+    const Ts ea = t1 * 1000000, eb = (t1 + 60) * 1000000;
+    empty.list->select({ea, 0}, {eb, 0});
+    REQUIRE(empty.list->hasSelection());
+    CHECK_STR(empty.list->selectedText(), "");
+    app().platform().setClipboardText("marker");
+    ui::Event copyEmpty = key(plat::Key::C, plat::primaryMod());
+    CHECK(empty.list->onEvent(copyEmpty));
+    CHECK_STR(clipboard(), "marker");
 }
 
 TEST("selection: attachment cards join the message text selection") {
@@ -6423,6 +6492,68 @@ TEST("blocks: a remove preview on my own message goes to the backend") {
     win.reset();
 }
 
+TEST("blocks: a failed preview removal puts that preview back and keeps other dismissals") {
+    struct FailingBackend : DownloadingBackend {
+        using DownloadingBackend::DownloadingBackend;
+        struct Asked {
+            int  id;
+            Done done;
+        };
+        std::vector<Asked> asked;
+        Capabilities capabilities() const override {
+            Capabilities c  = DownloadingBackend::capabilities();
+            c.removePreview = true;
+            return c;
+        }
+        void deleteAttachment(ConvRef, Ts, int id, Done done) override {
+            asked.push_back({id, std::move(done)});
+        }
+    };
+    model::Store    store;
+    FailingBackend  backend{store, app().platform()};
+    ImageCache      images{app().platform()};
+    Context         ctx{app(), store, backend, images};
+    plat::WindowDesc d;
+    d.size                 = {800, 600};
+    auto              win  = std::make_unique<ui::Window>(d);
+    auto             *list = win->root().add<MessageList>(ctx);
+    model::Message    m    = msg(0, base::nowSecs() - 60, "https://example.com");
+    model::Attachment first;
+    first.linkPreview = true;
+    first.title       = "First preview";
+    first.link        = "https://example.com";
+    model::Attachment second;
+    second.linkPreview = true;
+    second.title       = "Second preview";
+    second.link        = "https://two.example.com";
+    m.extras().attachments.push_back(first);
+    m.extras().attachments.push_back(second);
+    const Ts ts = m.ts;
+    const ConvRef c = addConv(store, {});
+    std::vector<model::Message> page;
+    page.push_back(std::move(m));
+    store.addPage(c, std::move(page));
+    list->showConversation(c);
+    pump(6);
+    REQUIRE(findLeaf(list, "First preview") != nullptr);
+    REQUIRE(findLeaf(list, "Second preview") != nullptr);
+    list->dismissAttachment(ts, 0);
+    list->dismissAttachment(ts, 1);
+    pump(4);
+    REQUIRE(backend.asked.size() == 2);
+    CHECK(findLeaf(list, "First preview") == nullptr);
+    CHECK(findLeaf(list, "Second preview") == nullptr);
+    backend.asked[0].done(false, "no_permission");
+    pump(4);
+    const model::Message *stored = store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(list->attachmentHidden(*stored, 0));
+    CHECK(list->attachmentHidden(*stored, 1));
+    CHECK(findLeaf(list, "First preview") != nullptr);
+    CHECK(findLeaf(list, "Second preview") == nullptr);
+    win.reset();
+}
+
 TEST("threads: Hide thread drops the reply bar, the message stays; Show thread brings it back") {
     using M = MessageList;
     Env                         e(false);
@@ -6524,6 +6655,143 @@ TEST("threads: inline, the reply bar opens the replies under the message, and cl
     row = e.row(root);
     REQUIRE(row != nullptr);
     CHECK(findLeaf(row, "Reply to thread") == nullptr);
+}
+
+TEST("threads: inline load failure says so and Retry loads the replies") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C1");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](false, "network_error");
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") != nullptr);
+    ui::View *retry = findLeaf(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    const ui::RectF rr = retry->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {rr.x + rr.w / 2, rr.y + rr.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump(4);
+    REQUIRE(e.backend.threads.size() == 2);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    model::Message reply = msg(e.mira, 4100, "inline reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(findLeaf(e.list, "inline reply") != nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") == nullptr);
+}
+
+TEST("threads: an empty inline thread stops loading once the request succeeds") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C2");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](true, {});
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    CHECK(findLeaf(e.list, "Reply to thread") != nullptr);
+}
+
+TEST("threads: inline and panel for the same root do not show two copies") {
+    Env e(true);
+    e.ctx.threadsInline = true;
+    e.list->setThreadsInline(true);
+    int            closes = 0;
+    e.ctx.closeThread = [&] {
+        ++closes;
+        e.list->setOpenThreadRoot(0);
+    };
+    const ConvRef c = e.conv("C0DESIGN");
+    e.list->showConversation(c);
+    pump(8);
+    Ts root = 0;
+    for (const model::Message &m : e.store.conversation(c).messages)
+        if (m.replyCount > 1)
+            root = m.ts;
+    REQUIRE(root != 0);
+    e.list->scrollToMessage(root, false, false);
+    pump(6);
+    e.list->replyBarClicked(root);
+    CHECK(e.list->inlineOpen(root) && e.list->threadOpen(root));
+    pump(8);
+    ui::View *row = e.row(root);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Reply to thread") != nullptr);
+
+    // The panel opens the same root: its inline copy goes, the bar says Close thread.
+    e.list->setOpenThreadRoot(root);
+    pump(6);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK(e.list->threadOpen(root));
+    row = e.row(root);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Reply to thread") == nullptr);
+    CHECK(findLeaf(row, "Close thread") != nullptr);
+
+    // The bar with the panel open closes the panel once and expands no inline copy.
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK(closes == 1);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK_FALSE(e.list->threadOpen(root));
+
+    // Inline open, panel on another root: the bar collapses only the inline copy.
+    e.list->replyBarClicked(root);
+    pump(8);
+    CHECK(e.list->inlineOpen(root));
+    const Ts otherRoot = root + 12345;
+    e.list->setOpenThreadRoot(otherRoot);
+    pump(4);
+    CHECK(e.list->inlineOpen(root));
+    CHECK(e.list->threadOpen(root));
+    CHECK(e.list->threadOpen(otherRoot));
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK(closes == 1); // the unrelated panel stays and was not asked to close
+    CHECK(e.list->threadOpen(otherRoot));
+
+    // Switching modes drops inline expansions and keeps the panel.
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK(e.list->inlineOpen(root));
+    e.list->setThreadsInline(false);
+    pump(4);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK_FALSE(e.list->threadOpen(root));
+    CHECK(e.list->threadOpen(otherRoot));
 }
 
 TEST("threads: in a narrow column the reply bar keeps its count on one line") {

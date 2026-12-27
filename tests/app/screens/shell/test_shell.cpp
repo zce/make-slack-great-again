@@ -5622,6 +5622,14 @@ struct LiveFake : fake::FakeBackend {
             onLoadThread(c, root);
         fake::FakeBackend::loadThread(c, root, std::move(done));
     }
+    void loadActivity(
+        ActivityFilter filter, bool unreadOnly, std::string cursor, ActivityDone done
+    ) override {
+        if (onLoadActivity)
+            onLoadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+        else
+            fake::FakeBackend::loadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+    }
     void loadHistory(ConvRef c, Ts before, Done done) override {
         if (onLoadHistory)
             onLoadHistory(c, before, std::move(done));
@@ -5639,6 +5647,7 @@ struct LiveFake : fake::FakeBackend {
     prim::Fn<void(ConvRef, Ts, MessageDone)>               onLookupMessage;
     prim::Fn<void(ConvRef, Ts, Done)>                      onLoadHistory;
     prim::Fn<void(ConvRef, Ts)>                            onLoadThread;
+    prim::Fn<void(ActivityFilter, bool, std::string, ActivityDone)> onLoadActivity;
     prim::Fn<void(const std::string &, std::string, Done)> onFileDownload;
     std::string                                            requestedFile;
     File                                                   fileForLink;
@@ -7444,6 +7453,82 @@ TEST("saved page: a right click on a message that is gone says so") {
     CHECK(s.w.win->topPopup() == nullptr);
     CHECK(s.w.sh->errorBanner()->visible());
     CHECK_STR(s.w.sh->errorBanner()->text(), "Couldn't find the message.");
+}
+
+TEST("saved page: a pending menu after removing its card does not open or change the Store") {
+    ColdSaved s;
+    s.rightClick(0);
+    REQUIRE(bool(s.asked));
+    auto answer = std::exchange(s.asked, {});
+    s.w.sh->savedPage()->remove(0);
+    pump();
+    answer(true, s.message(s.old));
+    pump();
+    CHECK(s.w.win->topPopup() == nullptr);
+    CHECK(s.w.a.findMessage(s.conv, s.old) == nullptr);
+    CHECK_FALSE(s.w.sh->errorBanner()->visible());
+}
+
+TEST("saved page: a pending menu after a refresh does not open or change the Store") {
+    ColdSaved s;
+    s.rightClick(0);
+    REQUIRE(bool(s.asked));
+    auto answer = std::exchange(s.asked, {});
+    s.w.sh->savedPage()->open();
+    pump();
+    answer(true, s.message(s.old));
+    pump();
+    CHECK(s.w.win->topPopup() == nullptr);
+    CHECK(s.w.a.findMessage(s.conv, s.old) == nullptr);
+    CHECK_FALSE(s.w.sh->errorBanner()->visible());
+}
+
+TEST("activity page: a pending menu after a refresh does not open or change the Store") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      old  = w.a.conversation(conv).messages.front().ts - 1000000000;
+    w.fa.onLoadActivity = [&](
+                              model::Backend::ActivityFilter, bool, std::string, model::Backend::ActivityDone done
+                          ) {
+        model::Backend::ActivityFeed feed;
+        model::Backend::ActivityItem it;
+        it.kind        = model::Backend::ActivityItem::Kind::Dm;
+        it.conv        = conv;
+        it.ts          = old;
+        it.key         = "k";
+        it.message.ts  = old;
+        it.message.user = w.a.me;
+        it.message.text = "old activity";
+        feed.items.push_back(std::move(it));
+        done(true, std::move(feed));
+    };
+    std::vector<model::Backend::MessageDone> lookups;
+    w.fa.onLookupMessage = [&](ConvRef, Ts, model::Backend::MessageDone done) {
+        lookups.push_back(std::move(done));
+    };
+    w.sh->showPage(shell::Shell::Page::Activity);
+    auto &page = *w.sh->activityPage();
+    REQUIRE(until([&] { return page.itemCount() == 1; }));
+    pump(4);
+    const ui::RectF r = page.row(0).windowRect();
+    auto           *h = app().platform().testHooks();
+    h->injectPointerMove(w.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+    h->injectButton(w.win->native(), plat::Button::Right, true);
+    h->injectButton(w.win->native(), plat::Button::Right, false);
+    pump(4);
+    REQUIRE(lookups.size() == 1);
+    auto answer = std::move(lookups.front());
+    page.open(); // refresh while the lookup is pending
+    pump(4);
+    Message m;
+    m.ts   = old;
+    m.user = w.a.me;
+    m.text = "old activity";
+    answer(true, std::move(m));
+    pump(6);
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK(w.a.findMessage(conv, old) == nullptr);
+    CHECK_FALSE(w.sh->errorBanner()->visible());
 }
 
 TEST("message jumps: a permalink without thread metadata can still reach a cold reply") {

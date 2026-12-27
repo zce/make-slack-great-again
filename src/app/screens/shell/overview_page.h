@@ -74,6 +74,9 @@ protected:
     // The message list's menu for a message of the page (without Edit, which
     // needs its composer); one the Store lacks is loaded first.
     void         messageMenu(model::ConvRef, model::Ts ts, model::Ts thread, ui::PointF windowPos);
+    // Drops a pending messageMenu lookup: a reload, rebuild, filter, card
+    // removal or clear changed what the menu would act on.
+    void         invalidateMenuRequest();
     void         visibilityChanged(bool on) override;
 
     screens::Context    &_ctx;

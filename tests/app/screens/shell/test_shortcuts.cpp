@@ -58,6 +58,30 @@ void pump(int n = 10) {
         app().pump(2);
 }
 
+void typeInto(ui::Window &w, const char *text) {
+    plat::Event te;
+    te.type   = plat::EventType::TextInput;
+    te.window = &w.native();
+    te.text   = text;
+    w.handle(te);
+    pump(2);
+}
+
+void press(ui::Window &w, plat::Key k) {
+    app().platform().testHooks()->injectKey(w.native(), k, true);
+    app().platform().testHooks()->injectKey(w.native(), k, false);
+    pump(2);
+}
+
+ui::View *findButton(ui::View *v, std::string_view name) {
+    if (v->accessibleName() == name && v->role() == ui::Role::Button)
+        return v;
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::View *f = findButton(v->child(i), name))
+            return f;
+    return nullptr;
+}
+
 struct SearchBackend : fake::FakeBackend {
     using fake::FakeBackend::FakeBackend;
 
@@ -70,12 +94,52 @@ struct SearchBackend : fake::FakeBackend {
     std::vector<Pending> pending;
     bool deferDm = false;
     std::function<void(ConvRef)> pendingDm;
+    bool deferJoin = false;
+    prim::Fn<void(ConvRef, const std::string &)> pendingJoin;
+    bool deferDmGroup = false;
+    prim::Fn<void(ConvRef)> pendingDmGroup;
+    bool deferLoadMessage = false;
+    prim::Fn<void(bool, model::Message)> pendingLoadMessage;
+    bool deferCreate = false;
+    prim::Fn<void(ConvRef, const std::string &)> pendingCreate;
+    int joinCalls    = 0;
+    int dmCalls      = 0;
+    int dmGroupCalls = 0;
+    int createCalls  = 0;
 
     void openDm(UserRef user, prim::Fn<void(ConvRef)> done) override {
+        ++dmCalls;
         if (deferDm)
             pendingDm = std::move(done);
         else
             fake::FakeBackend::openDm(user, std::move(done));
+    }
+    void openDmGroup(const std::vector<UserRef> &users, prim::Fn<void(ConvRef)> done) override {
+        ++dmGroupCalls;
+        if (deferDmGroup)
+            pendingDmGroup = std::move(done);
+        else
+            fake::FakeBackend::openDmGroup(users, std::move(done));
+    }
+    void joinChannel(model::ConvRef c, model::Backend::ConvDone done) override {
+        ++joinCalls;
+        if (deferJoin)
+            pendingJoin = std::move(done);
+        else
+            fake::FakeBackend::joinChannel(c, std::move(done));
+    }
+    void createChannel(std::string name, bool isPrivate, model::Backend::ConvDone done) override {
+        ++createCalls;
+        if (deferCreate)
+            pendingCreate = std::move(done);
+        else
+            fake::FakeBackend::createChannel(std::move(name), isPrivate, std::move(done));
+    }
+    void loadMessage(model::ConvRef c, model::Ts ts, model::Backend::MessageDone done) override {
+        if (deferLoadMessage)
+            pendingLoadMessage = std::move(done);
+        else
+            fake::FakeBackend::loadMessage(c, ts, std::move(done));
     }
 
     void searchPage(std::string query, std::string cursor,
@@ -609,6 +673,381 @@ TEST("shell: a delayed DM result cannot navigate another workspace") {
     done(destination); // A valid index in both stores is not a cross-workspace identity.
     CHECK(h.sh->current() == kNoConv);
     h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a delayed join for a message cannot navigate another workspace") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef random = h.conv("C0RANDOM");
+    const Ts      msgTs  = h.store.conversation(random).latest;
+    h.store.updateConversation(random, [](Conversation &c) { c.member = false; });
+    h.backend.deferJoin = true;
+    h.ctx.openMessage(random, msgTs, 0);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto first = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    h.ctx.openMessage(random, msgTs + 1, 0);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto second = std::move(h.backend.pendingJoin);
+    Store otherStore;
+    for (ConvRef i = 0; i < h.store.conversationCount(); ++i) {
+        Conversation c;
+        c.id           = "X" + std::to_string(i);
+        c.name         = c.id;
+        c.member       = true;
+        c.hasMoreBefore = false;
+        otherStore.addConversation(std::move(c));
+    }
+    h.ctx.store.setTarget(otherStore);
+    first(random, "");
+    pump();
+    CHECK(h.sh->current() == design);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    second(kNoConv, "channel_not_found");
+    pump();
+    CHECK(h.sh->current() == design);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a delayed join from find a channel cannot navigate another workspace") {
+    Harness h;
+    const ConvRef random = h.conv("C0RANDOM");
+    h.store.updateConversation(random, [](Conversation &c) { c.member = false; });
+    h.backend.deferJoin = true;
+    h.sh->openJoining(random);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto first = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    h.sh->openJoining(random);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto second = std::move(h.backend.pendingJoin);
+    Store otherStore;
+    for (ConvRef i = 0; i < h.store.conversationCount(); ++i) {
+        Conversation c;
+        c.id           = "X" + std::to_string(i);
+        c.name         = c.id;
+        c.member       = true;
+        c.hasMoreBefore = false;
+        otherStore.addConversation(std::move(c));
+    }
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    first(random, "");
+    pump();
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    second(kNoConv, "channel_not_found");
+    pump();
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a join started after switching workspaces still opens the new one") {
+    Harness h;
+    h.backend.deferJoin = true;
+    Store otherStore;
+    Conversation c;
+    c.id            = "C_NEW";
+    c.name          = "new";
+    c.member        = false;
+    c.hasMoreBefore = false;
+    const ConvRef dest = otherStore.addConversation(std::move(c));
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    h.sh->openJoining(dest);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto done = std::move(h.backend.pendingJoin);
+    done(dest, "");
+    pump();
+    CHECK(h.sh->current() == dest);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a delayed find-people DM cannot navigate another workspace") {
+    Harness h;
+    const ConvRef miraDm = h.conv("D0MIRA");
+    h.backend.deferDm = true;
+    h.sh->openBrowseDialog(1);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "mira");
+    press(*h.win, K::Down);
+    press(*h.win, K::Enter);
+    pump();
+    REQUIRE(bool(h.backend.pendingDm));
+    auto done = std::move(h.backend.pendingDm);
+    Store otherStore;
+    for (ConvRef i = 0; i < h.store.conversationCount(); ++i) {
+        Conversation c;
+        c.id            = "X" + std::to_string(i);
+        c.name          = c.id;
+        c.member        = true;
+        c.hasMoreBefore = false;
+        otherStore.addConversation(std::move(c));
+    }
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    done(miraDm);
+    pump();
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a delayed message lookup cannot navigate another workspace") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    h.store.updateConversation(design, [](Conversation &c) { c.hasMoreBefore = false; });
+    h.backend.deferLoadMessage = true;
+    const Ts target = h.store.conversation(design).latest + 5000000;
+    h.sh->jumpToMessage(design, target, 0);
+    REQUIRE(bool(h.backend.pendingLoadMessage));
+    auto done = std::move(h.backend.pendingLoadMessage);
+    Store otherStore;
+    for (ConvRef i = 0; i < h.store.conversationCount(); ++i) {
+        Conversation c;
+        c.id            = "X" + std::to_string(i);
+        c.name          = c.id;
+        c.member        = true;
+        c.hasMoreBefore = false;
+        otherStore.addConversation(std::move(c));
+    }
+    const ConvRef before = h.sh->current();
+    h.ctx.store.setTarget(otherStore);
+    Message m;
+    m.ts   = target;
+    m.user = h.store.me;
+    m.text = "late lookup";
+    done(true, std::move(m));
+    pump();
+    CHECK(h.sh->current() == before);
+    CHECK_FALSE(h.sh->threadOpen());
+    CHECK(otherStore.findMessage(design, target) == nullptr);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a failed message lookup after a workspace switch stays silent") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    h.store.updateConversation(design, [](Conversation &c) { c.hasMoreBefore = false; });
+    h.backend.deferLoadMessage = true;
+    h.sh->jumpToMessage(design, h.store.conversation(design).latest + 5000000, 0);
+    REQUIRE(bool(h.backend.pendingLoadMessage));
+    auto done = std::move(h.backend.pendingLoadMessage);
+    Store otherStore;
+    for (ConvRef i = 0; i < h.store.conversationCount(); ++i) {
+        Conversation c;
+        c.id            = "X" + std::to_string(i);
+        c.name          = c.id;
+        c.member        = true;
+        c.hasMoreBefore = false;
+        otherStore.addConversation(std::move(c));
+    }
+    const ConvRef before = h.sh->current();
+    h.ctx.store.setTarget(otherStore);
+    done(false, {});
+    pump();
+    CHECK(h.sh->current() == before);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a failed channel creation after a workspace switch stays silent") {
+    Harness h;
+    h.sh->openCreateChannel();
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    h.backend.deferCreate = true;
+    typeInto(*h.win, "new-room");
+    press(*h.win, K::Enter);
+    pump();
+    ui::View *dlg    = h.win->topPopup();
+    ui::View *create = findButton(dlg, "Create");
+    REQUIRE(create != nullptr);
+    static_cast<ui::Clickable *>(create)->activate();
+    pump();
+    REQUIRE(bool(h.backend.pendingCreate));
+    auto done = std::move(h.backend.pendingCreate);
+    Store otherStore;
+    Conversation c;
+    c.id   = "X0";
+    c.name = c.id;
+    otherStore.addConversation(std::move(c));
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    done(kNoConv, "name_taken");
+    pump();
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: choosing a find-channel row after a workspace switch does not join the new workspace") {
+    Harness h;
+    const ConvRef random = h.conv("C0RANDOM");
+    h.store.updateConversation(random, [](Conversation &c) { c.member = false; });
+    h.sh->openBrowseDialog(0);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "rand");
+    Store otherStore;
+    Conversation c;
+    c.id            = "C0RANDOM";
+    c.name          = "random";
+    c.member        = false;
+    c.hasMoreBefore = false;
+    otherStore.addConversation(std::move(c));
+    SearchBackend otherBackend{otherStore, app().platform()};
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    h.ctx.backend.setTarget(otherBackend);
+    REQUIRE(h.win->topPopup() != nullptr);
+    press(*h.win, K::Down);
+    press(*h.win, K::Enter);
+    pump();
+    CHECK(otherBackend.joinCalls == 0);
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.backend.setTarget(h.backend);
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: choosing a find-people row after a workspace switch does not open a DM in the new workspace") {
+    Harness h;
+    h.sh->openBrowseDialog(1);
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "mira");
+    Store otherStore;
+    User  mira;
+    mira.id          = "U0MIRA";
+    mira.name        = "mira";
+    mira.displayName = "Mira Okafor";
+    otherStore.addUser(std::move(mira));
+    SearchBackend otherBackend{otherStore, app().platform()};
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    h.ctx.backend.setTarget(otherBackend);
+    REQUIRE(h.win->topPopup() != nullptr);
+    press(*h.win, K::Down);
+    press(*h.win, K::Enter);
+    pump();
+    CHECK(otherBackend.dmCalls == 0);
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.backend.setTarget(h.backend);
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: a group DM chosen after a workspace switch does not reach the new workspace") {
+    Harness h;
+    h.sh->openBrowseDialog(1);
+    pump();
+    ui::View *finder = h.win->topPopup();
+    REQUIRE(finder != nullptr);
+    ui::View *group = findButton(finder, "New group DM");
+    REQUIRE(group != nullptr);
+    static_cast<ui::Clickable *>(group)->activate();
+    pump();
+    ui::View *dlg = h.win->topPopup();
+    REQUIRE(dlg != nullptr);
+    const auto pick = [&](const char *query) {
+        typeInto(*h.win, query);
+        press(*h.win, K::Down);
+        press(*h.win, K::Enter);
+        for (size_t i = 0; i < std::string_view(query).size(); ++i)
+            press(*h.win, K::Backspace);
+    };
+    pick("mira");
+    pick("jonas");
+    Store otherStore;
+    User  mira;
+    mira.id          = "U0MIRA";
+    mira.name        = "mira";
+    mira.displayName = "Mira Okafor";
+    otherStore.addUser(std::move(mira));
+    User jonas;
+    jonas.id          = "U0JONAS";
+    jonas.name        = "jonas";
+    jonas.displayName = "Jonas Weber";
+    otherStore.addUser(std::move(jonas));
+    SearchBackend otherBackend{otherStore, app().platform()};
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    h.ctx.backend.setTarget(otherBackend);
+    ui::View *message = findButton(dlg, "Message");
+    REQUIRE(message != nullptr);
+    static_cast<ui::Clickable *>(message)->activate();
+    pump();
+    CHECK(otherBackend.dmGroupCalls == 0);
+    CHECK(otherBackend.dmCalls == 0);
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.backend.setTarget(h.backend);
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("shell: creating a channel after a workspace switch does not reach the new workspace") {
+    Harness h;
+    h.sh->openCreateChannel();
+    pump();
+    REQUIRE(h.win->topPopup() != nullptr);
+    typeInto(*h.win, "new-room");
+    press(*h.win, K::Enter);
+    ui::View *dlg    = h.win->topPopup();
+    ui::View *create = findButton(dlg, "Create");
+    REQUIRE(create != nullptr);
+    Store otherStore;
+    Conversation c;
+    c.id   = "X0";
+    c.name = c.id;
+    otherStore.addConversation(std::move(c));
+    SearchBackend otherBackend{otherStore, app().platform()};
+    h.sh->leaveWorkspace();
+    h.ctx.store.setTarget(otherStore);
+    h.ctx.backend.setTarget(otherBackend);
+    static_cast<ui::Clickable *>(create)->activate();
+    pump();
+    CHECK(otherBackend.createCalls == 0);
+    CHECK(h.sh->current() == kNoConv);
+    CHECK(&h.ctx.store() == &otherStore);
+    for (ConvRef i = 0; i < otherStore.conversationCount(); ++i)
+        CHECK(otherStore.conversation(i).name != "new-room");
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    h.ctx.backend.setTarget(h.backend);
+    h.ctx.store.setTarget(h.store);
+}
+
+TEST("search: choosing a conversation that is no longer a member does not open it") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    REQUIRE(h.sh->current() == design);
+    h.sh->showQuickSwitcher();
+    auto *search = h.sh->quickSwitcher();
+    REQUIRE(search != nullptr);
+    const ConvRef target = h.conv("C0ENG");
+    int           index  = -1;
+    for (size_t i = 0; i < search->results().size(); ++i)
+        if (search->results()[i] == target)
+            index = int(i);
+    REQUIRE(index >= 0);
+    h.store.updateConversation(target, [](Conversation &c) { c.member = false; });
+    search->choose(index);
+    pump();
+    CHECK(h.sh->current() == design);
+    CHECK(h.sh->quickSwitcher() == nullptr);
 }
 
 TEST("search: fake backend paginates and scopes results") {

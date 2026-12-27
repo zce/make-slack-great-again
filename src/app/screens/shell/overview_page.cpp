@@ -165,15 +165,18 @@ void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thre
 #endif
 }
 
-// Hidden (another page, conversation or workspace): lets go of the message.
-void OverviewPage::visibilityChanged(bool on) {
+void OverviewPage::invalidateMenuRequest() {
 #ifdef MSGA_HAVE_MESSAGES
-    if (on)
-        return;
     ++_menuAsk;
     if (_menu)
         static_cast<screens::MessageList *>(_menu)->clear();
 #endif
+}
+
+// Hidden (another page, conversation or workspace): lets go of the message.
+void OverviewPage::visibilityChanged(bool on) {
+    if (!on)
+        invalidateMenuRequest();
 }
 
 // ── Card parts ──────────────────────────────────────────────────────────────

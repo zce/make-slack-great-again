@@ -229,6 +229,7 @@ void ActivityPage::open() {
 }
 
 void ActivityPage::clear() {
+    invalidateMenuRequest();
     ++_generation; // an answer in flight is dropped
     _loading = false;
     setRefreshing(false);
@@ -240,6 +241,7 @@ void ActivityPage::clear() {
 }
 
 void ActivityPage::reload(bool filterChanged) {
+    invalidateMenuRequest();
     if (_loading && !filterChanged)
         return; // Refresh is single-flight; a tab switch supersedes the old request.
     if (filterChanged) {
@@ -322,6 +324,7 @@ void ActivityPage::loadPage(std::string cursor) {
 }
 
 void ActivityPage::rebuild() {
+    invalidateMenuRequest();
     _card->clearChildren();
     _rows.clear();
     addRows(0);

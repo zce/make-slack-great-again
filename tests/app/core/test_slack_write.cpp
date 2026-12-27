@@ -402,6 +402,7 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     CHECK(e.store.conversation(e.general).messages.size() == 2);
     CHECK(e.store.findMessage(e.general, ts)->isBroadcast());
     CHECK(e.store.findMessage(e.general, e.old)->replyCount == 1);
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == ts);
     // Its thread not loaded: only the channel's copy was here.
     const Ts                    root = ts - 5;
     const Ts                    ts2  = ts + 1;
@@ -422,6 +423,21 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     const model::Message *back = e.store.findMessage(e.general, ts2);
     REQUIRE(back != nullptr);
     CHECK(back->isBroadcast() && back->threadTs == root);
+
+    // An ordinary thread reply too: a refused delete restores its root's latest reply.
+    Result r2;
+    e.be->send(e.general, "in thread", e.old, r2.cb());
+    REQUIRE(pumpUntil([&] { return r2.called; }));
+    const model::Message *rootMessage = e.store.findMessage(e.general, e.old);
+    REQUIRE(rootMessage != nullptr);
+    const Ts replyTs = rootMessage->latestReply;
+    REQUIRE(replyTs != 0);
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, replyTs);
+    CHECK(!e.store.findMessage(e.general, replyTs));
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply < replyTs);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, replyTs) != nullptr; }));
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == replyTs);
 }
 
 TEST("slack write: replying in a thread follows it") {

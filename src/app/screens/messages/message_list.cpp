@@ -546,9 +546,26 @@ public:
         _hint->setAlign(text::LayoutOptions::Align::Center);
         _empty = ui::styledLabel(this, tr("No messages yet"), font(1.5f), 1);
         _empty->setAlign(text::LayoutOptions::Align::Center);
+        _empty->setHitTransparent(true);
         _hint->setVisible(false);
         _empty->setVisible(false);
         setVisible(false);
+    }
+    // Clicking the error state retries the failed load.
+    prim::Fn<void()> onRetry;
+    bool onEvent(ui::Event &e) override {
+        if (_s == State::Error) {
+            if (e.type == ui::EventType::PointerDown && e.button == plat::Button::Left)
+                return true;
+            if (e.type == ui::EventType::PointerUp) {
+                if (e.button == plat::Button::Left && bounds().contains(e.pos) && onRetry)
+                    onRetry();
+                return true;
+            }
+            if (e.type == ui::EventType::PointerCancel)
+                return true;
+        }
+        return ui::View::onEvent(e);
     }
     void set(State s) {
         if (s == _s)
@@ -563,6 +580,8 @@ public:
             _ring.stop();
         _empty->setText(s == State::Error ? tr("Couldn't load messages") : tr("No messages yet"));
         _empty->setVisible(s == State::Empty || s == State::Error);
+        setHitTransparent(s != State::Error);
+        setCursor(s == State::Error ? plat::Cursor::Hand : plat::Cursor::Arrow);
         setVisible(s != State::None);
         refresh();
     }
@@ -698,6 +717,7 @@ MessageList::MessageList(Context &ctx)
     _list->setKeep(kKeptRows);
     _list->setBackground(C::Surface); // opaque: scrolling blits instead of repainting
     _state          = add<ListState>();
+    _state->onRetry = [this] { retry(); };
     _list->onScroll = [this] {
         if (!keyChosen())
             hideToolbar();
@@ -1032,8 +1052,13 @@ void MessageList::clear() {
     _loadingOlder      = false;
     _loadingThread     = false;
     _threadLoadPending = false;
+    _threadFailed      = false;
     _historyFailed     = false;
     _unreadJump        = false;
+    _inlineThreads.clear();
+    _inlineFailed.clear();
+    _inlineLoaded.clear();
+    _inlineLoads.clear();
     hideToolbar();
     _items.clear();
     resetRows();
@@ -1052,8 +1077,12 @@ void MessageList::showConversation(ConvRef conv) {
     _selAnchor = _selFocus = {};
     _selDragging           = false;
     stopDragScroll();
-    if (conv != _conv)
+    if (conv != _conv) {
         _inlineThreads.clear();
+        _inlineFailed.clear();
+        _inlineLoaded.clear();
+        _inlineLoads.clear();
+    }
     ++_historyLoadGeneration;
     ++_threadLoadGeneration;
     _conv = conv;
@@ -1064,6 +1093,7 @@ void MessageList::showConversation(ConvRef conv) {
     _loadingOlder      = false;
     _loadingThread     = false;
     _threadLoadPending = false;
+    _threadFailed      = false;
     _historyFailed     = false;
     // Where to land: where it was left, else its first unread
     // (switching away and back never jumps the view).
@@ -1118,6 +1148,7 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
         _ctx.store().findMessage(conv, root) != nullptr;
     _loadingThread = conv != model::kNoConv && !haveThread;
     _threadLoadPending = conv != model::kNoConv;
+    _threadFailed = false;
 
     // A thread reads from its root down; a short one sits at the top.
     _list->setBottomAligned(false);
@@ -1136,18 +1167,31 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
                 if (alive.expired() || generation != _threadLoadGeneration || conv != _conv ||
                     root != _root)
                     return;
-                if (!ok && err != "cancelled" && _ctx.backend.onError)
-                    _ctx.backend.onError(i18n::arg(tr("Couldn't load messages: %1"), err));
+                if (!ok) {
+                    // A failed or cancelled load is not an answer: do not
+                    // report the requested message as missing.
+                    cancelJump();
+                    if (err != "cancelled") {
+                        _threadFailed = true;
+                        if (_ctx.backend.onError)
+                            _ctx.backend.onError(
+                                i18n::arg(tr("Couldn't load messages: %1"), err)
+                            );
+                    }
+                } else {
+                    _threadFailed = false;
+                }
                 const bool wasLoading = _loadingThread;
                 _threadLoadPending    = false;
                 _loadingThread        = false;
-                if (wasLoading) {
+                if (wasLoading || !ok) {
                     rebuild(false);
                     resetRows();
                 }
                 // A completed refresh is authoritative: if it did not bring
                 // the requested reply, the jump is over (onMissing runs).
-                finishJumpPage();
+                if (ok)
+                    finishJumpPage();
                 updateState();
                 scheduleEdgeCheck();
             }
@@ -1224,8 +1268,8 @@ void MessageList::rebuild(bool notify) {
         };
         if (_root == 0) {
             addRun(c.messages, true);
-        } else if (_loadingThread) {
-            // Nothing until the replies are in (the loading state).
+        } else if (_loadingThread || _threadFailed) {
+            // Nothing until the replies are in (loading or error state).
         } else if (const model::Message *root = _ctx.store().findMessage(_conv, _root)) {
             // The thread view: the root and its replies as one run with day
             // dividers ("Yesterday" above the root), no reply-count row.
@@ -1237,6 +1281,7 @@ void MessageList::rebuild(bool notify) {
     }
     if (!notify) {
         _items = std::move(items);
+        pruneSelection();
         updateState();
         return;
     }
@@ -1263,6 +1308,7 @@ void MessageList::rebuild(bool notify) {
         if (differs(old[old.size() - 1 - j], items[items.size() - 1 - j]))
             changed.push_back(int(items.size() - 1 - j));
     _items = std::move(items);
+    pruneSelection();
     if (removed)
         _list->itemsRemoved(int(p), int(removed));
     if (inserted)
@@ -1290,13 +1336,18 @@ void MessageList::hiddenThreadsChanged() {
     for (Ts ts : _hiddenRoots) // newly hidden
         if (!has(now, ts)) {
             std::erase(_inlineThreads, ts);
+            std::erase(_inlineFailed, ts);
+            std::erase(_inlineLoaded, ts);
+            std::erase_if(_inlineLoads, [ts](const auto &p) { return p.first == ts; });
             rowChanged(ts);
         }
 }
 
 void MessageList::updateState() {
     State s = State::None;
-    if (_items.empty()) {
+    if (_root != 0 && _threadFailed) {
+        s = State::Error;
+    } else if (_items.empty()) {
         if (waiting()) {
             s = _workspaceState;
         } else if (_conv != model::kNoConv) {
@@ -1309,6 +1360,20 @@ void MessageList::updateState() {
         }
     }
     _state->set(s);
+}
+
+void MessageList::retry() {
+    if (_root != 0) {
+        if (!_threadFailed || _conv == model::kNoConv)
+            return;
+        showThread(_conv, _root);
+        return;
+    }
+    if (_historyFailed && _conv != model::kNoConv) {
+        _historyFailed = false;
+        updateState();
+        scheduleEdgeCheck();
+    }
 }
 
 void MessageList::setWaiting(bool on, bool connectionLost) {
@@ -3395,9 +3460,27 @@ std::string MessageList::selectedText() const {
     return out;
 }
 
+void MessageList::pruneSelection() {
+    if (!_selAnchor.ts && !_selFocus.ts)
+        return;
+    const auto present = [this](Ts ts) {
+        if (!ts)
+            return true;
+        for (const Item &it : _items)
+            if (it.kind == Kind::Message && it.ts == ts)
+                return true;
+        return false;
+    };
+    if (!present(_selAnchor.ts) || !present(_selFocus.ts))
+        clearSelection();
+}
+
 void MessageList::copySelection() {
-    if (hasSelection())
-        _ctx.app.platform().setClipboardText(selectedText());
+    if (!hasSelection())
+        return;
+    const std::string text = selectedText();
+    if (!text.empty())
+        _ctx.app.platform().setClipboardText(text);
 }
 
 bool MessageList::selectionAt(Ts ts, ui::PointF at) const {
@@ -3478,22 +3561,41 @@ void MessageList::setThreadsInline(bool on) {
         return;
     _threadsInline = on;
     _inlineThreads.clear(); // switching modes drops the expansions (an open panel stays)
+    _inlineFailed.clear();
+    _inlineLoaded.clear();
+    _inlineLoads.clear();
     if (!_items.empty())
         rowsChanged(0, int(_items.size()));
 }
 
 void MessageList::setOpenThreadRoot(Ts root) {
-    if (_openThreadRoot == root)
+    const Ts old           = _openThreadRoot;
+    bool     removedInline = false;
+    if (_threadsInline && root != 0 && has(_inlineThreads, root)) {
+        std::erase(_inlineThreads, root);
+        std::erase(_inlineFailed, root);
+        std::erase(_inlineLoaded, root);
+        std::erase_if(_inlineLoads, [root](const auto &p) { return p.first == root; });
+        removedInline = true;
+    }
+    if (old == root) {
+        if (removedInline)
+            rowChanged(root);
         return;
-    const Ts old    = _openThreadRoot;
+    }
     _openThreadRoot = root;
     rowChanged(old);
     rowChanged(root);
 }
 
 bool MessageList::threadOpen(Ts root) const {
-    return _threadsInline ? has(_inlineThreads, root)
-                          : _openThreadRoot != 0 && _openThreadRoot == root;
+    return has(_inlineThreads, root) || (_openThreadRoot != 0 && _openThreadRoot == root);
+}
+
+bool MessageList::inlineLoaded(Ts root) const {
+    if (has(_inlineLoaded, root))
+        return true;
+    return _conv != model::kNoConv && _ctx.store().replies(_conv, root) != nullptr;
 }
 
 void MessageList::rowsChanged(int index, int n) {
@@ -3530,9 +3632,14 @@ void MessageList::rowChanged(Ts ts) {
 
 void MessageList::replyBarClicked(Ts root) {
     if (_threadsInline) {
-        // The bar toggles the replies under the message.
-        if (has(_inlineThreads, root)) {
+        // The open panel for this root closes first: one click closes one view.
+        if (_openThreadRoot == root && _ctx.closeThread) {
+            _ctx.closeThread();
+        } else if (has(_inlineThreads, root)) {
             std::erase(_inlineThreads, root);
+            std::erase(_inlineFailed, root);
+            std::erase(_inlineLoaded, root);
+            std::erase_if(_inlineLoads, [root](const auto &p) { return p.first == root; });
             // Also open in the panel: close that too.
             if (_openThreadRoot == root && _ctx.closeThread)
                 _ctx.closeThread();
@@ -3548,13 +3655,52 @@ void MessageList::replyBarClicked(Ts root) {
     }
 }
 
+void MessageList::retryInline(Ts root) {
+    if (!has(_inlineThreads, root))
+        return;
+    loadInline(root);
+    rowChanged(root);
+}
+
 void MessageList::loadInline(Ts root) {
+    std::erase(_inlineFailed, root);
+    std::erase(_inlineLoaded, root);
+    const uint64_t generation = ++_inlineSeq;
+    bool           found      = false;
+    for (auto &p : _inlineLoads)
+        if (p.first == root) {
+            p.second = generation;
+            found    = true;
+            break;
+        }
+    if (!found)
+        _inlineLoads.push_back({root, generation});
     std::weak_ptr<char> alive = _alive;
     const ConvRef       conv  = _conv;
-    _ctx.backend().loadThread(conv, root, [this, alive, conv, root](bool, const std::string &) {
-        if (!alive.expired() && conv == _conv && has(_inlineThreads, root))
+    _ctx.backend().loadThread(
+        conv, root, [this, alive, conv, root, generation](bool ok, const std::string &err) {
+            if (alive.expired() || conv != _conv || !has(_inlineThreads, root))
+                return;
+            const bool current = std::any_of(
+                _inlineLoads.begin(), _inlineLoads.end(),
+                [root, generation](const std::pair<Ts, uint64_t> &p) {
+                    return p.first == root && p.second == generation;
+                }
+            );
+            if (!current)
+                return;
+            std::erase_if(_inlineLoads, [root](const auto &p) { return p.first == root; });
+            std::erase(_inlineFailed, root);
+            std::erase(_inlineLoaded, root);
+            if (!ok) {
+                if (err != "cancelled")
+                    _inlineFailed.push_back(root);
+            } else {
+                _inlineLoaded.push_back(root);
+            }
             rowChanged(root);
-    });
+        }
+    );
 }
 
 bool MessageList::has(const std::vector<Key> &v, Key k) {
@@ -3607,7 +3753,8 @@ void MessageList::dismissAttachment(Ts ts, size_t index) {
     // Hidden at once either way. An own message's preview is also removed
     // for everyone; once that succeeded the Store's message lost it (the
     // rest renumbered), so the index-keyed hides for it are dropped.
-    _dismissed.push_back({ts, int(index), -1});
+    const Key key{ts, int(index), -1};
+    _dismissed.push_back(key);
     rowChanged(ts);
     if (!removesPreviewServerSide(*m))
         return;
@@ -3615,14 +3762,26 @@ void MessageList::dismissAttachment(Ts ts, size_t index) {
     const int                id    = a.id > 0 ? a.id : int(index) + 1; // positional
     std::weak_ptr<char>      alive = _alive;
     Context                 &ctx   = _ctx;
+    const ConvRef            conv  = _conv;
     _ctx.backend().deleteAttachment(
-        _conv, ts, id, [this, alive, &ctx, ts](bool ok, const std::string &err) {
+        conv, ts, id, [this, alive, &ctx, ts, conv, key](bool ok, const std::string &err) {
             if (!ok) {
                 if (ctx.backend.onError)
                     ctx.backend.onError(arg(tr("Couldn't remove the preview (%1)."), err));
+                if (alive.expired() || conv != _conv)
+                    return;
+                const auto it = std::find_if(
+                    _dismissed.begin(), _dismissed.end(), [&key](const Key &k) {
+                        return k.ts == key.ts && k.a == key.a && k.b == key.b;
+                    }
+                );
+                if (it != _dismissed.end()) {
+                    _dismissed.erase(it);
+                    rowChanged(ts);
+                }
                 return;
             }
-            if (alive.expired())
+            if (alive.expired() || conv != _conv)
                 return;
             std::erase_if(_dismissed, [ts](const Key &k) { return k.ts == ts; });
             rowChanged(ts);

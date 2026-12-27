@@ -996,7 +996,9 @@ Shell::Shell(
     ctx.openUrl          = [this](const std::string &url) { _ctx.app.platform().openUrl(url); };
     ctx.openLink         = [this](const std::string &url) { return openLink(url); };
     // A channel we never joined is joined first.
-    ctx.openMessage      = [this](ConvRef c, Ts ts, Ts thread) {
+    ctx.openMessage      = [this, alive = std::weak_ptr<int>(_alive)](ConvRef c, Ts ts, Ts thread) {
+        if (alive.expired() || !_signedIn)
+            return;
         const model::Conversation *cv =
             c < _ctx.store().conversationCount() ? &_ctx.store().conversation(c) : nullptr;
         if (!cv || cv->member || cv->isDirect()) {
@@ -1005,10 +1007,12 @@ Shell::Shell(
         }
         cancelMessageJump();
         const uint64_t     request = _messageJump;
-        std::weak_ptr<int> alive   = _alive;
+        const model::Store *store  = &_ctx.store();
+        const std::string  key     = _activeKey;
         _ctx.backend().joinChannel(
-            c, [this, alive, request, ts, thread](ConvRef joined, const std::string &err) {
-                if (alive.expired() || request != _messageJump)
+            c, [this, alive, request, ts, thread, store, key](ConvRef joined, const std::string &err) {
+                if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                    key != _activeKey || !_signedIn)
                     return;
                 if (joined == kNoConv)
                     showError(err);
@@ -1200,8 +1204,10 @@ Shell::Shell(
         if (alive.expired())
             return;
         const model::Store *store = &_ctx.store();
-        _ctx.backend().openDm(u, [this, alive, store](ConvRef c) {
-            if (!alive.expired() && store == &_ctx.store() && c != kNoConv)
+        const std::string  key    = _activeKey;
+        _ctx.backend().openDm(u, [this, alive, store, key](ConvRef c) {
+            if (!alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn &&
+                c != kNoConv)
                 open(c);
         });
     };
@@ -2444,6 +2450,7 @@ void Shell::open(ConvRef conv) {
 }
 
 void Shell::leaveWorkspace() {
+    ++_messageJump; // in-flight jumps/joins belong to the workspace being left
     leavePages();
     _ctx.unreadHolds.clear(); // they name the old workspace's conversations
     if constexpr (kMobile)
@@ -3293,10 +3300,11 @@ bool Shell::openSlackLink(const std::string &url) {
         break;
     case Kind::User: {
         const std::string    key   = _activeKey;
+        const model::Store   *store = &_ctx.store();
         std::weak_ptr<int>   alive = _alive;
         const model::UserRef user  = _ctx.store().internUser(link.id);
-        _ctx.backend().openDm(user, [this, alive, key](ConvRef dest) {
-            if (alive.expired() || key != _activeKey)
+        _ctx.backend().openDm(user, [this, alive, key, store](ConvRef dest) {
+            if (alive.expired() || key != _activeKey || store != &_ctx.store() || !_signedIn)
                 return;
             if (dest == kNoConv)
                 showError(tr("Couldn't open the chat."));
@@ -3316,11 +3324,12 @@ bool Shell::openSlackLink(const std::string &url) {
 }
 
 void Shell::openSlackFile(const std::string &id, bool share) {
-    const std::string  key   = _activeKey;
-    std::weak_ptr<int> alive = _alive;
+    const std::string    key   = _activeKey;
+    const model::Store   *store = &_ctx.store();
+    std::weak_ptr<int>   alive = _alive;
     _ctx.backend().loadFile(
-        id, [this, alive, key, share](model::File file, const std::string &error) {
-            if (alive.expired() || key != _activeKey)
+        id, [this, alive, key, store, share](model::File file, const std::string &error) {
+            if (alive.expired() || key != _activeKey || store != &_ctx.store() || !_signedIn)
                 return;
             if (!error.empty() || file.id.empty()) {
                 showError(tr("Couldn't open the Slack file."));
@@ -3335,11 +3344,15 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                     _ctx,
                     _win,
                     file.name,
-                    [this, alive, key, url = std::move(file.permalink)](
+                    [this, alive, key, store, url = std::move(file.permalink)](
                         ConvRef conv, model::UserRef user
                     ) {
-                        auto send = [this, alive, key, url](ConvRef dest) {
-                            if (alive.expired() || key != _activeKey)
+                        if (alive.expired() || key != _activeKey || store != &_ctx.store() ||
+                            !_signedIn)
+                            return;
+                        auto send = [this, alive, key, store, url](ConvRef dest) {
+                            if (alive.expired() || key != _activeKey ||
+                                store != &_ctx.store() || !_signedIn)
                                 return;
                             if (dest == kNoConv)
                                 showError(tr("Couldn't open the chat."));
@@ -3484,17 +3497,24 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
         revealThreadMessage(conv, ts, thread);
         return;
     }
-    auto          &messages = *static_cast<screens::MessageList *>(_messages);
-    const uint64_t request  = _messageJump;
-    messages.jumpTo(ts, [this, conv, ts, request] {
+    auto               &messages = *static_cast<screens::MessageList *>(_messages);
+    const uint64_t      request  = _messageJump;
+    const model::Store *store    = &_ctx.store();
+    const std::string   key      = _activeKey;
+    const std::weak_ptr<int> alive = _alive;
+    messages.jumpTo(ts, [this, alive, conv, ts, request, store, key] {
+        if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+            key != _activeKey || !_signedIn)
+            return;
         if (const model::Message *m = _ctx.store().findMessage(conv, ts); m && m->isReply()) {
             revealThreadMessage(conv, ts, m->threadTs);
             return;
         }
-        std::weak_ptr<int> alive = _alive;
         _ctx.backend().loadMessage(
-            conv, ts, [this, alive, request, conv, ts](bool ok, model::Message message) {
-                if (alive.expired() || request != _messageJump)
+            conv, ts,
+            [this, alive, request, conv, ts, store, key](bool ok, model::Message message) {
+                if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                    key != _activeKey || !_signedIn)
                     return;
                 if (_ctx.store().indexOf(conv, ts) != SIZE_MAX) {
                     static_cast<screens::MessageList *>(_messages)->jumpTo(ts);
@@ -5219,41 +5239,65 @@ void Shell::renameConversation(ConvRef c) {
 }
 
 void Shell::openJoining(ConvRef c) {
+    if (!_signedIn)
+        return;
     // Already a member: just open it (even if the sidebar hides it).
     if (c >= _ctx.store().conversationCount() || _ctx.store().conversation(c).member ||
         _ctx.store().conversation(c).isDirect()) {
         open(c);
         return;
     }
-    std::weak_ptr<int> alive = _alive;
-    _ctx.backend().joinChannel(c, [this, alive](ConvRef joined, const std::string &err) {
-        if (alive.expired())
-            return;
-        if (joined == kNoConv)
-            showError(err);
-        else
-            open(joined);
-    });
+    const uint64_t      request = _messageJump;
+    const model::Store *store   = &_ctx.store();
+    const std::string   key     = _activeKey;
+    std::weak_ptr<int>  alive   = _alive;
+    _ctx.backend().joinChannel(
+        c, [this, alive, request, store, key](ConvRef joined, const std::string &err) {
+            if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                key != _activeKey || !_signedIn)
+                return;
+            if (joined == kNoConv)
+                showError(err);
+            else
+                open(joined);
+        }
+    );
 }
 
 void Shell::openBrowseDialog(int tab) {
-    std::weak_ptr<int> alive = _alive;
+    std::weak_ptr<int>  alive   = _alive;
+    const model::Store *store   = &_ctx.store();
+    const std::string   key     = _activeKey;
+    const uint64_t      request = _messageJump;
+    const auto live = [this, alive, store, key, request] {
+        return !alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn &&
+               request == _messageJump;
+    };
     showFindChannel(
         _ctx,
         _win,
         _avatars,
         tab,
-        [this](ConvRef c) { openJoining(c); },
-        [this, alive](model::UserRef u) {
+        [this, live](ConvRef c) {
+            if (live())
+                openJoining(c);
+        },
+        [this, live, alive, store, key, request](model::UserRef u) {
+            if (!live())
+                return;
             // The DM, created by conversations.open if never messaged.
-            _ctx.backend().openDm(u, [this, alive](ConvRef c) {
-                if (!alive.expired() && c != kNoConv)
+            _ctx.backend().openDm(u, [this, alive, store, key, request](ConvRef c) {
+                if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
+                    _signedIn && request == _messageJump && c != kNoConv)
                     open(c);
             });
         },
-        [this, alive] {
-            _ctx.app.platform().post([this, alive] {
-                if (!alive.expired())
+        [this, live, alive, store, key, request] {
+            if (!live())
+                return;
+            _ctx.app.platform().post([this, alive, store, key, request] {
+                if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
+                    _signedIn && request == _messageJump)
                     openCreateChannel();
             });
         },
@@ -5261,11 +5305,19 @@ void Shell::openBrowseDialog(int tab) {
         // backend without group DMs gets no "New group DM" button.
         _ctx.backend().capabilities().groupDms
             ? prim::Fn<void(const std::vector<model::UserRef> &)>(
-                  [this, alive](const std::vector<model::UserRef> &people) {
-                      _ctx.backend().openDmGroup(people, [this, alive](ConvRef c) {
-                          if (!alive.expired() && c != kNoConv)
-                              open(c);
-                      });
+                  [this, live, alive, store, key, request](
+                      const std::vector<model::UserRef> &people
+                  ) {
+                      if (!live())
+                          return;
+                      _ctx.backend().openDmGroup(
+                          people, [this, alive, store, key, request](ConvRef c) {
+                              if (!alive.expired() && store == &_ctx.store() &&
+                                  key == _activeKey && _signedIn &&
+                                  request == _messageJump && c != kNoConv)
+                                  open(c);
+                          }
+                      );
                   }
               )
             : nullptr
@@ -5273,14 +5325,25 @@ void Shell::openBrowseDialog(int tab) {
 }
 
 void Shell::openCreateChannel() {
-    std::weak_ptr<int> alive = _alive;
+    std::weak_ptr<int>  alive   = _alive;
+    const model::Store *store   = &_ctx.store();
+    const std::string   key     = _activeKey;
+    const uint64_t      request = _messageJump;
     showCreateChannel(
-        _win, _ctx.store().workspaceName, [this, alive](const std::string &name, bool priv) {
+        _win, _ctx.store().workspaceName,
+        [this, alive, store, key, request](const std::string &name, bool priv) {
+            if (alive.expired() || store != &_ctx.store() || key != _activeKey || !_signedIn ||
+                request != _messageJump)
+                return;
             // Created, and the list shows it; nothing opens.
-            _ctx.backend().createChannel(name, priv, [this, alive](ConvRef, const std::string &err) {
-                if (!alive.expired() && !err.empty())
-                    showError(err);
-            });
+            _ctx.backend().createChannel(
+                name, priv,
+                [this, alive, store, key, request](ConvRef, const std::string &err) {
+                    if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
+                        _signedIn && request == _messageJump && !err.empty())
+                        showError(err);
+                }
+            );
         }
     );
 }
