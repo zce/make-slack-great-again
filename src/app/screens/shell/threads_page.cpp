@@ -495,12 +495,10 @@ ThreadsPage::ThreadsPage(
     auto bar = std::make_unique<View>();
     bar->style().row().items(Align::Center).spacing(12);
     _unreadBox = bar->add<CheckBox>(tr("Unread only"));
-    _unreadBox->setFocusable(false);
     _unreadBox->onChange = [this](bool on) { setUnreadOnly(on); };
     bar->add<View>()->style().flex(1);
     _markAll =
         bar->add<Button>(tr("Mark all as read"), Button::Kind::Secondary, Button::Form::Small);
-    _markAll->setFocusable(false);
     _markAll->setEnabled(false);
     _markAll->onClick = [this] { markAllRead(); };
     content->adopt(std::move(bar), 0);
@@ -508,7 +506,6 @@ ThreadsPage::ThreadsPage(
     _more = _scroll->content()->add<Button>(
         tr("Show more threads"), Button::Kind::Secondary, Button::Form::Small
     );
-    _more->setFocusable(false);
     _more->style().alignSelf(Align::Start);
     _more->setVisible(false);
     _more->onClick = [this] { showMore(); };

@@ -1,7 +1,7 @@
 // Child processes the app launches and later stops (a browser for the Slack
-// sign-in), and short commands whose output it reads (the claude CLI, see
-// run()). A Process's output goes to the null device, and the child runs in
-// its own session / process group so the whole tree can be signalled —
+// sign-in), and short commands whose output it reads (see run()). A Process's
+// output goes to the null device, and the child runs in its own session /
+// process group so the whole tree can be signalled —
 // wrappers like /usr/bin/google-chrome start the real browser and do not
 // forward SIGTERM. Inside a Flatpak sandbox they run on the host (host.h).
 #pragma once
@@ -44,8 +44,8 @@ private:
 };
 
 // A command run to completion with its output captured. BLOCKING: the UI
-// thread runs it on a worker thread (app/claude/async.h). The child gets its
-// own session / process group, as Process does.
+// thread runs it on a worker thread. The child gets its own session / process
+// group, as Process does.
 struct RunOptions {
     std::string              cwd;   // "" = ours
     std::string              input; // written to its stdin, which is then closed ("" = null device)

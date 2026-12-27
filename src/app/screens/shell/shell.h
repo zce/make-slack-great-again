@@ -680,6 +680,8 @@ private:
     bool                                                 _workflowStarting = false;
     void                  lookUpWorkflowTitles(const std::vector<model::Bookmark> &items);
     std::string           bookmarkKey(model::ConvRef conv) const;
+    bool                  workspaceCached(const std::string &workspaceId) const;
+    void                  pruneAlertedUnread(int64_t now);
 
     model::ConvRef              _current = model::kNoConv;
     NavHistory                  _nav;
@@ -735,7 +737,8 @@ private:
     std::unordered_set<std::string>        _notifiedHuddles; // "key\x1Fconv": announced, still live
     // Settings::notifyOnceUntilRead: "key\x1Fconv\x1Froot" -> the message
     // that alerted, and when. Cleared once read (the conversation's lastRead,
-    // a thread's ThreadRead) or after kNotifyOnceExpirySecs; not persisted.
+    // a thread's ThreadRead), after kNotifyOnceExpirySecs, and bounded; not
+    // persisted.
     struct Alerted {
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs()

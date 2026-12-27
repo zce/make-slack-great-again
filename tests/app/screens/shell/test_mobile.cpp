@@ -5,8 +5,13 @@
 #include "plat/testing.h"
 #include "screens/settings/settings_dialog.h"
 #include "screens/shell/composer.h"
+#include "screens/shell/activity_page.h"
 #include "screens/shell/header.h"
+#include "screens/shell/overview_page.h"
+#include "screens/shell/saved_page.h"
+#include "screens/shell/scheduled_page.h"
 #include "screens/shell/shell.h"
+#include "screens/shell/threads_page.h"
 #include "support/test.h"
 #include "ui/scroll.h"
 
@@ -37,9 +42,19 @@ bool shown(const ui::View *v) {
     return !v;
 }
 
+struct PhoneBackend : fake::FakeBackend {
+    using fake::FakeBackend::FakeBackend;
+    bool scheduledSend = false;
+    Capabilities capabilities() const override {
+        Capabilities c  = fake::FakeBackend::capabilities();
+        c.scheduledSend = scheduledSend;
+        return c;
+    }
+};
+
 struct Phone {
     Store                         store;
-    fake::FakeBackend             backend{store, app().platform()};
+    PhoneBackend                  backend{store, app().platform()};
     screens::ImageCache           images{app().platform()};
     screens::Context              ctx{app(), store, backend, images, {}, {}, {}, {}, {}};
     shell::Settings               settings;
@@ -68,6 +83,21 @@ struct Phone {
         return r.x + r.w;
     }
 };
+
+ui::View *findVisibleNamed(ui::View *v, std::string_view name) {
+    if (!v->visible())
+        return nullptr;
+    if (v->accessibleName() == name)
+        return v;
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::View *f = findVisibleNamed(v->child(i), name))
+            return f;
+    return nullptr;
+}
+
+bool overlaps(const ui::RectF &a, const ui::RectF &b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
 
 } // namespace
 
@@ -171,4 +201,72 @@ TEST("mobile: a sideways swipe on the theme cards moves them, not the page back"
     pump();
     CHECK(strip->scrollOffset() == 0);
     CHECK(p.sh->settingsDialog() != nullptr); // no Back
+}
+
+TEST("mobile: every overview page has a usable Back header above its content and tabs") {
+    Phone p;
+    p.backend.scheduledSend = true;
+    const ui::RectF window{0, 0, p.win->size().w, p.win->size().h};
+    const struct {
+        shell::Shell::Page page;
+        shell::OverviewPage *(*view)(Phone &);
+    } pages[] = {
+        {shell::Shell::Page::Activity,
+         [](Phone &x) -> shell::OverviewPage * { return x.sh->activityPage(); }},
+        {shell::Shell::Page::Threads,
+         [](Phone &x) -> shell::OverviewPage * { return x.sh->threadsPage(); }},
+        {shell::Shell::Page::Saved,
+         [](Phone &x) -> shell::OverviewPage * { return x.sh->savedPage(); }},
+        {shell::Shell::Page::Scheduled,
+         [](Phone &x) -> shell::OverviewPage * { return x.sh->scheduledPage(); }},
+    };
+    for (const auto &item : pages) {
+        p.sh->showPage(item.page);
+        pump();
+        CHECK(p.sh->pageOpen(item.page));
+        CHECK(!p.list());
+        shell::OverviewPage *page = item.view(p);
+        REQUIRE(page != nullptr);
+        // Back sits in a dedicated header row at index 0; the page's own
+        // scroll view (and Activity's tabs) follows, never inside them.
+        REQUIRE(page->childCount() >= 2);
+        CHECK(page->child(0) != &page->scroll());
+        if (item.page == shell::Shell::Page::Activity) {
+            shell::TabStrip &tabs = p.sh->activityPage()->tabs();
+            REQUIRE(page->childCount() >= 3);
+            CHECK(page->child(1) == &tabs);
+            CHECK(page->child(2) == &page->scroll());
+        } else {
+            CHECK(page->child(1) == &page->scroll());
+        }
+        ui::View *back = findVisibleNamed(page, "Back");
+        REQUIRE(back != nullptr);
+        CHECK(back->role() == ui::Role::Button);
+        const ui::RectF br = back->windowRect();
+        CHECK(br.w >= 44 - 0.5f);
+        CHECK(br.h >= 44 - 0.5f);
+        CHECK(br.x >= window.x - 0.5f && br.y >= window.y - 0.5f);
+        CHECK(br.x + br.w <= window.x + window.w + 0.5f);
+        CHECK(br.y + br.h <= window.y + window.h + 0.5f);
+        if (item.page == shell::Shell::Page::Activity) {
+            shell::TabStrip &tabs = p.sh->activityPage()->tabs();
+            const ui::RectF tr = tabs.windowRect();
+            CHECK(tr.y >= page->child(0)->windowRect().y + page->child(0)->windowRect().h - 0.5f);
+            CHECK(!overlaps(br, tr));
+            for (size_t i = 0; i < tabs.tabCount(); ++i)
+                if (tabs.tab(i)->visible())
+                    CHECK(!overlaps(br, tabs.tab(i)->windowRect()));
+        }
+        // A real pointer click on its centre goes back to the list.
+        const ui::PointF center{br.x + br.w / 2, br.y + br.h / 2};
+        auto *hooks = app().platform().testHooks();
+        REQUIRE(hooks != nullptr);
+        hooks->injectPointerMove(p.win->native(), plat::Point{center.x, center.y});
+        hooks->injectButton(p.win->native(), plat::Button::Left, true);
+        hooks->injectButton(p.win->native(), plat::Button::Left, false);
+        pump();
+        CHECK(!p.sh->pageOpen(item.page));
+        CHECK(!shown(page));
+        CHECK(p.list());
+    }
 }

@@ -15,9 +15,11 @@
 #include "screens/shell/activity_page.h"
 #include "screens/shell/composer.h"
 #include "screens/shell/context_menus.h"
+#include "screens/shell/files_page.h"
 #include "screens/shell/header.h"
 #include "screens/shell/quick_switcher.h"
 #include "screens/shell/shell.h"
+#include "screens/shell/threads_page.h"
 #include "screens/shell/shortcuts.h"
 
 #ifdef MSGA_HAVE_MESSAGES
@@ -58,6 +60,17 @@ void pump(int n = 10) {
         app().pump(2);
 }
 
+template <class F>
+bool until(F done, int ms = 3000) {
+    const double end = app().nowMs() + ms;
+    while (!done()) {
+        if (app().nowMs() > end)
+            return false;
+        app().pump(2);
+    }
+    return true;
+}
+
 void typeInto(ui::Window &w, const char *text) {
     plat::Event te;
     te.type   = plat::EventType::TextInput;
@@ -80,6 +93,37 @@ ui::View *findButton(ui::View *v, std::string_view name) {
         if (ui::View *f = findButton(v->child(i), name))
             return f;
     return nullptr;
+}
+
+ui::View *findNamed(ui::View *v, std::string_view name) {
+    if (v->accessibleName() == name)
+        return v;
+    for (size_t i = 0; i < v->childCount(); ++i)
+        if (ui::View *f = findNamed(v->child(i), name))
+            return f;
+    return nullptr;
+}
+
+// Tab (Window::focusNext) until focus lands on target; false when target is
+// not in the focus order (hidden, disabled or not focusable).
+bool tabTo(ui::Window &w, ui::View *target) {
+    if (w.focusView() == target)
+        return true;
+    ui::View *first = nullptr;
+    for (int i = 0; i < 1000; ++i) {
+        w.focusNext(false);
+        ui::View *f = w.focusView();
+        if (!f)
+            return false;
+        if (f == target)
+            return true;
+        if (!first) {
+            first = f;
+        } else if (f == first) {
+            return false; // wrapped round without it
+        }
+    }
+    return false;
 }
 
 struct SearchBackend : fake::FakeBackend {
@@ -140,6 +184,24 @@ struct SearchBackend : fake::FakeBackend {
             pendingLoadMessage = std::move(done);
         else
             fake::FakeBackend::loadMessage(c, ts, std::move(done));
+    }
+    prim::Fn<void(ActivityFilter, bool, std::string, ActivityDone)> onLoadActivity;
+    void loadActivity(
+        ActivityFilter filter, bool unreadOnly, std::string cursor, ActivityDone done
+    ) override {
+        if (onLoadActivity) {
+            onLoadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+            return;
+        }
+        fake::FakeBackend::loadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+    }
+    prim::Fn<void(std::string, ThreadsViewDone)> onLoadThreadsView;
+    void loadThreadsView(std::string cursor, ThreadsViewDone done) override {
+        if (onLoadThreadsView) {
+            onLoadThreadsView(std::move(cursor), std::move(done));
+            return;
+        }
+        fake::FakeBackend::loadThreadsView(std::move(cursor), std::move(done));
     }
 
     void searchPage(std::string query, std::string cursor,
@@ -2651,4 +2713,176 @@ TEST("app menu: Add workspace's submenu signs in to the chosen service") {
     pump();
     CHECK(chosen == std::vector<int>({2, 1}));
     CHECK(!h.win->topPopup()); // no menu at the rail's + on the way
+}
+
+TEST("keyboard: Activity Retry is reachable and retries the failed load") {
+    Harness h;
+    int     calls = 0;
+    h.backend.onLoadActivity = [&](model::Backend::ActivityFilter, bool, std::string,
+                                    model::Backend::ActivityDone done) {
+        ++calls;
+        if (calls == 1) {
+            app().platform().post([done = std::move(done)]() mutable {
+                model::Backend::ActivityFeed failed;
+                failed.error = "ratelimited";
+                done(false, std::move(failed));
+            });
+        } else {
+            app().platform().post([&h, done = std::move(done)]() mutable {
+                model::Backend::ActivityFeed feed;
+                model::Backend::ActivityItem item;
+                item.conv = h.store.findConversation("C0GENERAL");
+                item.ts   = model::parseTs("1793818271.076489");
+                feed.items.push_back(std::move(item));
+                done(true, std::move(feed));
+            });
+        }
+    };
+    h.sh->showPage(shell::Shell::Page::Activity);
+    shell::ActivityPage &page = *h.sh->activityPage();
+    REQUIRE(until([&] { return page.canRetry(); }));
+    ui::View *retry = findButton(&page, "Retry");
+    REQUIRE(retry != nullptr);
+    CHECK(retry->visible());
+    REQUIRE(tabTo(*h.win, retry));
+    h.key(K::Enter);
+    REQUIRE(until([&] { return calls == 2 && !page.canRetry(); }));
+    CHECK(page.itemCount() == 1);
+}
+
+TEST("keyboard: Threads controls are reachable and activate") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    REQUIRE(until([&] { return !page.refreshing() && page.cardCount() > 0; }));
+    const ConvRef conv = page.card(0).conv();
+    const Ts      root = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    REQUIRE(until([&] { return !page.refreshing() && page.cardCount() > 0; }));
+
+    ui::View *unread = findNamed(&page, "Unread only");
+    REQUIRE(unread != nullptr);
+    REQUIRE(tabTo(*h.win, unread));
+    h.key(K::Space);
+    pump();
+    CHECK(page.unreadOnly());
+
+    REQUIRE(page.markAllButton()->enabled());
+    REQUIRE(tabTo(*h.win, page.markAllButton()));
+    h.key(K::Enter);
+    REQUIRE(until([&] { return h.store.unreadThreads() == 0; }));
+    REQUIRE(until([&] { return !page.refreshing(); }));
+
+    // "Show more threads" appears when the backend reports another page.
+    int         requests = 0;
+    std::string seen;
+    page.setUnreadOnly(false);
+    h.backend.onLoadThreadsView = [&](std::string cursor, model::Backend::ThreadsViewDone done) {
+        ++requests;
+        seen = cursor;
+        app().platform().post([cursor, done = std::move(done)]() mutable {
+            model::Backend::ThreadsView view;
+            if (cursor.empty()) {
+                view.hasMore    = true;
+                view.nextCursor = "next-threads";
+            }
+            done(true, std::move(view));
+        });
+    };
+    page.open();
+    REQUIRE(until([&] { return requests == 1 && !page.refreshing(); }));
+    ui::View *more = findButton(&page, "Show more threads");
+    REQUIRE(more != nullptr);
+    REQUIRE(more->visible());
+    REQUIRE(tabTo(*h.win, more));
+    h.key(K::Enter);
+    REQUIRE(until([&] { return requests == 2 && seen == "next-threads"; }));
+    CHECK_FALSE(more->visible());
+}
+
+TEST("keyboard: Activity row read toggle, filter and paging are reachable") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Activity);
+    shell::ActivityPage &page = *h.sh->activityPage();
+    REQUIRE(until([&] { return page.itemCount() > 0; }));
+    size_t unread = page.itemCount();
+    for (size_t i = 0; i < page.itemCount(); ++i)
+        if (page.item(i).unread) {
+            unread = i;
+            break;
+        }
+    REQUIRE(unread != page.itemCount());
+    shell::ActivityPage::Row &row = page.row(unread);
+    REQUIRE(row.unread());
+    REQUIRE(tabTo(*h.win, &row));
+    ui::View *read = row.readButton();
+    REQUIRE(read != nullptr);
+    CHECK(read->visible()); // shown when the row has keyboard focus
+    REQUIRE(tabTo(*h.win, read));
+    h.key(K::Enter);
+    pump();
+    CHECK_FALSE(row.unread());
+
+    ui::View *unreadOnly = findNamed(&page, "Unread only");
+    REQUIRE(unreadOnly != nullptr);
+    REQUIRE(tabTo(*h.win, unreadOnly));
+    h.key(K::Space);
+    pump();
+    CHECK(page.unreadOnly());
+    REQUIRE(until([&] { return !page.refreshing(); }));
+
+    int         requests = 0;
+    std::string seen;
+    h.backend.onLoadActivity = [&](model::Backend::ActivityFilter, bool, std::string cursor,
+                                    model::Backend::ActivityDone done) {
+        ++requests;
+        seen = cursor;
+        app().platform().post([cursor, done = std::move(done)]() mutable {
+            model::Backend::ActivityFeed feed;
+            if (cursor.empty())
+                feed.nextCursor = "next-activity";
+            done(true, std::move(feed));
+        });
+    };
+    page.open();
+    REQUIRE(until([&] { return requests == 1 && !page.refreshing(); }));
+    ui::View *more = findButton(&page, "Show more");
+    REQUIRE(more != nullptr);
+    REQUIRE(more->visible());
+    REQUIRE(tabTo(*h.win, more));
+    h.key(K::Enter);
+    REQUIRE(until([&] { return requests == 2 && seen == "next-activity"; }));
+    CHECK_FALSE(more->visible());
+}
+
+TEST("keyboard: Files Go to message is reachable and activates") {
+    Harness       h;
+    const ConvRef design = h.conv("C0DESIGN");
+    h.sh->open(design);
+    pump();
+    h.sh->showTab(shell::ConvTabs::kFiles);
+    shell::FilesPage &fp = h.sh->filesPage();
+    REQUIRE(until([&] { return fp.rowCount() > 0 && !fp.loading(); }));
+    model::Ts  jumped = 0;
+    const auto openMessage = h.ctx.openMessage;
+    h.ctx.openMessage = [&](ConvRef c, model::Ts ts, model::Ts thread) {
+        jumped = ts;
+        if (openMessage)
+            openMessage(c, ts, thread);
+    };
+    ui::View *goTo = findNamed(&fp, "Go to message");
+    REQUIRE(goTo != nullptr);
+    REQUIRE(tabTo(*h.win, goTo));
+    CHECK(goTo->visible());
+    h.key(K::Enter);
+    REQUIRE(until([&] { return jumped != 0; }));
+    pump();
+    CHECK(h.sh->tabs().active() == shell::ConvTabs::kMessages);
+    CHECK_FALSE(fp.visible());
+    if (openMessage)
+        h.ctx.openMessage = openMessage;
 }

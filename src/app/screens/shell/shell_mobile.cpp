@@ -41,9 +41,17 @@ void Shell::buildMobile() {
          {static_cast<OverviewPage *>(_activityPage),
           static_cast<OverviewPage *>(_threadsPage),
           static_cast<OverviewPage *>(_savedPage),
-          static_cast<OverviewPage *>(_scheduledPage)})
-        if (p)
-            addBack(p->child(0));
+          static_cast<OverviewPage *>(_scheduledPage)}) {
+        if (!p)
+            continue;
+        // A header row of its own above the page's tabs/scroll content: the
+        // back arrow never lives inside a ScrollView or TabStrip.
+        auto header = std::make_unique<View>();
+        header->style().row().height(kBackBox).items(Align::Center).noShrink();
+        View *row = header.get();
+        p->adopt(std::move(header), 0);
+        addBack(row);
+    }
     syncPanes();
 }
 
@@ -89,8 +97,10 @@ bool Shell::mobileBack() {
         return false; // the first screen: the system's own back
     if (threadOpen())
         closeThread();
-    else
+    else {
+        leavePages();
         showPane(true);
+    }
     return true;
 }
 

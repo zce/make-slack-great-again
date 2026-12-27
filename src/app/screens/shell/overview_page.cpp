@@ -74,7 +74,6 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     _status->style().padding(24);
     _status->setVisible(false);
     _retry = content->add<Button>(i18n::tr("Retry"), Button::Kind::Secondary, Button::Form::Small);
-    _retry->setFocusable(false);
     _retry->style().alignSelf(Align::Center);
     _retry->setVisible(false);
     _retry->onClick = [this] { retry(); };

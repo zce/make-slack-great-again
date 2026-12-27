@@ -7530,3 +7530,115 @@ TEST("loading: a jump looks back as many history pages as it is given, then give
     CHECK(backend.asked == 3);
     win.reset();
 }
+
+TEST("messages: saved scroll anchors are scoped to the workspace's conversation ids") {
+    Env e(false);
+    const int64_t start = sameDayStart(7200);
+    e.store.workspaceId = "T1";
+    std::vector<model::Message> first;
+    for (int i = 0; i < 60; ++i)
+        first.push_back(msg(0, start + i * 60, "first workspace message"));
+    const ConvRef c = addConv(e.store, std::move(first));
+    e.list->showConversation(c);
+    pump(8);
+    REQUIRE(e.list->list().canScroll());
+    const Ts anchorTs = model::Ts(start + 20 * 60) * 1000000;
+    int anchorIndex = -1;
+    for (size_t i = 0; i < e.list->items().size(); ++i)
+        if (e.list->items()[i].ts == anchorTs && e.list->items()[i].kind == Kind::Message)
+            anchorIndex = int(i);
+    REQUIRE(anchorIndex >= 0);
+    e.list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!e.list->list().pinned());
+
+    // The workspace goes away; a new workspace happens to reuse the same
+    // conversation id and message timestamps (the fixture ids).
+    e.list->clear();
+    e.store.clear();
+    e.store.workspaceId = "T2";
+    std::vector<model::Message> second;
+    for (int i = 0; i < 80; ++i)
+        second.push_back(msg(0, start + i * 60, "second workspace message"));
+    const ConvRef c2 = addConv(e.store, std::move(second));
+    e.store.updateConversation(c2, [](model::Conversation &x) { x.lastRead = x.latest; });
+    e.list->showConversation(c2);
+    pump(10);
+    // No anchor from T1 may pull this conversation away from the bottom.
+    CHECK(e.list->list().pinned());
+    CHECK(e.list->list().lastVisible() == int(e.list->items().size()) - 1);
+}
+
+TEST("messages: dismissed previews, folded images and expanded cards clear on switch, clear and remove") {
+    Env e(false);
+    const int64_t t0 = sameDayStart(3600);
+    const Ts ts = model::Ts(t0) * 1000000;
+    model::Message m = msg(0, t0, "https://example.com");
+    model::Attachment preview;
+    preview.linkPreview = true;
+    preview.title       = "Preview";
+    preview.link        = "https://example.com";
+    m.extras().attachments.push_back(preview);
+    std::vector<model::Message> messages;
+    messages.push_back(std::move(m));
+    const ConvRef c = addConv(e.store, std::move(messages));
+    model::Conversation other;
+    other.id            = "C2";
+    other.name          = "other";
+    other.hasMoreBefore = false;
+    const ConvRef c2    = e.store.addConversation(std::move(other));
+    e.list->showConversation(c);
+    pump(8);
+    const auto arm = [&] {
+        e.list->dismissAttachment(ts, 0);
+        e.list->toggleImage(ts, 0, 0);
+        e.list->toggleUnfurl(ts, 0);
+        CHECK(e.list->imageCollapsed(ts, 0, 0));
+        CHECK(e.list->unfurlExpanded(ts, 0));
+        const model::Message *stored = e.store.findMessage(c, ts);
+        REQUIRE(stored != nullptr);
+        CHECK(e.list->attachmentHidden(*stored, 0));
+    };
+    arm();
+
+    // Switching conversations drops the old conversation's local UI state.
+    e.list->showConversation(c2);
+    pump(4);
+    e.list->showConversation(c);
+    pump(8);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    const model::Message *stored = e.store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(e.list->attachmentHidden(*stored, 0));
+
+    // clear() drops it too.
+    arm();
+    e.list->clear();
+    e.list->showConversation(c);
+    pump(8);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    stored = e.store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(e.list->attachmentHidden(*stored, 0));
+
+    // Removing the message drops its keys.
+    arm();
+    const model::Message copy = e.store.findMessage(c, ts)->clone();
+    REQUIRE(e.store.removeMessage(c, ts));
+    pump(4);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    CHECK_FALSE(e.list->attachmentHidden(copy, 0));
+
+    // The key sets stay bounded: adding past the cap drops the oldest.
+    for (int i = 1; i <= 5000; ++i)
+        e.list->toggleImage(model::Ts(i), 0, 0);
+    CHECK_FALSE(e.list->imageCollapsed(model::Ts(1), 0, 0));
+    CHECK(e.list->imageCollapsed(model::Ts(5000), 0, 0));
+    for (int i = 1; i <= 5000; ++i)
+        e.list->toggleUnfurl(model::Ts(i), 0);
+    CHECK_FALSE(e.list->unfurlExpanded(model::Ts(1), 0));
+    CHECK(e.list->unfurlExpanded(model::Ts(5000), 0));
+}

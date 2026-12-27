@@ -65,6 +65,7 @@ bool writeNotified(const std::string &path, const std::string &text, uint64_t n)
 // Thread read floors are policy memory only: once the map passes this many
 // entries (many threads read in one run), the oldest are dropped.
 constexpr size_t kMaxThreadReadFloors = 4096;
+constexpr size_t kMaxAlertedUnread    = 4096;
 
 std::string threadReadKey(const std::string &key, const std::string &convId, Ts root) {
     return str::concat({key, "\x1F", convId, "\x1F", std::to_string(root)});
@@ -374,9 +375,9 @@ void Shell::maybeNotify(
     if ((st.me != kNoUser && m.user == st.me) || m.pending)
 #endif
         return;
-    // System lines (joins, leaves, topic changes) and an agent's mid-task
-    // updates (tool calls, interim remarks) are shown but never announced.
-    if (screens::isSystem(m) || m.subtype() == "progress")
+    // System lines (joins, leaves, topic changes) are shown but never
+    // announced.
+    if (screens::isSystem(m))
         return;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
@@ -427,7 +428,8 @@ void Shell::maybeNotify(
         } else {
             const std::string tag =
                 str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
-            const int64_t     now      = base::nowSecs();
+            const int64_t     now = base::nowSecs();
+            pruneAlertedUnread(now);
             const auto        it       = _alertedUnread.find(tag);
             const bool        hasEntry = it != _alertedUnread.end();
             // Same claim re-entering (e.g. a deferred re-notify): neither a
@@ -442,8 +444,11 @@ void Shell::maybeNotify(
                                 root != 0
                             ))
                 return;
-            if (!sameMsg)
+            if (!sameMsg) {
                 _alertedUnread[tag] = {m.ts, now};
+                if (_alertedUnread.size() > kMaxAlertedUnread)
+                    pruneAlertedUnread(now);
+            }
         }
     }
 
@@ -502,6 +507,25 @@ void Shell::maybeNotify(
     );
 }
 
+void Shell::pruneAlertedUnread(int64_t now) {
+    if (_alertedUnread.empty())
+        return;
+    std::erase_if(_alertedUnread, [now](const auto &e) {
+        return now - e.second.at >= kNotifyOnceExpirySecs;
+    });
+    if (_alertedUnread.size() <= kMaxAlertedUnread)
+        return;
+    // Full of live claims: keep the newer half, like the thread floors.
+    std::vector<std::pair<int64_t, std::string>> order;
+    order.reserve(_alertedUnread.size());
+    for (const auto &e : _alertedUnread)
+        order.emplace_back(e.second.at, e.first);
+    const size_t cut = order.size() / 2;
+    std::nth_element(order.begin(), order.begin() + ptrdiff_t(cut), order.end());
+    for (size_t i = 0; i < cut; ++i)
+        _alertedUnread.erase(order[i].second);
+}
+
 void Shell::noteThreadRead(
     const std::string &key, const std::string &convId, Ts root, Ts upTo
 ) {
@@ -552,11 +576,12 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
     // after the gate check that preceded this read.
     if (thread)
         noteThreadRead(key, c.id, root, upTo);
-    // A thread's read lifts its "once until read" hold (a conversation's is
-    // checked against lastRead as it alerts).
-    if (thread && !_alertedUnread.empty()) {
-        const auto it =
-            _alertedUnread.find(str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)}));
+    // A thread's read lifts its "once until read" hold; a channel read drops
+    // its root=0 claim (another client's read must not leave stale holds).
+    if (!_alertedUnread.empty()) {
+        const auto it = _alertedUnread.find(
+            str::concat({key, "\x1F", c.id, "\x1F", thread ? std::to_string(root) : "0"})
+        );
         if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
             _alertedUnread.erase(it);
     }

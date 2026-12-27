@@ -388,9 +388,12 @@ private:
     };
     static bool has(const std::vector<Key> &v, Key k);
     static void toggle(std::vector<Key> &v, Key k);
-    // Where a conversation was left (by its id, so it
-    // survives switching away and back).
+    static void remember(std::vector<Key> &v, Key k);
+    void        clearUiState();
+    // Where a conversation was left (by workspace and its id, so it
+    // survives switching away and back within the same workspace).
     struct SavedAnchor {
+        std::string workspace;
         std::string conv;
         bool        atBottom = false;
         Ts          ts       = 0; // the item's message

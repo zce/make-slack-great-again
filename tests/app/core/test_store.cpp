@@ -1973,3 +1973,23 @@ TEST("store: clear drops drafts, saved items, marks, arrived and DirectElsewhere
     CHECK(users);
     CHECK_FALSE(reset);
 }
+
+TEST("store: resolved channel names and linked authors are bounded and clear") {
+    Fixture f;
+    f.s.setChannelName("C0", "zero");
+    for (int i = 1; i <= 5000; ++i)
+        f.s.setChannelName("C" + std::to_string(i), "name " + std::to_string(i));
+    CHECK(f.s.channelName("C0") == nullptr); // evicted when the cache hit its cap
+    REQUIRE(f.s.channelName("C5000") != nullptr);
+    CHECK_STR(*f.s.channelName("C5000"), "name 5000");
+
+    f.s.setLinkedAuthor("C1", "100", f.mira);
+    for (int i = 1; i <= 5000; ++i)
+        f.s.setLinkedAuthor("C1", std::to_string(1000 + i), f.mira);
+    CHECK(f.s.linkedAuthor("C1", "100") == kNoUser);
+    CHECK(f.s.linkedAuthor("C1", "6000") == f.mira);
+
+    f.s.clear();
+    CHECK(f.s.channelName("C5000") == nullptr);
+    CHECK(f.s.linkedAuthor("C1", "6000") == kNoUser);
+}

@@ -1038,6 +1038,7 @@ void MessageList::clear() {
     _fitH      = 0;
     cancelFixedClick();
     saveAnchor();
+    clearUiState();
     clearSelection();
     if (_observer)
         _ctx.store.unobserve(_observer);
@@ -1082,6 +1083,7 @@ void MessageList::showConversation(ConvRef conv) {
         _inlineFailed.clear();
         _inlineLoaded.clear();
         _inlineLoads.clear();
+        clearUiState();
     }
     ++_historyLoadGeneration;
     ++_threadLoadGeneration;
@@ -1104,8 +1106,9 @@ void MessageList::showConversation(ConvRef conv) {
     _unreadJump        = false;
     if (_openPending) {
         const std::string &id = _ctx.store().conversation(conv).id;
+        const std::string &ws = _ctx.store().workspaceId;
         for (const SavedAnchor &a : _anchors)
-            if (a.conv == id)
+            if (a.conv == id && a.workspace == ws)
                 _openAnchor = a;
         if (_openAnchor.conv.empty())
             _openLastRead = _ctx.store().conversation(conv).lastRead;
@@ -1131,6 +1134,8 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _selAnchor = _selFocus = {};
     _selDragging           = false;
     stopDragScroll();
+    if (conv != _conv)
+        clearUiState();
     ++_historyLoadGeneration;
     ++_threadLoadGeneration;
     _loadingOlder  = false;
@@ -1426,6 +1431,11 @@ void MessageList::updateVisibleRange() {
 
 void MessageList::onChange(const model::Change &ch) {
     using CK = model::ChangeKind;
+    if (ch.kind == CK::Remove && ch.conv == _conv && ch.ts) {
+        std::erase_if(_dismissed, [ts = ch.ts](const Key &k) { return k.ts == ts; });
+        std::erase_if(_folded, [ts = ch.ts](const Key &k) { return k.ts == ts; });
+        std::erase_if(_expanded, [ts = ch.ts](const Key &k) { return k.ts == ts; });
+    }
     if (_fixedMode && ch.kind != CK::Users) {
         // A shown message changed in the Store (an edit, a reaction): its
         // copy follows; a deleted one goes. (Names and pictures: as ever.)
@@ -1513,7 +1523,8 @@ void MessageList::onChange(const model::Change &ch) {
         SavedAnchor anchor;
         bool        restore = false;
         if (!_openPending && _root == 0 && _conv != model::kNoConv && !_items.empty()) {
-            anchor.conv = _ctx.store().conversation(_conv).id;
+            anchor.workspace = _ctx.store().workspaceId;
+            anchor.conv      = _ctx.store().conversation(_conv).id;
             if (_list->pinned() || _list->atEnd()) {
                 anchor.atBottom = true;
                 restore = true;
@@ -3509,7 +3520,8 @@ void MessageList::saveAnchor() {
         return;
     const std::string &id = _ctx.store().conversation(_conv).id;
     SavedAnchor        a;
-    a.conv = id;
+    a.workspace = _ctx.store().workspaceId;
+    a.conv      = id;
     if (_list->pinned() || _list->atEnd()) {
         a.atBottom = true; // returning sticks to the bottom (and new messages)
     } else {
@@ -3521,7 +3533,7 @@ void MessageList::saveAnchor() {
         a.offset = an.offset;
     }
     for (SavedAnchor &x : _anchors)
-        if (x.conv == id) {
+        if (x.conv == id && x.workspace == a.workspace) {
             x = std::move(a);
             return;
         }
@@ -3710,13 +3722,26 @@ bool MessageList::has(const std::vector<Key> &v, Key k) {
     return false;
 }
 
+void MessageList::remember(std::vector<Key> &v, Key k) {
+    constexpr size_t kMaxUiStateKeys = 4096;
+    if (v.size() >= kMaxUiStateKeys)
+        v.clear();
+    v.push_back(k);
+}
+
 void MessageList::toggle(std::vector<Key> &v, Key k) {
     for (size_t i = 0; i < v.size(); ++i)
         if (v[i].ts == k.ts && v[i].a == k.a && v[i].b == k.b) {
             v.erase(v.begin() + long(i));
             return;
         }
-    v.push_back(k);
+    remember(v, k);
+}
+
+void MessageList::clearUiState() {
+    _dismissed.clear();
+    _folded.clear();
+    _expanded.clear();
 }
 
 bool MessageList::attachmentHidden(const model::Message &m, size_t index) const {
@@ -3754,7 +3779,7 @@ void MessageList::dismissAttachment(Ts ts, size_t index) {
     // for everyone; once that succeeded the Store's message lost it (the
     // rest renumbered), so the index-keyed hides for it are dropped.
     const Key key{ts, int(index), -1};
-    _dismissed.push_back(key);
+    remember(_dismissed, key);
     rowChanged(ts);
     if (!removesPreviewServerSide(*m))
         return;

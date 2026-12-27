@@ -92,7 +92,7 @@ std::string formatDate(int64_t secs, int64_t now);
 std::string formatDateTime(int64_t secs); // "Mar 15, 2:34 PM" (no year)
 std::string isoDate(int64_t secs);        // "2026-03-15"
 // "2026-09-25T10:26:03.123Z" / "…+02:00" / no fraction → epoch micros; 0 when
-// malformed (Claude Code's record timestamps).
+// malformed (for example a record's timestamps).
 int64_t     parseIsoMicros(std::string_view iso);
 // Date separators in the message list: "Today", "Yesterday", else formatDate.
 std::string dayLabel(int64_t secs, int64_t now);

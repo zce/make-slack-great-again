@@ -165,8 +165,8 @@ int  port_dir_next(port_dir *d, port_dir_entry *out);
 void port_dir_close(port_dir *d);
 
 /* ── Processes ─────────────────────────────────────────────────────────────
- * Children the core starts: a browser for sign-in, short commands whose
- * output it reads, the claude CLI. PORT_CAP_PROCESS says spawn works at all,
+ * Children the core starts: a browser for sign-in and short commands whose
+ * output it reads. PORT_CAP_PROCESS says spawn works at all,
  * PORT_CAP_PROCESS_PIPES that the PIPE flags do, PORT_CAP_PROCESS_KILL that
  * port_proc_kill does, PORT_CAP_PTY that PORT_SPAWN_PTY does.
  *
@@ -220,7 +220,7 @@ int     port_proc_resize(port_proc *p, uint16_t cols, uint16_t rows);
 /* Frees the handle and closes our pipe ends; the child keeps running. */
 void    port_proc_release(port_proc *p);
 
-/* Minor 1. Processes the core did not start (the claude CLI's workers, found
+/* Minor 1. Processes the core did not start (for example workers found
  * through their own files) by the id the OS gave them. 1 when `pid` names a
  * running process, 0 when none, PORT_E_NOSYS when the port can't tell. */
 int port_pid_alive(int64_t pid);

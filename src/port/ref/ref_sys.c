@@ -393,8 +393,7 @@ int port_stat(const char *path, int follow_links, port_stat_info *out) {
     i.btime_us = i.mtime_us;
     i.mode     = (uint32_t)(st.st_mode & 07777);
 #if defined(__linux__) && defined(STATX_BTIME)
-    /* The birth time, where the file system keeps one: the core orders
-     * Claude Code sessions (a fork is the younger file) by it. */
+    /* The birth time, where the file system keeps one. */
     struct statx sx;
     if (statx(AT_FDCWD, path, follow_links ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BTIME, &sx) == 0 &&
         (sx.stx_mask & STATX_BTIME))

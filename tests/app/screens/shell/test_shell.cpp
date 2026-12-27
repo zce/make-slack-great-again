@@ -5636,6 +5636,18 @@ struct LiveFake : fake::FakeBackend {
         else
             fake::FakeBackend::loadHistory(c, before, std::move(done));
     }
+    void loadBookmarks(ConvRef c, BookmarksDone done) override {
+        if (onLoadBookmarks)
+            onLoadBookmarks(c, std::move(done));
+        else
+            fake::FakeBackend::loadBookmarks(c, std::move(done));
+    }
+    void lookUpWorkflow(const std::string &trigger, prim::Fn<void(WorkflowLink)> done) override {
+        if (onLookUpWorkflow)
+            onLookUpWorkflow(trigger, std::move(done));
+        else
+            fake::FakeBackend::lookUpWorkflow(trigger, std::move(done));
+    }
 #ifdef MSGA_MULTIBACKEND
     // A service's own links (Mattermost's): taken when this says so.
     bool resolveLink(const std::string &url, LinkDone done) override {
@@ -5646,6 +5658,8 @@ struct LiveFake : fake::FakeBackend {
     std::vector<SearchHit>                                 searchHits;
     prim::Fn<void(ConvRef, Ts, MessageDone)>               onLookupMessage;
     prim::Fn<void(ConvRef, Ts, Done)>                      onLoadHistory;
+    prim::Fn<void(ConvRef, BookmarksDone)>                 onLoadBookmarks;
+    prim::Fn<void(const std::string &, prim::Fn<void(WorkflowLink)>)> onLookUpWorkflow;
     prim::Fn<void(ConvRef, Ts)>                            onLoadThread;
     prim::Fn<void(ActivityFilter, bool, std::string, ActivityDone)> onLoadActivity;
     prim::Fn<void(const std::string &, std::string, Done)> onFileDownload;
@@ -9647,4 +9661,121 @@ TEST("language: the system's is offered once, a picked one offers the restart") 
     }
     base::test::unsetEnv("LANG");
     base::test::removeTree(dir);
+}
+
+TEST("workspaces: detaching drops cached bookmarks and workflow titles") {
+    TwoWorkspaces w;
+    int           loads = 0;
+    std::vector<Bookmark> items;
+    std::string   workflowTitle = "Old workflow";
+    w.fb.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loads;
+        app().platform().post([done = std::move(done), items]() mutable {
+            done(true, items);
+        });
+    };
+    w.fb.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        WorkflowLink link{trigger, workflowTitle, {}};
+        app().platform().post([done = std::move(done), link]() mutable { done(link); });
+    };
+    const auto setItems = [&] {
+        items.clear();
+        Bookmark link;
+        link.id    = "b1";
+        link.title = loads == 0 ? "Old bookmark" : "New bookmark";
+        link.link  = loads == 0 ? "https://old.example" : "https://new.example";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b2";
+        wf.title    = "Bookmarked workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+    };
+    setItems();
+    w.show(kKeyB);
+    const ConvRef conv = w.b.findConversation("C0DESIGN");
+    w.sh->open(conv);
+    REQUIRE(until([&] { return loads >= 1 && w.sh->bookmarkItems().size() == 1; }));
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "Old bookmark");
+    REQUIRE(until([&] {
+        return w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "Old workflow";
+    }));
+
+    workflowTitle = "New workflow";
+    setItems(); // loads is 1: the new answer
+    w.sh->detachWorkspace(kKeyB);
+    w.sh->attachWorkspace(kKeyB, w.b, w.fb);
+    w.sh->setWorkspaceLive(kKeyB, true);
+    w.sh->open(conv);
+    REQUIRE(until([&] { return loads >= 2; }));
+    REQUIRE(until([&] { return w.sh->bookmarkItems().size() == 1; }));
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "New bookmark");
+    REQUIRE(until([&] {
+        return w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "New workflow";
+    }));
+}
+
+TEST("notifications: reading a channel releases its once-until-read claim") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const ConvRef  dm     = w.b.findConversation("D0MIRA");
+    const uint64_t before = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "first");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first   = lastNotification(nullptr);
+    const Ts       firstTs = w.b.conversation(dm).latest;
+    w.post(w.b, "D0MIRA", "second while unread");
+    pump();
+    CHECK(lastNotification(nullptr) == first); // suppressed while unread
+    // Read on this client, then marked unread again: the old claim is gone,
+    // so the next message is a fresh alert, not a stale suppression.
+    w.b.markRead(dm, w.b.conversation(dm).latest);
+    pump();
+    w.b.markUnread(dm, firstTs);
+    pump();
+    w.post(w.b, "D0MIRA", "after read and unread");
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+}
+
+TEST("notifications: once-until-read claims are bounded") {
+    TwoWorkspaces w;
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = true;
+    w.settings.notifyPopups        = false;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = false;
+    const ConvRef dm = w.b.findConversation("D0MIRA");
+    w.post(w.b, "D0MIRA", "first"); // root=0 claim for this DM
+    const UserRef mira = w.b.findUser("U0MIRA");
+    const Ts      base =
+        std::max(w.b.conversation(dm).latest, model::Ts(w.fb.nowSecs()) * 1000000) + 1000000;
+    for (int i = 1; i <= 4097; ++i) {
+        Message reply;
+        reply.ts       = base + model::Ts(i) * 1000000;
+        reply.threadTs = base - 500000000 + i;
+        reply.user     = mira;
+        reply.text     = "reply";
+        w.b.announceReply(dm, reply); // each a distinct root claim
+    }
+    // The oldest claim (the DM's root=0 one) must have been dropped: a fresh
+    // unread message alerts and bounces again.
+    w.settings.notifications    = false;
+    w.settings.requestAttention = true;
+    plat::Event e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.post(w.b, "D0MIRA", "after the cap");
+    pump();
+    bool asked = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
 }

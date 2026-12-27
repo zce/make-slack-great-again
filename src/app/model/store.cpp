@@ -16,6 +16,12 @@
 
 namespace model {
 
+namespace {
+// Resolved channel names and linked authors are on-demand lookups, not
+// authoritative workspace data: keep them bounded for long sessions.
+constexpr size_t kMaxResolvedLookupCache = 4096;
+} // namespace
+
 // ── Ts ──────────────────────────────────────────────────────────────────────
 
 Ts parseTs(std::string_view s) {
@@ -1190,15 +1196,12 @@ void Store::addMessage(ConvRef ref, Message m) {
     // channel list as Slack returns it in conversations.history.
     const Ts   thread      = replyThread && !broadcast ? replyThread : 0;
 
-    // The author's typing indicator ends with their message, as in Slack —
-    // except an agent's mid-task update (subtype "progress"): it is still
-    // working.
+    // The author's typing indicator ends with their message, as in Slack.
     auto        &typers       = _typing[ref];
     const size_t typersBefore = typers.size();
-    if (m.subtype() != "progress")
-        std::erase_if(typers, [&](const Typing &t) {
-            return t.user == author && t.thread == replyThread;
-        });
+    std::erase_if(typers, [&](const Typing &t) {
+        return t.user == author && t.thread == replyThread;
+    });
     const bool typingChanged = typers.size() != typersBefore;
 
     // Move the logical message to its owning list before inserting it there.
@@ -2011,11 +2014,25 @@ UserRef Store::linkedAuthor(std::string_view conv, std::string_view ts) const {
 }
 
 void Store::setLinkedAuthor(std::string_view conv, std::string_view ts, UserRef u) {
-    if (!conv.empty() && !ts.empty() && u != kNoUser)
-        _linkedAuthors[str::concat({conv, "/", ts})] = u;
+    if (conv.empty() || ts.empty() || u == kNoUser)
+        return;
+    const std::string key = str::concat({conv, "/", ts});
+    if (_linkedAuthors.find(key) == _linkedAuthors.end() &&
+        _linkedAuthors.size() >= kMaxResolvedLookupCache)
+        _linkedAuthors.clear();
+    _linkedAuthors[std::move(key)] = u;
 }
 
 void Store::setChannelName(std::string id, std::string name) {
+    if (_channelNames.find(id) == _channelNames.end() &&
+        _channelNames.size() >= kMaxResolvedLookupCache) {
+        _channelNames.clear();
+        ++_textRev;
+        textUnlisted();
+        _channelNames[std::move(id)] = std::move(name);
+        emit({ChangeKind::Users});
+        return;
+    }
     ++_textRev;
     logText(TextChange::Kind::Channel, id);
     _channelNames[std::move(id)] = std::move(name);

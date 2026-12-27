@@ -3815,6 +3815,13 @@ std::string Shell::bookmarkKey(ConvRef conv) const {
     return str::concat({st.workspaceId, "/", st.conversation(conv).id});
 }
 
+bool Shell::workspaceCached(const std::string &workspaceId) const {
+    for (const auto &r : _running)
+        if (r->store->workspaceId == workspaceId)
+            return true;
+    return _running.empty() && _signedIn && _ctx.store().workspaceId == workspaceId;
+}
+
 const std::vector<model::Bookmark> &Shell::bookmarks() const {
     static const std::vector<model::Bookmark> kNone;
     if (_current == kNoConv)
@@ -3836,11 +3843,12 @@ void Shell::lookUpBookmarks(ConvRef conv) {
         return;
     _bookmarks[key].at       = now; // asked: not again while this one runs
     // The backend can outlive this shell (a test's restart): the answer
-    // checks it is still here.
+    // checks it is still here; a detached workspace's late answer is dropped.
     std::weak_ptr<int> life = _alive;
+    const std::string  ws   = _ctx.store().workspaceId;
     _ctx.backend().loadBookmarks(
-        conv, [this, life, key](bool ok, std::vector<model::Bookmark> items) {
-            if (life.expired())
+        conv, [this, life, key, ws](bool ok, std::vector<model::Bookmark> items) {
+            if (life.expired() || !workspaceCached(ws))
                 return;
             if (!ok) {
                 _bookmarks[key].at = 0; // unknown: ask again on the next open
@@ -3998,8 +4006,8 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
         if (_workflowInfo.count(key))
             continue;
         _workflowInfo[key] = {b.workflow, {}, {}}; // asked: not again
-        _ctx.backend().lookUpWorkflow(b.workflow, [this, life, key](model::WorkflowLink w) {
-            if (life.expired())
+        _ctx.backend().lookUpWorkflow(b.workflow, [this, life, key, ws](model::WorkflowLink w) {
+            if (life.expired() || !workspaceCached(ws))
                 return;
             if (w.title.empty()) {
                 _workflowInfo.erase(key); // unknown: ask again another time
@@ -4016,8 +4024,8 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
             if (_workflowInfo.count(key))
                 continue;
             _workflowInfo[key] = {w.trigger, {}, {}};
-            _ctx.backend().lookUpWorkflow(w.trigger, [this, life, key](model::WorkflowLink x) {
-                if (life.expired())
+            _ctx.backend().lookUpWorkflow(w.trigger, [this, life, key, ws](model::WorkflowLink x) {
+                if (life.expired() || !workspaceCached(ws))
                     return;
                 if (x.title.empty())
                     _workflowInfo.erase(key);
@@ -4794,7 +4802,7 @@ void Shell::setWorkspaces(std::vector<Workspace> list, std::string activeKey) {
     _drafts.setScope(_activeKey); // its drafts, not another workspace's
     refreshRail();
     rebuildTrayMenu();
-    rebuildAppMenu(); // Claude Code greys out once added
+    rebuildAppMenu();
 }
 
 std::vector<std::string> Shell::railOrder() const {
@@ -4958,8 +4966,14 @@ void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
     });
     if (it == _running.end())
         return;
+    const std::string workspaceId = (*it)->store->workspaceId;
     (*it)->store->unobserve((*it)->observer);
     _running.erase(it);
+    // Cached bookmarks and workflow titles belong to that workspace's Store
+    // and must not leak into a later sign-in or another workspace.
+    const std::string prefix = workspaceId + "/";
+    std::erase_if(_bookmarks, [&](const auto &e) { return e.first.starts_with(prefix); });
+    std::erase_if(_workflowInfo, [&](const auto &e) { return e.first.starts_with(prefix); });
     // A Store attached again for it is new: its collapsed sections load anew.
     if (_collapsedFor == key) {
         _collapsedFor.reset();

@@ -56,6 +56,23 @@ private:
     float                         _scale = 0;
 };
 
+// The row action button reports focus changes so the row can keep the
+// action visible for keyboard users as it does for pointer hover.
+class RowButton final : public Button {
+public:
+    RowButton(gfx::Icon icon, std::string tip) : Button(icon, std::move(tip)) {}
+    prim::Fn<void()> onFocusChanged;
+    bool             onEvent(Event &e) override {
+        const bool taken = Button::onEvent(e);
+        if (e.type == EventType::FocusIn || e.type == EventType::FocusOut) {
+            auto cb = onFocusChanged;
+            if (cb)
+                cb();
+        }
+        return taken;
+    }
+};
+
 } // namespace
 
 class FilesPage::Row final : public Clickable {
@@ -90,19 +107,27 @@ public:
         _sub = col->add<Label>(std::move(sub), Font::Small, C::TextMuted);
         _sub->setMaxLines(1);
         _sub->setHitTransparent(true);
-        _goTo = add<Button>(gfx::Icon::MessageSquare, std::string(tr("Go to message")));
-        _goTo->setFocusable(false);
+        auto *goTo = add<RowButton>(
+            gfx::Icon::MessageSquare, std::string(tr("Go to message"))
+        );
+        _goTo                = goTo;
+        goTo->onFocusChanged = [this] { refreshHover(); };
         _goTo->setVisible(false);
         _goTo->onClick = [&page, index] { page.goToMessage(index); };
         onClick        = [&page, index] { page.activate(index); };
     }
     bool onEvent(Event &e) override {
         const bool taken = Clickable::onEvent(e);
-        if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave)
+        if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave ||
+            e.type == EventType::FocusIn || e.type == EventType::FocusOut)
             refreshHover();
         return taken;
     }
-    void        refreshHover() { _goTo->setVisible(hovered()); }
+    void refreshHover() {
+        ui::View  *focus = window() ? window()->focusView() : nullptr;
+        const bool here  = hovered() || (focus && isAncestorOf(focus));
+        _goTo->setVisible(here);
+    }
     std::string accessibleName() const override { return _name->text(); }
     std::string text() const { return _name->text() + "\n" + _sub->text(); }
 
