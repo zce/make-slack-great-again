@@ -7,6 +7,7 @@
 #include "base/file.h"
 #include "base/i18n.h"
 #include "base/mime.h"
+#include "base/process.h"
 #include "base/str.h"
 #include "base/time.h"
 #include "base/utf8.h"
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include "prim/fn.h"
 #include "prim/sort.h"
+#include "ui/form_factor.h"
 
 using namespace ui;
 namespace mention = screens::mention;
@@ -376,17 +378,18 @@ private:
         };
         const text::Style base = ui::pxFont(12, text::Weight::Regular, ui::color(C::TooltipText));
         text::Style       dim = base, bold = base;
-        dim.color              = ui::color(C::OnDarkDim);
-        bold.weight            = text::Weight::Bold;
-        bold.underline         = hovered();
+        dim.color      = ui::color(C::OnDarkDim);
+        bold.weight    = text::Weight::Bold;
+        bold.underline = hovered();
         // The native key hint for Shortcut::UndoSend ("Ctrl+Z", "⌘Z").
-        const std::string hint = " " + shortcuts::nativeKeys(shortcuts::Id::UndoSend);
-        _a                     = line(tr("Message sent"), base);
-        _dot                   = line("\xC2\xB7", dim);
-        _u                     = line(tr("Undo"), bold);
-        _k                     = line(hint, dim);
-        _w = 12 + _a->width() + 8 + _dot->width() + 8 + _u->width() + _k->width() + 12;
-        _h = 7 + std::max(_a->height(), _u->height()) + 7;
+        const std::string hint =
+            ui::kMobile ? std::string() : " " + shortcuts::nativeKeys(shortcuts::Id::UndoSend);
+        _a   = line(tr("Message sent"), base);
+        _dot = line("\xC2\xB7", dim);
+        _u   = line(tr("Undo"), bold);
+        _k   = line(hint, dim);
+        _w   = 12 + _a->width() + 8 + _dot->width() + 8 + _u->width() + _k->width() + 12;
+        _h   = 7 + std::max(_a->height(), _u->height()) + 7;
     }
     prim::Fn<void()>              _undo;
     std::unique_ptr<text::Layout> _a, _dot, _u, _k;
@@ -532,6 +535,7 @@ Composer::Composer(screens::Context &ctx, DraftStash &drafts) : _ctx(ctx), _draf
     write->setIcon(Icon::MessageCircle);
     write->setIconSize(16);
     write->style().noShrink();
+    _wfWrite       = write;
     write->onClick = [this] {
         showEditor(true);
         _edit->focus();
@@ -726,6 +730,10 @@ void Composer::setScheduleVisible(bool on) {
 
 bool Composer::scheduleVisible() const {
     return _dropBtn->visible();
+}
+
+void Composer::paintOver(gfx::Painter &p) {
+    ui::paintFocusRing(*_edit, p, _box->frame(), 8);
 }
 
 bool Composer::editBannerShown() const {
@@ -1193,9 +1201,12 @@ bool Composer::send() {
 // ── Undo send ───────────────────────────────────────────────────────────────
 
 void Composer::offerUndo(const std::string &html, const std::vector<std::string> &files) {
-    // Only where messages can be deleted.
-    if (!window())
+#ifdef __EMSCRIPTEN__             // the read-only trial sends nothing: no "Message sent" there
+    if (!base::isolatedStorage()) // (the demo does "send")
         return;
+#endif
+    // Only where messages can be deleted.
+    if (!window())        return;
     // The ghost: my newest pending message in this list.
     const model::Store &st = _ctx.store();
     _undoTs                = 0;

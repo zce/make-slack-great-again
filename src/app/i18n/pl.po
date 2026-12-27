@@ -686,7 +686,7 @@ msgstr "Odpowiedz w wątku"
 msgid "Forward message"
 msgstr "Przekaż wiadomość"
 
-#: src/app/screens/messages/message_list.cpp
+#: src/app/screens/messages/message_list.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shortcuts.cpp
 msgid "Save for later"
 msgstr "Zapisz na później"
 
@@ -1145,7 +1145,7 @@ msgstr "Podsumowywanie dyskusji…"
 msgid "Discussion summary"
 msgstr "Podsumowanie dyskusji"
 
-#: src/app/screens/messages/summary.cpp src/app/screens/shell/shortcuts.cpp
+#: src/app/screens/messages/summary.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shortcuts.cpp
 msgid "Open settings"
 msgstr "Otwórz ustawienia"
 
@@ -1244,6 +1244,10 @@ msgstr "Wybierz emotikon"
 #: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/sidebar_footer.cpp
 msgid "Settings"
 msgstr "Ustawienia"
+
+#: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shell_mobile.cpp
+msgid "Back"
+msgstr "Wstecz"
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Color mode"
@@ -1688,6 +1692,14 @@ msgstr "Odznaka na ikonie aplikacji"
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "All unread messages"
 msgstr "Wszystkie nieprzeczytane wiadomości"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Ask for attention on direct messages, mentions and followed threads"
+msgstr "Sygnalizuj wiadomości bezpośrednie, wzmianki i obserwowane wątki"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "While msga isn't focused, its taskbar button, Dock icon or window title is highlighted."
+msgstr "Gdy msga nie jest aktywne, wyróżniany jest jego przycisk na pasku zadań, ikona w Docku lub tytuł okna."
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Workspace icon dots"
@@ -2494,10 +2506,6 @@ msgstr "Można go oglądać i do niego dołączać wyłącznie za zaproszeniem"
 msgid "Step 2 of 2"
 msgstr "Krok 2 z 2"
 
-#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell.cpp
-msgid "Back"
-msgstr "Wstecz"
-
 #: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell_dialogs.cpp
 msgid "Create"
 msgstr "Utwórz"
@@ -3147,6 +3155,18 @@ msgstr "Twoja sesja %1 wygasła. Kliknij, aby zalogować się ponownie."
 #: src/app/screens/shell/shell.cpp
 msgid "Reconnect to send messages"
 msgstr "Połącz ponownie, aby wysyłać wiadomości"
+
+#: src/app/screens/shell/shell.cpp
+msgid "Point at a sent message, or choose one with Tab and the arrow keys, then press %1."
+msgstr "Wskaż wysłaną wiadomość albo wybierz ją klawiszem Tab i strzałkami, a potem naciśnij %1."
+
+#: src/app/screens/shell/shell.cpp
+msgid "This workspace is connected with Slack app keys, which can't save messages. Convert it to a Slack session in Settings → General."
+msgstr "Ten workspace jest połączony kluczami aplikacji Slack, które nie pozwalają zapisywać wiadomości. Przekonwertuj go na sesję Slacka w Ustawieniach → Ogólne."
+
+#: src/app/screens/shell/shell.cpp
+msgid "Messages can't be saved for later in this workspace."
+msgstr "W tym workspace nie można zapisywać wiadomości na później."
 
 #: src/app/screens/shell/shell.cpp
 msgid "That message or channel isn't available here."

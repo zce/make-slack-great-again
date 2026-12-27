@@ -674,7 +674,7 @@ msgstr "スレッドで返信"
 msgid "Forward message"
 msgstr "メッセージを転送"
 
-#: src/app/screens/messages/message_list.cpp
+#: src/app/screens/messages/message_list.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shortcuts.cpp
 msgid "Save for later"
 msgstr "後で見るために保存"
 
@@ -1131,7 +1131,7 @@ msgstr "会話を要約しています…"
 msgid "Discussion summary"
 msgstr "会話の要約"
 
-#: src/app/screens/messages/summary.cpp src/app/screens/shell/shortcuts.cpp
+#: src/app/screens/messages/summary.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shortcuts.cpp
 msgid "Open settings"
 msgstr "設定を開く"
 
@@ -1230,6 +1230,10 @@ msgstr "絵文字を選択"
 #: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/sidebar_footer.cpp
 msgid "Settings"
 msgstr "設定"
+
+#: src/app/screens/settings/settings_dialog.cpp src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell.cpp src/app/screens/shell/shell_mobile.cpp
+msgid "Back"
+msgstr "戻る"
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Color mode"
@@ -1674,6 +1678,14 @@ msgstr "アプリアイコンのバッジ"
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "All unread messages"
 msgstr "すべての未読メッセージ"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "Ask for attention on direct messages, mentions and followed threads"
+msgstr "ダイレクトメッセージ、メンション、フォロー中のスレッドで注意を促す"
+
+#: src/app/screens/settings/settings_dialog.cpp
+msgid "While msga isn't focused, its taskbar button, Dock icon or window title is highlighted."
+msgstr "msga にフォーカスがない間、タスクバーのボタン、Dock アイコン、またはウィンドウのタイトルが強調表示されます。"
 
 #: src/app/screens/settings/settings_dialog.cpp
 msgid "Workspace icon dots"
@@ -2474,10 +2486,6 @@ msgstr "招待されたメンバーのみ閲覧・参加できます"
 msgid "Step 2 of 2"
 msgstr "ステップ 2/2"
 
-#: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell.cpp
-msgid "Back"
-msgstr "戻る"
-
 #: src/app/screens/shell/channel_dialogs.cpp src/app/screens/shell/shell_dialogs.cpp
 msgid "Create"
 msgstr "作成"
@@ -3125,6 +3133,18 @@ msgstr "%1 のセッションの期限が切れました。クリックして再
 #: src/app/screens/shell/shell.cpp
 msgid "Reconnect to send messages"
 msgstr "メッセージを送信するには再接続してください"
+
+#: src/app/screens/shell/shell.cpp
+msgid "Point at a sent message, or choose one with Tab and the arrow keys, then press %1."
+msgstr "送信済みのメッセージにカーソルを合わせるか、Tabと矢印キーで選んでから、%1 を押してください。"
+
+#: src/app/screens/shell/shell.cpp
+msgid "This workspace is connected with Slack app keys, which can't save messages. Convert it to a Slack session in Settings → General."
+msgstr "このワークスペースはSlackのアプリキーで接続されているため、メッセージを保存できません。設定 → 一般でSlackセッションに切り替えてください。"
+
+#: src/app/screens/shell/shell.cpp
+msgid "Messages can't be saved for later in this workspace."
+msgstr "このワークスペースでは、メッセージを後で見るために保存できません。"
 
 #: src/app/screens/shell/shell.cpp
 msgid "That message or channel isn't available here."

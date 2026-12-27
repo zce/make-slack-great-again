@@ -17,6 +17,14 @@ msga_add_test(pages_tests COMMAND msga_app_tests test_pages TZ
 msga_add_test(shell_ui_tests COMMAND msga_app_tests test_shell_ui TZ
     HOME ${CMAKE_CURRENT_BINARY_DIR}/test-home-shell-ui LABELS shell COST 5.9)
 
+# The phone interface: its own suite, in the builds that have it (the suites
+# above are the desktop interface's).
+if(MSGA_MOBILE)
+    target_sources(msga_app_tests PRIVATE test_mobile.cpp)
+    msga_add_test(mobile_tests COMMAND msga_app_tests test_mobile TZ
+        HOME ${CMAKE_CURRENT_BINARY_DIR}/test-home-mobile LABELS mobile)
+endif()
+
 # Accounts owns app-lifetime workers. Exercise its startup in a fresh process.
 if(NOT WIN32 AND TARGET msga_screens_messages)
     target_sources(msga_app_tests PRIVATE test_workspace_loading.cpp test_expired_workspace.cpp)

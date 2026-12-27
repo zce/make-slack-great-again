@@ -310,10 +310,10 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK(def.notifications);
     CHECK(def.notifyPopups); // pop-ups on unless turned off
     CHECK_FALSE(def.notifyOnceUntilRead);
+    CHECK_FALSE(def.requestAttention); // a flash or a Dock bounce only for who asks
     CHECK(def.badgeLevel == 1);
     CHECK(def.railDotLevel == 1);
-    CHECK(def.fontFamily.empty());
-    CHECK_FALSE(def.notifyKeepInPlace);
+    CHECK(def.fontFamily.empty());    CHECK_FALSE(def.notifyKeepInPlace);
     CHECK(def.fontSize == 1);
     CHECK(def.paletteLight == int(ui::Palette::Purple));
     CHECK(def.paletteDark == int(ui::Palette::Charcoal));
@@ -355,6 +355,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     s.notifySound                        = false;
     s.notifyPopups                       = false;
     s.notifyOnceUntilRead                = true;
+    s.requestAttention                   = true;
     s.notifyKeepInPlace                  = true;
     s.cacheLimitMb                       = 600;
     s.historyProfile                     = 2;
@@ -409,6 +410,7 @@ TEST("settings: every value survives the file, which is owner-only") {
     CHECK_FALSE(r.notifySound);
     CHECK_FALSE(r.notifyPopups);
     CHECK(r.notifyOnceUntilRead);
+    CHECK(r.requestAttention);
     CHECK(r.notifyKeepInPlace);
     CHECK(r.cacheLimitMb == 600);
     CHECK(r.historyProfile == 2);

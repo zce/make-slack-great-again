@@ -254,6 +254,18 @@ Both build scripts take the same options:
 
 On Linux and macOS, `build.sh` also accepts `--demo` to include the fixture-driven workspace and `--asan` for an AddressSanitizer/LeakSanitizer Debug build in `build-asan/`. Builds and sanitizer checks default to CPU-count test parallelism. Set `MSGA_CTEST_JOBS` to a positive integer to override it on resource-constrained machines.
 
+### WebAssembly (experimental)
+
+msga can also run in a browser, on a computer or a phone. It opens a demo workspace. To read your own Slack, add `?slack` to the address of either layout (`http://localhost:8080/mobile/index.html?slack`) and paste the User OAuth Token (`xoxp-…`) of your own Slack app. This is read-only for now: it can't send messages, react, or mark anything as read, and shared files don't load. Signing in with a Slack session isn't possible in a browser.
+
+```bash
+./scripts/build-wasm.sh --setup --serve    # then open http://localhost:8080
+```
+
+`--setup` downloads Emscripten (about 1.7 GB) into `build-wasm/`; leave it out if you have `emcc` already. The result is in `build-wasm/site/`, with a desktop and a phone layout (`--desktop` or `--mobile` builds just one). This works on Linux and macOS; on Windows, use WSL.
+
+To try it on a phone, put `build-wasm/site/` on an https server that sends the two headers in `web/serve.py`. It needs Safari 16.4, Chrome 91, Firefox 89 or newer. Demo media attributions are in `demo/assets/LICENSE`. Fork GitHub Releases continue to publish only the Linux and Windows desktop builds; the in-app updater remains disabled.
+
 ### Step 4. Release builds (optional)
 
 `scripts/release.sh` (Linux, macOS) and `scripts\release.ps1` (Windows) make a stripped release-flags build for the machine you're on, always from a clean configure with no tests. They write to `build-release/` and print the per-module size report. `release.ps1` links the exe fully static, like the shipped one.

@@ -336,7 +336,7 @@ void Shell::maybeNotify(
         return;
     if (model::tsSecs(m.ts) < be.nowSecs() - kMaxNotifyAgeSecs)
         return; // too old: a backfill, not news
-    if (!_settings.notifications || st.workspaceMuted || notificationsPaused(st))
+    if (st.workspaceMuted || notificationsPaused(st))
         return;
 #ifdef MSGA_HAVE_MESSAGES
     if (screens::isMine(st, m) || m.pending)
@@ -344,9 +344,9 @@ void Shell::maybeNotify(
     if ((st.me != kNoUser && m.user == st.me) || m.pending)
 #endif
         return;
-    // Huddles notify on their own; an agent's mid-task updates (tool calls,
-    // interim remarks) are shown but never announced.
-    if (m.isHuddle() || m.subtype() == "progress")
+    // An agent's mid-task updates (tool calls, interim remarks) are shown
+    // but never announced.
+    if (m.subtype() == "progress")
         return;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
@@ -367,6 +367,19 @@ void Shell::maybeNotify(
     const bool followed  = root && be.threadFollowed(conv, root);
     const bool important = c.isDirect() || mention || followed;
     if (effectiveLevel(c) != model::NotifyLevel::All && !important)
+        return;
+
+    // Settings → Ask for attention: its own switch, so before the
+    // notifications' master one. allowDefer: once a message, not again when
+    // the names below resolve.
+    if (important && allowDefer && _settings.requestAttention && !_win.isActive()) {
+#ifndef __APPLE__ // in the tray there is nothing to flag; a Dock icon stays
+        if (!_hidden)
+#endif
+            _win.native().requestAttention();
+    }
+    // Huddles notify on their own.
+    if (!_settings.notifications || m.isHuddle())
         return;
 
     // Once until read: the first message alerts, the rest wait for the

@@ -1,4 +1,5 @@
 #include "screens/shell/sidebar.h"
+#include "ui/form_factor.h"
 
 #include "screens/common/tag_badge.h"
 #include "screens/messages/image_cache.h"
@@ -37,9 +38,8 @@ namespace {
 // The list's metrics: one row height for everything (scaled with
 // the text size), an 8 px inset above the first row, pills inset 8 px from the
 // list's edges; icons at kPadH, labels and conversation content at 32.
-constexpr float kRowHBase = 32, kTopPad = 8, kPill = 8, kPadH = 14, kContentX = 34;
-constexpr float kNavRowGap = 2;
-constexpr int   kAvatarPx = 40; // 20 logical, sharp at 2x
+constexpr float kRowHBase = kMobile ? 44 : 32, kTopPad = 8, kPill = 8, kPadH = 14, kContentX = 34;
+constexpr float kNavRowGap = 2;constexpr int   kAvatarPx = 40; // 20 logical, sharp at 2x
 
 // The text's scale (ui::font's: the OS's and the app's own).
 float rowH() {
@@ -304,6 +304,20 @@ public:
         View::layout();
         if (onLaidOut)
             onLaidOut();
+    }
+    // Up/Down on a row go to the one above or below.
+    bool onEvent(Event &e) override {
+        const bool up = e.key == plat::Key::Up;
+        if (e.type != EventType::KeyDown || (!up && e.key != plat::Key::Down) ||
+            (e.mods & kModMask))
+            return false;
+        View *from = window()->focusView();
+        do // past a header's buttons
+            window()->focusNext(up);
+        while (window()->focusView()->parent() != this && isAncestorOf(window()->focusView()));
+        if (!isAncestorOf(window()->focusView())) // the first or last row
+            window()->setFocus(from, true);
+        return true;
     }
 };
 
@@ -2096,6 +2110,18 @@ bool Sidebar::scheduledShown() const {
 
 const ui::View *Sidebar::rowView(ConvRef conv) const {
     return rowFor(conv);
+}
+
+void Sidebar::focusSelected() {
+    ConvRow *r = rowFor(_selected);
+    View    *v = !r ? nullptr : r->visible() ? static_cast<View *>(r) : r->section;
+    window()->setFocus(v ? v : _scroll, true);
+    if (!v)
+        window()->focusNext(false); // the first row
+    else if (v->height() > 0)
+        _scroll->ensureVisible(v, 8);
+    else
+        revealSelectedAfterLayout(); // rebuilt just now: no frame yet
 }
 
 ConvRow *Sidebar::rowFor(ConvRef conv) const {
