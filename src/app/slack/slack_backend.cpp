@@ -3426,6 +3426,16 @@ void SlackBackend::Read::applyActivity(
     for (const mapjson::Counts &c : snapshot) {
         const auto       it         = activity.find(c.id);
         const bool       firstSeen  = priming || it == activity.end();
+        // The roster fallback (users.conversations) carries no activity
+        // fields: an all-zero entry means "missing", not "read and empty".
+        // Keep local cursors/badges and any newer baseline; seed a zero
+        // baseline on first sight so later real activity is a move and polls.
+        const bool allZero = !c.latest && !c.lastRead && !c.unread && !c.mentions;
+        if (!fromCounts && allZero) {
+            if (firstSeen)
+                activity[c.id] = c;
+            continue;
+        }
         const auto       markIt     = unreadMarks.find(c.id);
         const bool       hasMark    = markIt != unreadMarks.end();
         const UnreadMark mark       = hasMark ? markIt->second : UnreadMark{};
@@ -3824,6 +3834,11 @@ bool SlackBackend::Read::feedThread(
     if (!protectedUnread)
         if (Ts &seen = threadReadSeen[key]; lastRead > seen) {
             seen = lastRead;
+            // Remember the read floor here too: a delayed live/reply event
+            // delivered outside the feed (an open thread's catch-up, a
+            // redelivered event) must not badge/count a reply already read.
+            Ts &floor = threadReadFloor[key];
+            floor     = std::max(floor, lastRead);
             s.threadRead(c, root, lastRead);
         }
     // The Threads entry: the feed's own read cursor or mine, whichever is
@@ -4378,9 +4393,13 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
     const model::Conversation &cv      = s.conversation(c);
     uint32_t                   unread0 = cv.unread, mentions0 = cv.mentions;
     const Ts                   lastRead = cv.lastRead;
+    // A thread-only reply at or below the thread's read floor is already
+    // read on some client: update the root/reply bookkeeping, but do not add
+    // channel unread/mentions (a broadcast belongs to the channel cursor).
+    const bool                 threadRead = root && !channelVisible && ts <= threadReadFloor[key];
     // A new message reopens a closed DM (Store::addMessage sets member), so
     // it counts as unread even though the conversation was closed here.
-    bool                       counted  = !own && (cv.member || cv.isDirect()) && ts > lastRead;
+    bool counted = !own && !threadRead && (cv.member || cv.isDirect()) && ts > lastRead;
     const bool                 isDm  = cv.isDirect();
     const bool                 muted = cv.muted || cv.notify == model::NotifyLevel::Nothing;
 

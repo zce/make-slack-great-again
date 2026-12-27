@@ -976,6 +976,100 @@ TEST("slack features: server-read thread replies are not re-announced after a fe
     e.store.unobserve(obs);
 }
 
+TEST("slack features: a feed read advances the thread floor for a late reply") {
+    if (!haveServer())
+        return;
+    Env e(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1800000000.000100", "user": "UME", "text": "root",
+         "thread_ts": "1800000000.000100", "reply_count": 2,
+         "latest_reply": "1800000002.000100"}]},
+      "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+        {"ts": "1800000000.000100", "user": "UME", "text": "root",
+         "thread_ts": "1800000000.000100", "reply_count": 2,
+         "latest_reply": "1800000002.000100"},
+        {"ts": "1800000001.000100", "user": "UMIRA", "text": "one",
+         "thread_ts": "1800000000.000100"},
+        {"ts": "1800000002.000100", "user": "UMIRA", "text": "read elsewhere <@UME>",
+         "thread_ts": "1800000000.000100"}]}
+    })");
+    ctl("POST",
+        "/_ctl/script",
+        R"({"method": "subscriptions.thread.getView", "responses": [
+          {"ok": true, "total_unread_replies": 1, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+                          "user": "UME", "text": "root",
+                          "last_read": "1800000000.000100"},
+             "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA",
+                                 "text": "one",
+                                 "thread_ts": "1800000000.000100"}]}]},
+          {"ok": true, "total_unread_replies": 0, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+                          "user": "UME", "text": "root",
+                          "last_read": "1800000002.000100"},
+             "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA",
+                                 "text": "one",
+                                 "thread_ts": "1800000000.000100"},
+                                {"ts": "1800000002.000100", "user": "UMIRA",
+                                 "text": "read elsewhere <@UME>",
+                                 "thread_ts": "1800000000.000100"}]}]}]})");
+    REQUIRE(e.connect());
+    const ConvRef c    = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") >= 2; }, 5000));
+    pumpFor(250);
+    REQUIRE(e.store.unreadThreads() == 0);
+    const Ts root       = model::parseTs("1800000000.000100");
+    const Ts one        = model::parseTs("1800000001.000100");
+    const Ts remoteRead = model::parseTs("1800000002.000100");
+    const Ts newer      = model::parseTs("1800000003.000100");
+    const auto mira     = e.store.findUser("UMIRA");
+    model::Message rootMsg;
+    rootMsg.ts       = root;
+    rootMsg.threadTs = root;
+    rootMsg.user     = e.store.findUser("UME");
+    rootMsg.text     = "root";
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    e.store.addPage(c, std::move(page));
+    model::Message oneMsg;
+    oneMsg.ts       = one;
+    oneMsg.threadTs = root;
+    oneMsg.user     = mira;
+    oneMsg.text     = "one";
+    e.store.addMessage(c, std::move(oneMsg));
+    REQUIRE(e.store.replies(c, root) != nullptr);
+    const int repliesBefore = count("conversations.replies");
+    e.be->setActiveConversation(c, root);
+    // The open thread's live catch-up sees the remotely read reply at
+    // 1800000002.000100. It must not add channel unread/mentions.
+    REQUIRE(pumpUntil([&] {
+        return count("conversations.replies") > repliesBefore &&
+               e.store.findMessage(c, remoteRead) != nullptr;
+    }, 5000));
+    pumpFor(100);
+    CHECK(e.store.conversation(c).unread == 0);
+    CHECK(e.store.conversation(c).mentions == 0);
+    CHECK(e.store.unreadThreads() == 0);
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    // A reply past the feed's floor is new news and counts.
+    set(R"({"subscriptions.thread.getView": {"ok": true, "total_unread_replies": 1,
+      "threads": [{"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+          "user": "UME", "text": "root", "last_read": "1800000002.000100"},
+        "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA", "text": "one",
+                            "thread_ts": "1800000000.000100"},
+                           {"ts": "1800000002.000100", "user": "UMIRA",
+                            "text": "read elsewhere <@UME>",
+                            "thread_ts": "1800000000.000100"},
+                           {"ts": "1800000003.000100", "user": "UMIRA",
+                            "text": "truly new <@UME>",
+                            "thread_ts": "1800000000.000100"}]}]}})");
+    REQUIRE(pumpUntil([&] { return e.store.conversation(c).unread == 1; }, 5000));
+    CHECK(e.store.conversation(c).mentions == 1);
+    CHECK(e.store.unreadThreads() == 1);
+    CHECK(e.store.findMessage(c, newer) != nullptr);
+}
+
 TEST("slack features: a followed thread's reply notifies even when the thread isn't loaded") {
     if (!haveServer())
         return;

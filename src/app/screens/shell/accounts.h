@@ -108,7 +108,7 @@ private:
     void     drop(Running *r, bool keepCache);
     // Detaches a running workspace and stops its work: timers, requests,
     // its cache (written first with keepCache), its backend.
-    void     shutdown(Running &r, bool keepCache);
+    void     shutdown(Running &r, bool keepCache, bool keepNotifications = false);
     // A newly signed-in workspace: saved, made active, (re)started, opened.
     void     adoptRecord(auth::WorkspaceRecord rec);
     void     restart(const std::string &key); // new credentials: a fresh backend

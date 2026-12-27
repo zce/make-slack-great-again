@@ -90,6 +90,7 @@ constexpr float kTitleBarH = 46; // compact integrated title and toolbar (48 px 
 constexpr float kRailW = 64;
 constexpr float kListW = 248, kListMinW = 180, kListMaxW = 400;
 constexpr float kResizeEdge          = 6;
+constexpr int64_t kPendingNotificationMaxAgeSecs = 30;
 
 } // namespace
 
@@ -2132,6 +2133,8 @@ void Shell::setSignedIn(bool on) {
     setWaiting(on && !_workspaceNeedsSignIn && _ctx.store().conversationCount() == 0);
     if constexpr (kMobile)
         syncPanes();
+    if (on)
+        applyPendingNotifications();
 }
 
 void Shell::setWorkspaceNeedsSignIn(bool on) {
@@ -2172,8 +2175,10 @@ void Shell::updatePageRefresh() {
 
 void Shell::setLive(bool on) {
     _live = on;
-    if (on)
+    if (on) {
         setWaiting(false); // connected: whatever arrived is all there is
+        applyPendingNotifications();
+    }
 }
 
 void Shell::setWorkspaceConnectionLost(bool lost) {
@@ -2359,6 +2364,7 @@ void Shell::workspaceChanged() {
     updateHeader();
     loadSorts();
     loadCollapsed();
+    applyPendingNotifications();
 }
 
 // An expired workspace can be read from its cache, but not posted to; both
@@ -3510,34 +3516,151 @@ void Shell::activateNotification(uint64_t id, const std::string &action, const s
     }
     const auto it = _notified.find(id);
     if (it == _notified.end()) {
+        _pendingNotifications.erase(id);
         restore(token, _settings.notifyKeepInPlace);
         return;
     }
     const Notified to = it->second;
-    _notified.erase(it);
-    saveNotifiedSoon();
     // A huddle's "Join": the browser, the window left where it is.
     if (action == "join" && !to.join.empty()) {
+        _pendingNotifications.erase(id);
+        _notified.erase(it);
+        saveNotifiedSoon();
         if (_ctx.openUrl)
             _ctx.openUrl(to.join);
         else
             _ctx.app.platform().openUrl(to.join);
         return;
     }
-    // Another workspace's: switch to it first, then the chat if it is the one shown —
-    // a reply's thread with it, a reminder's message flashed.
-    if (!to.key.empty() && !(to.key == _activeKey && _signedIn) && onSwitchWorkspace)
-        onSwitchWorkspace(to.key);
-    const Running *r = to.key.empty() ? nullptr : findRunning(to.key);
+    auto [pending, inserted] = _pendingNotifications.try_emplace(id);
+    pending->second.action = action;
+    pending->second.token  = token;
+    pending->second.at     = base::nowSecs();
+    (void)inserted;
+    applyPendingNotifications();
+}
+
+// Retry pending notification clicks: each keeps its route in _notified until
+// the target workspace/conversation resolves, the route is read/detached, or
+// the target is confirmed stale. Re-entrant Store/window events only set flags.
+void Shell::applyPendingNotifications() {
+    if (_resolvingNotification || _pendingNotifications.empty())
+        return;
+    _resolvingNotification = true;
+    std::vector<uint64_t> ids;
+    ids.reserve(_pendingNotifications.size());
+    for (const auto &[id, p] : _pendingNotifications)
+        ids.push_back(id);
+    for (const uint64_t id : ids)
+        resolvePendingNotification(id);
+    _resolvingNotification = false;
+}
+
+void Shell::resolvePendingNotification(uint64_t id) {
+    auto pit = _pendingNotifications.find(id);
+    if (pit == _pendingNotifications.end())
+        return;
+    auto nit = _notified.find(id);
+    if (nit == _notified.end()) { // read/detached/pruned meanwhile
+        _pendingNotifications.erase(pit);
+        return;
+    }
+    const Notified to = nit->second;
+
+    const auto restoreOnce = [&] {
+        auto p = _pendingNotifications.find(id);
+        if (p == _pendingNotifications.end() || p->second.restored)
+            return;
+        p->second.restored = true;
+        restore(p->second.token, _settings.notifyKeepInPlace);
+    };
+    const auto finishRoute = [&] {
+        _pendingNotifications.erase(id);
+        if (_notified.erase(id))
+            saveNotifiedSoon();
+    };
+
+    if (pit->second.action == "join" && !to.join.empty()) {
+        const std::string join = to.join;
+        finishRoute();
+        if (_ctx.openUrl)
+            _ctx.openUrl(join);
+        else
+            _ctx.app.platform().openUrl(join);
+        return;
+    }
+    if (base::nowSecs() - pit->second.at > kPendingNotificationMaxAgeSecs) {
+        // A pending click cannot wait forever (e.g. an empty dead workspace).
+        restoreOnce();
+        finishRoute();
+        return;
+    }
+
+    // Another workspace's: switch to it first, then resolve against its Store.
+    if (!to.key.empty() && !(to.key == _activeKey && _signedIn)) {
+        if (onSwitchWorkspace) {
+            onSwitchWorkspace(to.key);
+            pit = _pendingNotifications.find(id);
+            if (pit == _pendingNotifications.end())
+                return;
+            nit = _notified.find(id);
+            if (nit == _notified.end()) {
+                _pendingNotifications.erase(pit);
+                return;
+            }
+        }
+        const bool activeTarget = to.key == _activeKey && _signedIn;
+        Running   *r            = findRunning(to.key);
+        if (!activeTarget && !r) {
+            bool listed = false;
+            for (const Workspace &w : _workspaces)
+                if (w.key == to.key) {
+                    listed = true;
+                    break;
+                }
+            // A workspace that cannot be opened (gone/unsupported) must not
+            // hang the pending click; a not-yet-attached listed one waits.
+            if (!onSwitchWorkspace || (!listed && !_workspaces.empty())) {
+                restoreOnce();
+                finishRoute();
+                return;
+            }
+            restoreOnce();
+            return;
+        }
+        if (!activeTarget) {
+            restoreOnce();
+            return;
+        }
+    }
+    if (to.key.empty() ? !_signedIn : !(to.key == _activeKey && _signedIn)) {
+        restoreOnce();
+        return;
+    }
+    Running *r = to.key.empty() ? nullptr : findRunning(to.key);
     if (!to.key.empty() && !(r && r->store == &_ctx.store() && _signedIn)) {
-        restore(token, _settings.notifyKeepInPlace);
+        restoreOnce();
         return;
     }
     model::Store &st   = to.key.empty() ? _ctx.store() : *r->store;
     const ConvRef conv = to.convId.empty() ? kNoConv : st.findConversation(to.convId);
-    restore(token, _settings.notifyKeepInPlace);
-    if (conv == kNoConv) // gone/left/stale (e.g. a restart-old click): just focus
+    if (conv == kNoConv) {
+        const bool live =
+            to.key.empty() ? _live : (r ? (r->live || (to.key == _activeKey && _live)) : _live);
+        // Live and with a loaded roster that lacks the conversation:
+        // confirmed stale. An empty Store can be a cold start still waiting
+        // for its roster, so keep that (and a non-live one) pending.
+        if (live && st.conversationCount() > 0) {
+            restoreOnce();
+            finishRoute();
+            return;
+        }
+        restoreOnce();
         return;
+    }
+    // Resolved: consume the route, focus the window and navigate.
+    restoreOnce();
+    finishRoute();
     if (to.ts)
         jumpToMessage(conv, to.ts, to.root);
     else {
@@ -3894,7 +4017,8 @@ void Shell::onChange(const model::Change &ch) {
         rebuildTrayMenu();
         if (_waiting && _ctx.store().conversationCount() > 0)
             setWaiting(false); // the column shows the moment real data arrives
-        applyPendingNav(); // a back/forward jump waiting for these conversations
+        applyPendingNav();     // a back/forward jump waiting for these conversations
+        applyPendingNotifications();
     }
     bool attached = false;
     for (const auto &r : _running)
@@ -4291,8 +4415,9 @@ void Shell::handleAppEvent(const plat::Event &e) {
         activateNotification(e.id, e.action, e.activationToken);
         break;
     case T::NotificationClosed:
-        if (_notified.erase(e.id))
-            saveNotifiedSoon();
+        // OSes with a notification history (Plasma, Windows Action Centre)
+        // may deliver NotificationActivated after Closed. Keep the route
+        // until read/detach or the existing age/count pruning drops it.
         break;
     case T::InstanceActivated: {
         // A second launch: show this one, unless it asked to start hidden
@@ -4766,9 +4891,10 @@ void Shell::attachWorkspace(const std::string &key, model::Store &store, model::
     _running.push_back(std::move(r));
     attentionSoon();
     trimHistoryBudget();
+    applyPendingNotifications();
 }
 
-void Shell::detachWorkspace(const std::string &key) {
+void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
     const auto it = std::find_if(_running.begin(), _running.end(), [&](const auto &r) {
         return r->key == key;
     });
@@ -4781,7 +4907,34 @@ void Shell::detachWorkspace(const std::string &key) {
         _collapsedFor.reset();
         _sidebar->forgetStore();
     }
-    std::erase_if(_notified, [&](const auto &n) { return n.second.key == key; });
+    if (!keepNotifications) {
+        std::vector<uint64_t> gone;
+        for (const auto &[id, n] : _notified)
+            if (n.key == key)
+                gone.push_back(id);
+        if (!gone.empty()) {
+            plat::App &pa = _ctx.app.platform();
+            for (const uint64_t id : gone) {
+                _pendingNotifications.erase(id);
+                const auto n = _notified.find(id);
+                if (n != _notified.end() && !n->second.pending)
+                    pa.withdrawNotification(id);
+                _notified.erase(id);
+            }
+            saveNotifiedSoon();
+        }
+    } else {
+        // App shutdown keeps shown notifications clickable after restart,
+        // but a pending one was never posted and its picture callback must
+        // not show it from a dead Shell.
+        for (auto it = _notified.begin(); it != _notified.end();) {
+            if (it->second.key == key && it->second.pending) {
+                _pendingNotifications.erase(it->first);
+                it = _notified.erase(it);
+            } else
+                ++it;
+        }
+    }
     const std::string threadPrefix = str::concat({key, "\x1F"});
     std::erase_if(_threadReadFloors, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
     std::erase_if(_alertedUnread, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
@@ -4827,6 +4980,8 @@ void Shell::setWorkspaceLive(const std::string &key, bool live) {
         if (!openSlackLink(url) && _ctx.openUrl)
             _ctx.openUrl(url);
     }
+    if (live)
+        applyPendingNotifications();
 }
 
 std::vector<Shell::LiveWorkspace> Shell::liveWorkspaces() const {
@@ -4863,8 +5018,10 @@ void Shell::onWorkspaceChange(const std::string &key, const model::Change &ch) {
             huddleChanged(*r->store, key, ch.conv);
         if (ch.kind == K::Meta && ch.conv != kNoConv)
             maybeTrimHistoryBudget();
-        else if (ch.kind == K::Roster)
+        else if (ch.kind == K::Roster) {
             maybeTrimHistoryBudget(); // a roster may restore cached message pages
+            applyPendingNotifications();
+        }
         return;
     }
     if (ch.kind != K::Typing && ch.kind != K::Users)

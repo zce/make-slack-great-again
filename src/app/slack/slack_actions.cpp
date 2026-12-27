@@ -1897,7 +1897,10 @@ void SlackBackend::markRead(ConvRef conv, Ts ts) {
     if (conv >= _store.conversationCount() || ts <= 0)
         return;
     const model::Message *m = _store.findMessage(conv, ts);
-    if (m && m->isReply()) {
+    // A broadcast reply is a row in the channel (and counts in its unread
+    // cursor), so marking it from the channel timeline advances the channel,
+    // not only its thread. An explicit thread read uses markThreadRead.
+    if (m && m->isReply() && !m->isBroadcast()) {
         markThreadRead(conv, m->threadTs, ts);
         return;
     }

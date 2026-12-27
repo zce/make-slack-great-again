@@ -722,6 +722,18 @@ TEST("grouping: the rules — system lines, bots, authors, GIF paths") {
     model::Message pin   = msg(u, 100, "pinned");
     pin.extras().subtype = "pinned_item";
     CHECK(isSystem(pin) && !isSystem(byBot) && !isSystem(msg(u, 1, "x")));
+    for (const char *s :
+         {"group_topic", "group_purpose", "group_name", "channel_archive", "channel_unarchive",
+          "group_archive", "group_unarchive", "bot_add", "bot_remove"}) {
+        model::Message m = msg(u, 100, "system line");
+        m.extras().subtype = s;
+        CHECK(isSystem(m));
+    }
+    for (const char *s : {"bot_message", "file_share", "me_message", "thread_broadcast"}) {
+        model::Message m = msg(u, 100, "real message");
+        m.extras().subtype = s;
+        CHECK_FALSE(isSystem(m));
+    }
     // Grouping: one author (and bot name), within five minutes.
     CHECK(groupable(msg(u, 100, "a"), msg(u, 399, "b")));
     CHECK_FALSE(groupable(msg(u, 100, "a"), msg(u, 400, "b")));

@@ -840,6 +840,44 @@ TEST("slack write: read cursors — conversations.mark, thread marks, mark unrea
     CHECK(tm["ts"].str() == model::formatTs(e.old + 50));
 }
 
+TEST("slack write: a broadcast reply as the newest channel message marks the channel read") {
+    if (!haveServer())
+        return;
+    Env            e;
+    model::Message broadcast;
+    broadcast.ts               = e.old + 50;
+    broadcast.threadTs         = e.old;
+    broadcast.user             = e.mira;
+    broadcast.text             = "broadcast <@UME>";
+    broadcast.extras().subtype = "thread_broadcast";
+    e.store.addMessage(e.general, std::move(broadcast));
+    REQUIRE(e.store.conversation(e.general).unread == 1);
+    REQUIRE(e.store.conversation(e.general).mentions == 1);
+    e.be->markRead(e.general, e.old + 50);
+    CHECK(e.store.conversation(e.general).lastRead == e.old + 50);
+    CHECK(e.store.conversation(e.general).unread == 0);
+    CHECK(e.store.conversation(e.general).mentions == 0);
+    REQUIRE(pumpUntil([&] { return Log().count("conversations.mark") == 1; }, 3000));
+    pumpFor(100);
+    Log log;
+    CHECK(log.count("conversations.mark") == 1);
+    CHECK_STR(log.get("conversations.mark")["form"]["ts"].str(), model::formatTs(e.old + 50));
+    CHECK(log.count("subscriptions.thread.mark") == 0);
+    // The explicit thread-read path stays a thread cursor, not a channel mark.
+    e.be->markThreadRead(e.general, e.old, e.old + 50);
+    REQUIRE(pumpUntil([&] { return Log().count("subscriptions.thread.mark") == 1; }, 3000));
+    pumpFor(100);
+    {
+        Log after;
+        CHECK(after.count("conversations.mark") == 1);
+        CHECK_STR(
+            after.get("subscriptions.thread.mark")["form"]["ts"].str(),
+            model::formatTs(e.old + 50)
+        );
+        CHECK(e.store.conversation(e.general).lastRead == e.old + 50);
+    }
+}
+
 TEST("slack write: Mark unread on a reply — subscriptions.thread.mark read=0, after the read") {
     if (!haveServer())
         return;

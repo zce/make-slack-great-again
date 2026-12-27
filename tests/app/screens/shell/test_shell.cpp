@@ -5407,8 +5407,9 @@ struct TwoWorkspaces {
     // Simulates a restart: a fresh Shell (and window) over the same Stores,
     // loading whatever `notifyPath` has on disk.
     void restart(const std::string &notifyPath) {
-        sh->detachWorkspace(kKeyA);
-        sh->detachWorkspace(kKeyB);
+        // A process restart keeps OS notification routes for the next launch.
+        sh->detachWorkspace(kKeyA, true);
+        sh->detachWorkspace(kKeyB, true);
         sh.reset();
         win.reset();
         plat::WindowDesc d;
@@ -8132,6 +8133,83 @@ TEST("notifications: a new DM, mention or followed reply asks for attention, unf
     }));
 }
 
+TEST("notifications: once until read suppresses repeat attention bounces") {
+    TwoWorkspaces w;
+    auto         *hooks = app().platform().testHooks();
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "first");
+    pump();
+    REQUIRE(lastNotification(nullptr) > before);
+    const uint64_t first = lastNotification(nullptr);
+    bool           asked = false;
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked); // the first alert was with attention off
+    // The same unread DM's next message is suppressed before bounces.
+    w.settings.requestAttention = true;
+    w.post(w.b, "D0MIRA", "second while unread");
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Reading lifts the hold; a later message alerts and bounces again.
+    const ConvRef dm = w.b.findConversation("D0MIRA");
+    w.b.markRead(dm, w.b.conversation(dm).latest);
+    pump();
+    w.post(w.b, "D0MIRA", "after read");
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
+}
+
+TEST("notifications: once until read is not claimed without a delivery path") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = false;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "quiet while notifications are off");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // Turning notifications on must alert the same unread DM at once: the
+    // earlier silent message did not consume the once-until-read claim.
+    w.settings.notifications = true;
+    w.post(w.b, "D0MIRA", "first after notifications are on");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: once until read is not claimed when attention cannot fire") {
+    TwoWorkspaces w;
+    auto         *hooks = app().platform().testHooks();
+    plat::Event   e;
+    e.type   = plat::EventType::FocusIn;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = false;
+    w.settings.requestAttention    = true;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "focused with notifications off");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    bool asked = false;
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Same held unread DM still alerts once notifications are on.
+    w.settings.notifications = true;
+    w.post(w.b, "D0MIRA", "first after notifications are on");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
 TEST("notifications: read conversations and threads take theirs back, others stay") {
     TwoWorkspaces                      w;
     Store                             &b       = w.b;
@@ -8264,6 +8342,36 @@ TEST("notifications: a pending notification for a detached workspace never shows
     CHECK(lastNotification(nullptr) == before);
 }
 
+TEST("notifications: detaching a workspace withdraws its shown notifications and routes") {
+    const std::string dir = base::test::makeTempDir("msga_notify_detach_routes_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces  w(path);
+    Store         &b      = w.b;
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "detach me");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    auto                              shown = [&](uint64_t x) {
+        return app().platform().testHooks()->notificationProbe(x, &n);
+    };
+    REQUIRE(shown(id));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) != std::string::npos;
+    }));
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(!shown(id));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+}
+
 TEST("notifications: a thread reply read while its names resolve never alerts") {
     TwoWorkspaces w;
     Store        &b       = w.b;
@@ -8308,6 +8416,14 @@ TEST("notifications: system lines in a channel never alert") {
     a.addMessage(general, std::move(join));
     pump();
     CHECK(lastNotification(nullptr) == before);
+    Message topic;
+    topic.ts   = a.conversation(general).latest + 1000;
+    topic.user = a.findUser("U0MIRA");
+    topic.text = "changed the group topic";
+    topic.extras().subtype = "group_topic";
+    a.addMessage(general, std::move(topic));
+    pump();
+    CHECK(lastNotification(nullptr) == before);
     // An ordinary line in the same channel still alerts.
     w.post(a, "C0GENERAL", "real news");
     REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
@@ -8340,6 +8456,241 @@ TEST("notifications: a thread reply already read on another client does not aler
     later.text     = "newer live reply";
     b.announceReply(general, later);
     REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: channel read takes back broadcast replies, not independent thread replies") {
+    TwoWorkspaces                      w;
+    Store                             &b       = w.b;
+    const ConvRef                      general = b.findConversation("C0GENERAL");
+    plat::TestHooks::NotificationProbe n;
+    auto                               shown = [&](uint64_t id) {
+        return app().platform().testHooks()->notificationProbe(id, &n);
+    };
+    auto next = [&](uint64_t after) {
+        uint64_t id = 0;
+        until([&] { return (id = lastNotification(nullptr)) > after; });
+        return id > after ? id : 0;
+    };
+    const uint64_t before = lastNotification(nullptr);
+    const Ts       root   = b.conversation(general).latest;
+    const UserRef  mira   = b.findUser("U0MIRA");
+    Message        broadcast;
+    broadcast.ts               = root + 5000;
+    broadcast.threadTs         = root;
+    broadcast.user             = mira;
+    broadcast.text             = "broadcast news";
+    broadcast.extras().subtype = "thread_broadcast";
+    b.addMessage(general, std::move(broadcast));
+    pump();
+    const uint64_t broadcastId = next(before);
+    REQUIRE(broadcastId);
+    // A followed thread reply also notifies, but is not a channel row.
+    w.fb.followedRoot = root;
+    Message reply;
+    reply.ts       = root + 6000;
+    reply.threadTs = root;
+    reply.user     = mira;
+    reply.text     = "thread reply";
+    b.announceReply(general, reply);
+    const uint64_t threadId = next(broadcastId);
+    REQUIRE(threadId);
+    // Reading the channel up to the broadcast takes that notification back,
+    // not the independent thread's.
+    b.markRead(general, root + 5000);
+    pump();
+    CHECK(!shown(broadcastId));
+    CHECK(shown(threadId));
+    // A late broadcast event already covered by the channel read is silent.
+    const uint64_t quiet = lastNotification(nullptr);
+    Message        late;
+    late.ts               = root + 4000;
+    late.threadTs         = root;
+    late.user             = mira;
+    late.text             = "late broadcast";
+    late.extras().subtype = "thread_broadcast";
+    b.addMessage(general, std::move(late));
+    pump();
+    CHECK(lastNotification(nullptr) == quiet);
+    // Ordinary top-level messages still notify and are withdrawn by the channel read.
+    Message top;
+    top.ts   = root + 7000;
+    top.user = mira;
+    top.text = "plain top";
+    b.addMessage(general, std::move(top));
+    const uint64_t topId = next(quiet);
+    REQUIRE(topId);
+    b.markRead(general, root + 7000);
+    pump();
+    CHECK(!shown(topId));
+    CHECK(shown(threadId));
+}
+
+TEST("notifications: a closed notification keeps its click route until read") {
+    TwoWorkspaces                      w;
+    Store                             &a       = w.a;
+    const ConvRef                      general = a.findConversation("C0GENERAL");
+    const ConvRef                      design  = a.findConversation("C0DESIGN");
+    plat::TestHooks::NotificationProbe n;
+    auto                               shown = [&](uint64_t id) {
+        return app().platform().testHooks()->notificationProbe(id, &n);
+    };
+    const uint64_t before    = lastNotification(nullptr);
+    const Ts       mentionTs = a.conversation(general).latest + 1000;
+    w.post(a, "C0GENERAL", ("ping <@" + a.user(a.me).id + ">").c_str());
+    pump();
+    REQUIRE(lastNotification(&n) > before);
+    const uint64_t id = lastNotification(nullptr);
+    w.sh->open(design);
+    pump();
+    plat::Event closed;
+    closed.type = plat::EventType::NotificationClosed;
+    closed.id   = id;
+    w.sh->handleAppEvent(closed);
+    pump();
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == general);
+#ifdef MSGA_HAVE_MESSAGES
+    CHECK(static_cast<screens::MessageList *>(w.sh->messagesView())->flashing(mentionTs));
+#endif
+    // The same Closed -> Activated sequence for a thread notification.
+    w.sh->open(design);
+    pump();
+    const Ts root = mentionTs;
+    w.fa.followedRoot = root;
+    Message reply;
+    reply.ts       = root + 1000;
+    reply.threadTs = root;
+    reply.user     = a.findUser("U0MIRA");
+    reply.text     = "closed thread notice";
+    a.announceReply(general, reply);
+    uint64_t threadId = 0;
+    REQUIRE(until([&] { return (threadId = lastNotification(nullptr)) > id; }));
+    closed.id = threadId;
+    w.sh->handleAppEvent(closed);
+    pump();
+    click.id = threadId;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == general);
+    CHECK(w.sh->threadOpen());
+    // Explicit read withdrawal still deletes the route.
+    w.sh->open(design);
+    pump();
+    const uint64_t beforeDm = lastNotification(nullptr);
+    w.post(a, "D0MIRA", "read before clicking");
+    const uint64_t dmNotice = until([&] { return lastNotification(nullptr) > beforeDm; })
+                                  ? lastNotification(nullptr)
+                                  : 0;
+    REQUIRE(dmNotice);
+    const ConvRef dm = a.findConversation("D0MIRA");
+    a.markRead(dm, a.conversation(dm).latest);
+    pump();
+    CHECK(!shown(dmNotice));
+    click.id = dmNotice;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == design);
+}
+
+TEST("notifications: a click on a cold Store waits for its conversation") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const uint64_t before = lastNotification(nullptr);
+    const std::string mention = "ping <@" + b.user(b.me).id + ">";
+    w.post(b, "C0GENERAL", mention.c_str());
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    const Ts target = b.conversation(general).latest;
+    // A cold start before the roster arrives: the Store is empty.
+    b.clear();
+    pump();
+    REQUIRE(b.conversationCount() == 0);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.b);
+    CHECK(w.sh->current() == kNoConv);
+    // The roster arrives later with the target conversation and its message.
+    User          mira;
+    mira.id       = "U0MIRA";
+    mira.name     = "mira";
+    mira.realName = "Mira";
+    const UserRef who = b.addUser(std::move(mira));
+    Conversation fresh;
+    fresh.id       = "C0GENERAL";
+    fresh.name     = "general";
+    fresh.member   = true;
+    fresh.latest   = target;
+    Message m;
+    m.ts   = target;
+    m.user = who;
+    m.text = mention;
+    fresh.messages.push_back(std::move(m));
+    const ConvRef freshRef = b.addConversation(std::move(fresh));
+    pump();
+    CHECK(w.sh->current() == freshRef);
+#ifdef MSGA_HAVE_MESSAGES
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    CHECK(until([&] { return showsJump(list, target); }));
+#endif
+    // The route was consumed: clicking it again does not navigate.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.a);
+    CHECK(w.sh->current() == w.a.findConversation("C0DESIGN"));
+}
+
+TEST("notifications: a click for a vanished conversation is cleaned up") {
+    const std::string dir = base::test::makeTempDir("msga_notify_stale_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    const int64_t     now  = base::nowSecs();
+    const std::string text = str::concat(
+        {R"({"nextId":43,"entries":[{"id":42,"key":")",
+         kKeyB,
+         R"(","convId":"CGONE","postedAt":)",
+         str::number(now),
+         R"(,"onRead":true}]})"}
+    );
+    REQUIRE(file::writeAtomic(path, text, 0600));
+    TwoWorkspaces w(path);
+    plat::Event   click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = 42;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.b);
+    REQUIRE(w.switched.size() == 1);
+    w.sh->saveState();
+    std::string saved;
+    json::Document d;
+    REQUIRE(file::readAll(path, &saved) && d.parse(std::move(saved), nullptr));
+    bool found = false;
+    for (json::Value e : d.root()["entries"])
+        found = found || e["id"].integer() == 42;
+    CHECK(!found);
+    // Not pending either: from another workspace a second click is a no-op.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    const size_t switches = w.switched.size();
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.switched.size() == switches);
+    CHECK(&w.ctx.store() == &w.a);
 }
 
 TEST("notifications: reading a message leaves huddles and reminders alone") {

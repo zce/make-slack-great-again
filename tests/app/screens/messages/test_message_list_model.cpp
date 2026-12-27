@@ -263,4 +263,18 @@ TEST("message_list_model: systemLineText — Slack's text, an invited join, or t
     // No text at all (neither Slack's nor an inviter to build from).
     Message blank = plainMessage(100, p.me);
     CHECK_STR(systemLineText(p.s, blank, c), "<@U1> joined.");
+    Message join          = plainMessage(100, p.me);
+    join.extras().subtype = "channel_join";
+    CHECK_STR(systemLineText(p.s, join, c), "<@U1> joined.");
+    Message groupJoin          = plainMessage(100, p.me);
+    groupJoin.extras().subtype = "group_join";
+    CHECK_STR(systemLineText(p.s, groupJoin, c), "<@U1> joined.");
+    // Other system subtypes without text must not read as joins.
+    for (const char *s :
+         {"group_topic", "group_purpose", "group_name", "channel_archive", "channel_unarchive",
+          "group_archive", "group_unarchive", "bot_add", "bot_remove"}) {
+        Message m          = plainMessage(100, p.me);
+        m.extras().subtype = s;
+        CHECK(systemLineText(p.s, m, c).empty());
+    }
 }

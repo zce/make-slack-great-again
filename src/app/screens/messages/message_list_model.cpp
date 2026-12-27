@@ -2,6 +2,7 @@
 
 #include "app/screens/common/message_rules.h"
 #include "base/i18n.h"
+#include "base/str.h"
 
 #include <algorithm>
 
@@ -104,7 +105,8 @@ bool isMyEditableMessage(const model::Store &store, const model::Message &m) {
 
 std::string
 systemLineText(const model::Store &store, const model::Message &m, model::ConvRef conv) {
-    if (m.extra && m.extra->subtype == "channel_join" && m.extra->inviter != model::kNoUser)
+    const std::string_view subtype = m.subtype();
+    if (m.extra && subtype == "channel_join" && m.extra->inviter != model::kNoUser)
         return i18n::arg(
             i18n::tr("<@%1> was added to <#%2> by <@%3>"),
             store.user(m.user).id,
@@ -113,7 +115,11 @@ systemLineText(const model::Store &store, const model::Message &m, model::ConvRe
         );
     if (!m.text.empty())
         return m.text;
-    return i18n::arg(i18n::tr("<@%1> joined."), store.user(m.user).id);
+    // Only join-like lines fall back to "joined."; another system subtype
+    // without the server's text would otherwise claim a join that never was.
+    if (subtype.empty() || str::endsWith(subtype, "_join"))
+        return i18n::arg(i18n::tr("<@%1> joined."), store.user(m.user).id);
+    return {};
 }
 
 } // namespace screens

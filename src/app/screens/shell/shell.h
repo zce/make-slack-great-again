@@ -127,7 +127,9 @@ public:
     // reach it. With none attached (the demo, tests) the open Store counts
     // alone.
     void attachWorkspace(const std::string &key, model::Store &store, model::Backend &backend);
-    void detachWorkspace(const std::string &key);
+    // keepNotifications: app restart/shutdown keeps OS notification routes
+    // for the next launch; a real workspace removal withdraws and drops them.
+    void detachWorkspace(const std::string &key, bool keepNotifications = false);
     // After its first load: from then on its new messages notify.
     void setWorkspaceLive(const std::string &key, bool live);
     struct LiveWorkspace {
@@ -572,6 +574,11 @@ private:
     std::string   notifiedFileText(); // prunes first
     void          saveNotifiedSoon();
     void          saveNotifiedNow();
+    // A click whose workspace/roster is not ready yet stays pending, retried
+    // when the target arrives; the route itself lives in _notified until
+    // resolution or confirmed staleness.
+    void          applyPendingNotifications();
+    void          resolvePendingNotification(uint64_t id);
     // The id for the next plat::App::notify() call: persisted (same file as
     // _notified) so it's never reused across a restart -- a backend only
     // knows about requests from its own run, so we own uniqueness instead.
@@ -699,12 +706,21 @@ private:
         std::string join;             // a huddle's link (its "Join" action)
         int64_t     postedAt = 0;     // base::nowSecs(), set by postNotification -- pruning
         bool        onRead   = false; // a new message's: taken back once read (withdrawRead)
+        bool        onChannel = false; // a broadcast reply: also a channel row for read withdrawal
         bool        pending  = false; // waiting for its picture; not persisted
     };
     // Notification id -> where it opens. Persisted to _notifyPath: macOS
     // and Windows keep delivered notifications around across launches, so
     // a click after a restart needs this to still resolve.
     std::unordered_map<uint64_t, Notified> _notified;
+    struct PendingNotification {
+        std::string action;
+        std::string token;
+        int64_t     at       = 0; // base::nowSecs(), for stale cleanup
+        bool        restored = false; // window already brought forward once
+    };
+    std::unordered_map<uint64_t, PendingNotification> _pendingNotifications;
+    bool                                              _resolvingNotification = false;
     struct ThreadReadFloor {
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs(), for bounding the map

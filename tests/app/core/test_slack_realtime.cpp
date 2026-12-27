@@ -1038,6 +1038,175 @@ TEST("slack realtime: a message reopening a closed DM counts its unread badge") 
     CHECK(e.store.conversation(d).mentions == 1);
 }
 
+TEST("slack realtime: a roster reload without activity fields keeps cached and swept badges") {
+    if (!haveServer())
+        return;
+    Env e(false, false); // OAuth: no client.counts; the roster is the fallback
+    // Cached badge before the roster arrives (as WorkspaceCache restores it).
+    model::Conversation cached;
+    cached.id       = "C1";
+    cached.name     = "general";
+    cached.member   = true;
+    cached.lastRead = model::parseTs("1800000000.000100");
+    cached.latest   = model::parseTs("1800000000.000200");
+    cached.unread   = 2;
+    cached.mentions = 1;
+    e.store.addConversation(std::move(cached));
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1"), dm = e.conv("D1");
+    REQUIRE(c != kNoConv && dm != kNoConv);
+    // The roster carries no latest/last_read/unread/mention fields: the
+    // cached channel activity must stay as it was, not turn into zeros.
+    const Ts cachedRead = model::parseTs("1800000000.000100");
+    const Ts cachedLatest = model::parseTs("1800000000.000200");
+    CHECK(e.store.conversation(c).lastRead == cachedRead);
+    CHECK(e.store.conversation(c).latest == cachedLatest);
+    CHECK(e.store.conversation(c).unread == 2);
+    CHECK(e.store.conversation(c).mentions == 1);
+    // The OAuth DM sweep fills the DM badge from conversations.info.
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).unread == 4; }, 5000));
+    CHECK(e.store.conversation(dm).mentions == 4);
+    const Ts dmRead = e.store.conversation(dm).lastRead;
+    // A periodic roster reload (still without activity fields) must not wipe
+    // either the cached channel or the swept DM.
+    const int lists = count("users.conversations");
+    REQUIRE(pumpUntil([&] { return count("users.conversations") > lists; }, 5000));
+    pumpFor(150);
+    CHECK(e.store.conversation(c).lastRead == cachedRead);
+    CHECK(e.store.conversation(c).latest == cachedLatest);
+    CHECK(e.store.conversation(c).unread == 2);
+    CHECK(e.store.conversation(c).mentions == 1);
+    CHECK(e.store.conversation(dm).lastRead == dmRead);
+    CHECK(e.store.conversation(dm).unread == 4);
+    CHECK(e.store.conversation(dm).mentions == 4);
+}
+
+TEST("slack realtime: an empty OAuth conversation's first roster activity polls and injects") {
+    if (!haveServer())
+        return;
+    // OAuth: no client.counts and no Socket Mode, so the roster is the only
+    // activity source. Slow enough that the next roster lands well before
+    // the background rotation could poll the channel on its own.
+    Env e(false, false, {}, nullptr, "15");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(e.store.conversation(c).latest == 0);
+    REQUIRE(e.store.conversation(c).unread == 0);
+    set(R"({
+      "users.conversations": {"ok": true, "channels": [
+        {"id": "C1", "name": "general", "is_channel": true, "is_member": true,
+         "latest": "1800000100.000000", "last_read": "1700000000.000000",
+         "unread_count": 2, "mention_count": 1},
+        {"id": "D1", "is_im": true, "user": "UMIRA"}
+      ], "response_metadata": {"next_cursor": ""}},
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "user": "UMIRA", "text": "first in empty channel",
+         "ts": "1800000101.000000"}
+      ]}
+    })");
+    auto historyPolls = [] {
+        const Log l;
+        int       n = 0;
+        for (json::Value r : l.entries())
+            n += r["method"].str() == "conversations.history" &&
+                 r["form"]["channel"].str() == "C1";
+        return n;
+    };
+    const int rosters = count("users.conversations");
+    const int polls   = historyPolls();
+    REQUIRE(pumpUntil([&] { return count("users.conversations") > rosters; }, 8000));
+    // 0 -> real activity is a moved baseline, not first sight: poll at once.
+    REQUIRE(pumpUntil([&] { return historyPolls() > polls; }, 1500));
+    const Ts injected = model::parseTs("1800000101.000000");
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, injected) != nullptr; }, 3000));
+    CHECK(e.store.conversation(c).latest >= model::parseTs("1800000100.000000"));
+    CHECK(e.store.conversation(c).unread >= 1);
+    CHECK(e.store.conversation(c).mentions == 1);
+}
+
+TEST("slack realtime: a thread reply below the read floor adds no unread or mentions") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const auto mira = e.store.findUser("UMIRA");
+    // A channel mention reply at the floor: the unloaded root still gets the
+    // reply, but the channel's unread/mentions do not move.
+    const ConvRef c    = e.conv("C1");
+    const Ts      root = model::parseTs("1800000000.000050");
+    const Ts      floor = model::parseTs("1800000000.000300");
+    model::Message rootMsg;
+    rootMsg.ts       = root;
+    rootMsg.threadTs = root;
+    rootMsg.user     = mira;
+    rootMsg.text     = "root";
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    e.store.addPage(c, std::move(page));
+    e.store.updateConversation(c, [root](model::Conversation &x) { x.lastRead = root; });
+    e.be->markThreadRead(c, root, floor); // OAuth: records the local floor only
+    REQUIRE(e.store.conversation(c).unread == 0);
+    REQUIRE(e.store.conversation(c).mentions == 0);
+    REQUIRE(e.store.unreadThreads() == 0);
+    const std::string oldReply =
+        R"({"type":"message","channel":"C1","user":"UMIRA","text":"late <@UME>",)"
+        R"("ts":"1800000000.000300","thread_ts":"1800000000.000050"})";
+    REQUIRE(push(envelope("env-floor-old", oldReply)));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, root)->replyCount == 1; }));
+    CHECK(e.store.findMessage(c, root)->latestReply == floor);
+    CHECK(e.store.conversation(c).unread == 0);
+    CHECK(e.store.conversation(c).mentions == 0);
+    CHECK(e.store.unreadThreads() == 0);
+    // A reply past the floor is new news and still counts.
+    REQUIRE(push(envelope(
+        "env-floor-new",
+        R"({"type":"message","channel":"C1","user":"UMIRA","text":"new <@UME>",)"
+        R"("ts":"1800000000.000400","thread_ts":"1800000000.000050"})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.conversation(c).unread == 1; }));
+    CHECK(e.store.conversation(c).mentions == 1);
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    // A DM thread: the same floor gate keeps a late reply from badging the DM.
+    const ConvRef dm = e.conv("D1");
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).unread >= 4; }, 5000));
+    e.store.updateConversation(dm, [](model::Conversation &x) {
+        x.unread   = 0;
+        x.mentions = 0;
+    });
+    const Ts dmRoot  = model::parseTs("1800000000.000060");
+    const Ts dmFloor = model::parseTs("1800000000.000500");
+    model::Message dmRootMsg;
+    dmRootMsg.ts       = dmRoot;
+    dmRootMsg.threadTs = dmRoot;
+    dmRootMsg.user     = mira;
+    dmRootMsg.text     = "dm root";
+    std::vector<model::Message> dmPage;
+    dmPage.push_back(std::move(dmRootMsg));
+    e.store.addPage(dm, std::move(dmPage));
+    e.store.updateConversation(dm, [dmRoot](model::Conversation &x) { x.lastRead = dmRoot; });
+    e.be->markThreadRead(dm, dmRoot, dmFloor);
+    REQUIRE(e.store.conversation(dm).unread == 0);
+    REQUIRE(e.store.conversation(dm).mentions == 0);
+    REQUIRE(push(envelope(
+        "env-floor-dm-old",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"late dm reply",)"
+        R"("ts":"1800000000.000500","thread_ts":"1800000000.000060"})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(dm, dmRoot)->replyCount == 1; }));
+    CHECK(e.store.conversation(dm).unread == 0);
+    CHECK(e.store.conversation(dm).mentions == 0);
+    REQUIRE(push(envelope(
+        "env-floor-dm-new",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"new dm reply",)"
+        R"("ts":"1800000000.000600","thread_ts":"1800000000.000060"})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).unread == 1; }));
+    CHECK(e.store.conversation(dm).mentions == 1);
+    CHECK(e.store.findMessage(dm, dmRoot)->replyCount == 2);
+}
+
 TEST("slack realtime: a redelivered unloaded thread reply is dropped") {
     if (!haveServer())
         return;

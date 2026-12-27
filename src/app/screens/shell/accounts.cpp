@@ -184,7 +184,8 @@ Accounts::~Accounts() {
     _ctx.store.setTarget(_blank);
     _active = nullptr;
     for (const auto &r : _running)
-        shutdown(*r, true);  // quitting: what changed in the last second too
+        // Quitting keeps OS notification routes for the next launch's click.
+        shutdown(*r, true, true); // what changed in the last second too
     model::stopBackground(); // the work still under way reports to nobody
     if (_staggerTimer)
         pa.cancelTimer(_staggerTimer);
@@ -628,8 +629,8 @@ std::shared_ptr<slack::SocketMode> Accounts::socketMode() {
     return sock;
 }
 
-void Accounts::shutdown(Running &r, bool keepCache) {
-    _shell.detachWorkspace(r.key);
+void Accounts::shutdown(Running &r, bool keepCache, bool keepNotifications) {
+    _shell.detachWorkspace(r.key, keepNotifications);
     if (r.retryTimer)
         _ctx.app.platform().cancelTimer(r.retryTimer);
     if (r.iconReq)
