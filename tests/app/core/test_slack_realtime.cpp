@@ -1006,6 +1006,76 @@ TEST("slack realtime: a message opens a closed DM again") {
     CHECK(e.store.conversation(d).member);
 }
 
+TEST("slack realtime: a message reopening a closed DM counts its unread badge") {
+    if (!haveServer())
+        return;
+    Env e(false, true, {}, R"({"conversations.close": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef d = e.conv("D1");
+    REQUIRE(d != kNoConv);
+    // Let the one-time conversations.info enrichment land first: its old
+    // snapshot must not resurrect the unread we clear below.
+    REQUIRE(pumpUntil([&] { return e.store.conversation(d).unread >= 4; }, 3000));
+    e.store.updateConversation(d, [](model::Conversation &c) {
+        c.unread   = 0;
+        c.mentions = 0;
+    });
+    e.be->leave(d);
+    REQUIRE(pumpUntil([&] { return count("conversations.close") == 1; }));
+    pumpFor(100);
+    REQUIRE(!e.store.conversation(d).member);
+    REQUIRE(e.store.conversation(d).unread == 0);
+    REQUIRE(e.store.conversation(d).mentions == 0);
+    REQUIRE(push(envelope(
+        "env-dm-unread",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"back with news","ts":"1800000000.000700"})"
+    )));
+    const Ts ts = model::parseTs("1800000000.000700");
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(d, ts) != nullptr; }));
+    CHECK(e.store.conversation(d).member);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+}
+
+TEST("slack realtime: a redelivered unloaded thread reply is dropped") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef c    = e.conv("C1");
+    const Ts      root = model::parseTs("1800000000.000050");
+    model::Message rootMsg;
+    rootMsg.ts       = root;
+    rootMsg.threadTs = root;
+    rootMsg.user     = e.store.findUser("UMIRA");
+    rootMsg.text     = "root";
+    std::vector<model::Message> history;
+    history.push_back(std::move(rootMsg));
+    e.store.addPage(c, std::move(history));
+    REQUIRE(e.store.findMessage(c, root) != nullptr);
+    REQUIRE(e.store.replies(c, root) == nullptr);
+    const Ts replyTs = model::parseTs("1800000000.000300");
+    int arrived = 0;
+    const auto obs = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.kind == model::ChangeKind::Arrived && ch.ts == replyTs)
+            ++arrived;
+    });
+    const std::string event =
+        R"({"type":"message","channel":"C1","user":"UMIRA","text":"thread reply",)"
+        R"("ts":"1800000000.000300","thread_ts":"1800000000.000050"})";
+    REQUIRE(push(envelope("env-thread-1", event)));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, root)->replyCount == 1; }));
+    CHECK(arrived == 1);
+    // The same event again (redelivered / seen twice): still one reply.
+    REQUIRE(push(envelope("env-thread-2", event)));
+    pumpFor(150);
+    CHECK(e.store.findMessage(c, root)->replyCount == 1);
+    CHECK(arrived == 1);
+    e.store.unobserve(obs);
+}
+
 TEST("slack realtime: a disconnect warning brings up an overlapping replacement") {
     if (!haveServer())
         return;

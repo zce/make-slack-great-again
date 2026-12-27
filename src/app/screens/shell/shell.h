@@ -496,6 +496,11 @@ private:
     // the message notifications it read up to leave the OS's notification
     // centre (issue #151).
     void withdrawRead(const model::Store &st, const std::string &key, const model::Change &ch);
+    // Thread reads seen here or on another client, as notification policy
+    // state: a reply at or before its floor must not alert even if a delayed
+    // event or deferred name resolution reaches the gates afterwards.
+    void     noteThreadRead(const std::string &key, const std::string &convId, model::Ts root, model::Ts upTo);
+    model::Ts threadReadFloor(const std::string &key, const std::string &convId, model::Ts root) const;
 
     struct Running; // an attached workspace
     Running   *findRunning(const std::string &key);
@@ -694,11 +699,17 @@ private:
         std::string join;             // a huddle's link (its "Join" action)
         int64_t     postedAt = 0;     // base::nowSecs(), set by postNotification -- pruning
         bool        onRead   = false; // a new message's: taken back once read (withdrawRead)
+        bool        pending  = false; // waiting for its picture; not persisted
     };
     // Notification id -> where it opens. Persisted to _notifyPath: macOS
     // and Windows keep delivered notifications around across launches, so
     // a click after a restart needs this to still resolve.
     std::unordered_map<uint64_t, Notified> _notified;
+    struct ThreadReadFloor {
+        model::Ts ts = 0;
+        int64_t   at = 0; // base::nowSecs(), for bounding the map
+    };
+    std::unordered_map<std::string, ThreadReadFloor> _threadReadFloors; // "key\x1Fconv\x1Froot"
     std::unordered_set<std::string>        _notifiedHuddles; // "key\x1Fconv": announced, still live
     // Settings::notifyOnceUntilRead: "key\x1Fconv\x1Froot" -> the message
     // that alerted, and when. Cleared once read (the conversation's lastRead,

@@ -104,6 +104,9 @@ constexpr int64_t     kMaxReminderSleepSecs    = 6 * 3600;
 // The thread export's backstop: 400 pages × 50 replies is far beyond any
 // real thread; past it the cursor is looping.
 constexpr int         kMaxThreadPages          = 400;
+// Unloaded-thread replies already announced: a redelivered event must not
+// bump the root's reply count or announce a second time.
+constexpr size_t      kMaxAnnouncedReplies     = 2000;
 // Per-thread state kept for the run (followed threads are also persisted):
 // past twice this many, the threads with the oldest roots go.
 constexpr size_t      kMaxFollowed = 200, kMaxThreadState = 500;
@@ -460,6 +463,10 @@ struct SlackBackend::Read {
     std::string threadsError;           // the refusal that gave up on the feed
     bool        threadsViaSubs = false; // getView refused: the feed is getTimestamps
     std::unordered_map<std::string, Ts>       threadBaseline;
+    // Replies announced while their thread was not loaded (threadKey + ts),
+    // bounded FIFO: the Store holds no copy of them to reject a redelivery.
+    std::unordered_set<std::string> announcedReplies;
+    std::deque<std::string>         announcedOrder;
     std::unordered_set<std::string>           followed; // threads I started, replied in, or follow
     // Threads I stopped following ("Turn off notifications for replies",
     // here or on another client), key → when (a ts): a reply in one I
@@ -4371,11 +4378,24 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
     const model::Conversation &cv      = s.conversation(c);
     uint32_t                   unread0 = cv.unread, mentions0 = cv.mentions;
     const Ts                   lastRead = cv.lastRead;
-    bool                       counted  = !own && cv.member && ts > lastRead;
+    // A new message reopens a closed DM (Store::addMessage sets member), so
+    // it counts as unread even though the conversation was closed here.
+    bool                       counted  = !own && (cv.member || cv.isDirect()) && ts > lastRead;
     const bool                 isDm  = cv.isDirect();
     const bool                 muted = cv.muted || cv.notify == model::NotifyLevel::Nothing;
 
     if (root && !channelVisible && !s.replies(c, root)) {
+        // The Store keeps no copy of a reply in an unloaded thread, so the
+        // findMessage() check above cannot see a redelivery of this exact
+        // message. Remember what we announced; the map is bounded FIFO.
+        const std::string announced = str::concat({key, "\x1F", std::to_string(ts)});
+        if (!announcedReplies.insert(announced).second)
+            return false;
+        announcedOrder.push_back(announced);
+        if (announcedOrder.size() > kMaxAnnouncedReplies) {
+            announcedReplies.erase(announcedOrder.front());
+            announcedOrder.pop_front();
+        }
         // The thread isn't loaded: count the reply on its root only (the
         // panel reads the whole thread when it opens).
         s.updateMessage(c, root, [&](model::Message &r) {

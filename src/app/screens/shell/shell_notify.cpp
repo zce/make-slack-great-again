@@ -62,6 +62,14 @@ bool writeNotified(const std::string &path, const std::string &text, uint64_t n)
     return file::writeAtomic(path, text, 0600);
 }
 
+// Thread read floors are policy memory only: once the map passes this many
+// entries (many threads read in one run), the oldest are dropped.
+constexpr size_t kMaxThreadReadFloors = 4096;
+
+std::string threadReadKey(const std::string &key, const std::string &convId, Ts root) {
+    return str::concat({key, "\x1F", convId, "\x1F", std::to_string(root)});
+}
+
 // The body's cap: 97 characters and "…".
 std::string capped(std::string_view s) {
     return utf8::ellipsize(s, kMaxBody, kMaxBody - 3);
@@ -187,6 +195,8 @@ std::string Shell::notifiedFileText() {
     w.key("nextId").value(int64_t(_nextNotifyId));
     w.key("entries").beginArray();
     for (const auto &[id, n] : _notified) {
+        if (n.pending)
+            continue; // not posted yet; nothing to click after a restart
         w.beginObject();
         w.key("id").value(int64_t(id));
         w.key("key").value(n.key);
@@ -276,18 +286,31 @@ void Shell::postNotification(plat::Notification n, std::vector<std::string> pics
     // sounds.h's call.
     n.silent       = sounds::kSilentNotifications;
     where.postedAt = base::nowSecs();
-    notificationImage(
-        std::move(pics),
-        [this, n = std::move(n), where = std::move(where)](plat::Image img) mutable {
-            n.image = std::move(img);
-            if (const uint64_t id = post(n)) {
-                _notified[id] = std::move(where);
+    plat::App &pa  = _ctx.app.platform();
+    // Reserve the id and record the click route before the picture decodes:
+    // a message read (or a workspace leaving) during that worker turn must
+    // be able to take this notification back before it ever appears.
+    const uint64_t id = pa.notificationsAvailable() ? nextNotifyId() : 0;
+    if (id) {
+        where.pending = true;
+        _notified[id] = std::move(where);
+    }
+    notificationImage(std::move(pics), [this, id, n = std::move(n)](plat::Image img) mutable {
+        n.image = std::move(img);
+        if (id) {
+            const auto it = _notified.find(id);
+            if (it == _notified.end())
+                return; // read or detached while the picture was on its way
+            if (_ctx.app.platform().notify(id, n)) {
+                it->second.pending = false;
                 saveNotifiedSoon();
+            } else {
+                _notified.erase(it);
             }
-            if (_settings.notifySound)
-                sounds::play(_ctx.app.platform(), _settings.soundId);
         }
-    );
+        if (_settings.notifySound)
+            sounds::play(_ctx.app.platform(), _settings.soundId);
+    });
 }
 
 model::NotifyLevel Shell::defaultLevel() const {
@@ -344,9 +367,9 @@ void Shell::maybeNotify(
     if ((st.me != kNoUser && m.user == st.me) || m.pending)
 #endif
         return;
-    // An agent's mid-task updates (tool calls, interim remarks) are shown
-    // but never announced.
-    if (m.subtype() == "progress")
+    // System lines (joins, leaves, topic changes) and an agent's mid-task
+    // updates (tool calls, interim remarks) are shown but never announced.
+    if (screens::isSystem(m) || m.subtype() == "progress")
         return;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
@@ -363,6 +386,10 @@ void Shell::maybeNotify(
     const Ts   root    = m.isReply() ? m.threadTs : 0;
     const bool mention = st.mentionsMe(m.text);
     if (root && st.threadMuted(conv, root) && !mention)
+        return;
+    // Read on some client: a late event or a deferred name lookup must not
+    // alert once the thread cursor has reached this reply.
+    if (root && m.ts <= threadReadFloor(key, c.id, root))
         return;
     const bool followed  = root && be.threadFollowed(conv, root);
     const bool important = c.isDirect() || mention || followed;
@@ -455,6 +482,40 @@ void Shell::maybeNotify(
     postNotification(std::move(n), std::move(pics), {key, c.id, root, m.ts, {}, 0, true});
 }
 
+void Shell::noteThreadRead(
+    const std::string &key, const std::string &convId, Ts root, Ts upTo
+) {
+    if (!root || !upTo)
+        return;
+    ThreadReadFloor &f = _threadReadFloors[threadReadKey(key, convId, root)];
+    f.ts               = std::max(f.ts, upTo);
+    f.at               = base::nowSecs();
+    if (_threadReadFloors.size() <= kMaxThreadReadFloors)
+        return;
+    const int64_t horizon = base::nowSecs() - 24 * 3600;
+    std::erase_if(_threadReadFloors, [horizon](const auto &e) { return e.second.at < horizon; });
+    if (_threadReadFloors.size() <= kMaxThreadReadFloors)
+        return;
+    // Still full (thousands of threads read within a day): drop the oldest
+    // half. A floor only matters for a pending timer or a late event, which
+    // are seconds old, so this is well beyond their useful life.
+    std::vector<std::pair<int64_t, std::string>> order;
+    order.reserve(_threadReadFloors.size());
+    for (const auto &e : _threadReadFloors)
+        order.emplace_back(e.second.at, e.first);
+    const size_t cut = order.size() / 2;
+    std::nth_element(order.begin(), order.begin() + ptrdiff_t(cut), order.end());
+    for (size_t i = 0; i < cut; ++i)
+        _threadReadFloors.erase(order[i].second);
+}
+
+Ts Shell::threadReadFloor(const std::string &key, const std::string &convId, Ts root) const {
+    if (!root)
+        return 0;
+    const auto it = _threadReadFloors.find(threadReadKey(key, convId, root));
+    return it == _threadReadFloors.end() ? 0 : it->second.ts;
+}
+
 // Read on any client: the conversation's top-level messages up to its read
 // cursor, or a thread's replies up to ch.ts. Huddles and reminders stay.
 void Shell::withdrawRead(const model::Store &st, const std::string &key, const model::Change &ch) {
@@ -466,6 +527,11 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
     const Ts                   upTo   = thread ? ch.ts : c.lastRead;
     if (!upTo)
         return;
+    // Remember the thread cursor even when there is no notification to take
+    // back yet: a delayed live event or a deferred name resolution may arrive
+    // after the gate check that preceded this read.
+    if (thread)
+        noteThreadRead(key, c.id, root, upTo);
     // A thread's read lifts its "once until read" hold (a conversation's is
     // checked against lastRead as it alerts).
     if (thread && !_alertedUnread.empty()) {
@@ -484,7 +550,9 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
         return;
     plat::App &pa = _ctx.app.platform();
     for (const uint64_t id : gone) {
-        pa.withdrawNotification(id);
+        const auto it = _notified.find(id);
+        if (it != _notified.end() && !it->second.pending)
+            pa.withdrawNotification(id);
         _notified.erase(id);
     }
     saveNotifiedSoon();

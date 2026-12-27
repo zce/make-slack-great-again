@@ -8206,6 +8206,142 @@ TEST("notifications: read conversations and threads take theirs back, others sta
     CHECK(!shown(direct));
 }
 
+TEST("notifications: a message read before its picture decodes never shows up") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    // A fresh picture path means this Shell has not decoded it yet: the
+    // notification waits for the worker, like a first avatar in real use.
+    const std::string dir = base::test::makeTempDir("msga_notify_");
+    REQUIRE(!dir.empty());
+    std::string bytes;
+    REQUIRE(file::readAll(std::string(MSGA_TEST_ASSETS) + "/avatars/mira.png", &bytes));
+    const std::string path = file::join(dir, "late.png");
+    REQUIRE(file::writeAtomic(path, bytes, 0600));
+    User late;
+    late.id     = "U0LATEPIC";
+    late.name   = "late";
+    late.avatar = path;
+    const UserRef who = b.addUser(std::move(late));
+    Message m;
+    m.ts   = b.conversation(dm).latest + 1000;
+    m.user = who;
+    m.text = "read before the picture";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(dm, std::move(m));
+    // Still no loop turn: the notification is waiting for the author's
+    // picture. Read the DM before it can arrive.
+    b.markRead(dm, b.conversation(dm).latest);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: a pending notification for a detached workspace never shows up") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    const std::string dir = base::test::makeTempDir("msga_notify_detach_");
+    REQUIRE(!dir.empty());
+    std::string bytes;
+    REQUIRE(file::readAll(std::string(MSGA_TEST_ASSETS) + "/avatars/mira.png", &bytes));
+    const std::string path = file::join(dir, "late.png");
+    REQUIRE(file::writeAtomic(path, bytes, 0600));
+    User late;
+    late.id     = "U0LATEPIC2";
+    late.name   = "late";
+    late.avatar = path;
+    const UserRef who = b.addUser(std::move(late));
+    Message m;
+    m.ts   = b.conversation(dm).latest + 1000;
+    m.user = who;
+    m.text = "detached before the picture";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(dm, std::move(m));
+    // The notification is still waiting for the picture: the workspace
+    // leaves before it can be shown.
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: a thread reply read while its names resolve never alerts") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      ts      = root + 5000;
+    const UserRef who     = b.internUser("U0LATE");
+    Message       reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = who;
+    reply.text     = "thread news";
+    w.fb.followedRoot = root;
+    const uint64_t before = lastNotification(nullptr);
+    REQUIRE(b.user(who).placeholder);
+    b.announceReply(general, reply);
+    // The author is a placeholder: the alert waits for their name. Meanwhile
+    // the thread is read (here or on another client) up to the reply.
+    b.threadRead(general, root, ts);
+    // Resolve the name so the pending timer re-enters the gates at once.
+    User known;
+    known.id       = "U0LATE";
+    known.name     = "late";
+    known.realName = "Late Person";
+    b.addUser(std::move(known));
+    b.usersChanged(who);
+    for (int i = 0; i < 50 && lastNotification(nullptr) == before; ++i)
+        app().pump(10);
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: system lines in a channel never alert") {
+    TwoWorkspaces w;
+    Store        &a       = w.a;
+    const ConvRef general = a.findConversation("C0GENERAL");
+    const uint64_t before = lastNotification(nullptr);
+    Message        join;
+    join.ts   = a.conversation(general).latest + 1000;
+    join.user = a.findUser("U0MIRA");
+    join.text = "joined the channel";
+    join.extras().subtype = "channel_join";
+    a.addMessage(general, std::move(join));
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // An ordinary line in the same channel still alerts.
+    w.post(a, "C0GENERAL", "real news");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a thread reply already read on another client does not alert") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      ts      = root + 5000;
+    w.fb.followedRoot     = root;
+    const uint64_t before = lastNotification(nullptr);
+    // The thread cursor moved past the reply (another client or an earlier
+    // open) before the live event reaches the Store.
+    b.threadRead(general, root, ts);
+    Message reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "late live reply";
+    b.announceReply(general, reply);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // A reply past the floor is new news.
+    Message later;
+    later.ts       = ts + 5000;
+    later.threadTs = root;
+    later.user     = b.findUser("U0MIRA");
+    later.text     = "newer live reply";
+    b.announceReply(general, later);
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
 TEST("notifications: reading a message leaves huddles and reminders alone") {
     TwoWorkspaces                      w;
     Store                             &b       = w.b;

@@ -4782,6 +4782,10 @@ void Shell::detachWorkspace(const std::string &key) {
         _sidebar->forgetStore();
     }
     std::erase_if(_notified, [&](const auto &n) { return n.second.key == key; });
+    const std::string threadPrefix = str::concat({key, "\x1F"});
+    std::erase_if(_threadReadFloors, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
+    std::erase_if(_alertedUnread, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
+    std::erase_if(_notifiedHuddles, [&](const std::string &k) { return k.starts_with(threadPrefix); });
     // Dialogs that reach every workspace let it go.
     if (_forward)
         _forward->close();
