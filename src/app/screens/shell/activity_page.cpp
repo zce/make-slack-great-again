@@ -127,7 +127,7 @@ ActivityPage::Row::Row(ActivityPage &page, size_t index) : _page(page), _index(i
 }
 
 bool ActivityPage::Row::unread() const {
-    return _page._items[_index].unread;
+    return _index < _page._items.size() && _page._items[_index].unread;
 }
 
 std::string ActivityPage::Row::context() const {
@@ -141,6 +141,8 @@ bool ActivityPage::Row::onEvent(Event &e) {
         return r;
     }
     if (e.type == EventType::ContextMenu) {
+        if (_index >= _page._items.size())
+            return true;
         const Item &it = _page._items[_index];
         _page.messageMenu(it.conv, it.ts ? it.ts : it.thread, it.thread, e.windowPos);
         return true;
@@ -149,6 +151,11 @@ bool ActivityPage::Row::onEvent(Event &e) {
 }
 
 void ActivityPage::Row::refreshLook() {
+    if (_index >= _page._items.size()) {
+        _badge->setVisible(false);
+        _readBtn->setVisible(false);
+        return;
+    }
     const Item &it = _page._items[_index];
     _badge->setCount(it.unread && it.count > 1 ? it.count : 0);
     _badge->setDot(it.unread && it.count <= 1);
@@ -293,6 +300,8 @@ void ActivityPage::loadPage(std::string cursor) {
             if (first) {
                 _items.clear();
                 _nextCursor.clear();
+                _card->clearChildren();
+                _rows.clear();
             }
             const size_t from = _items.size();
             for (Item &it : page.items)

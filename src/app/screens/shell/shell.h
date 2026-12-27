@@ -411,15 +411,18 @@ private:
     // paging on to the channel's start. `missing(asked)` runs when it isn't
     // found: the start reached (asked: after the dialog), or `ts` inside
     // what's loaded. Another conversation or a newer jump drops it.
+    // quietMissing: still missing after the bounded lookback stops silently
+    // (no dialog, no further paging); an already-open thread stays usable.
     void pageBackTo(
         model::ConvRef       conv,
         model::Ts            ts,
         std::string          title,
         std::string          question,
-        prim::Fn<void(bool)> missing
+        prim::Fn<void(bool)> missing,
+        bool                 quietMissing = false
     );
     // The open channel at a Threads card's thread root (pageBackTo).
-    void jumpToThreadRoot(model::ConvRef conv, model::Ts root);
+    void jumpToThreadRoot(model::ConvRef conv, model::Ts root, bool quietMissing = false);
 #endif
     void        openSettingsAt(uint8_t page); // a settings::SettingsDialog::Page
     // Settings on that page: an open one turns to it (and comes forward).
@@ -513,6 +516,9 @@ private:
     void       resetWindowGeometry();
     uint64_t   _fitMonitor = 0; // the monitor the window was last fitted on
     ui::Popup *topDialog() const;
+    // A dialog, the Settings panel over the window, or a modal popup/modal
+    // preview (e.g. an image viewer) blocks history/swipe navigation.
+    bool       blockingOverlay() const;
     bool       moveInSidebar(const ui::Event &e);     // the key filter too
     void       typeIntoComposer(const ui::Event &e);  // the key filter too
     bool       navInput(const plat::Event &e);        // the window's input filter

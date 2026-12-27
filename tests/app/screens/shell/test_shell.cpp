@@ -54,7 +54,9 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include "prim/fn.h"
 #include <memory>
 #include <optional>
@@ -4392,6 +4394,13 @@ void waitForThreads(shell::ThreadsPage &page) {
         app().pump(5);
 }
 
+shell::ThreadsPage::Card *findCard(shell::ThreadsPage &page, ConvRef conv, Ts root) {
+    for (size_t i = 0; i < page.cardCount(); ++i)
+        if (page.card(i).conv() == conv && page.card(i).root() == root)
+            return &page.card(i);
+    return nullptr;
+}
+
 } // namespace
 
 #ifdef MSGA_MULTIBACKEND
@@ -4526,14 +4535,22 @@ TEST("threads page: a card's reply box posts into the thread and the card follow
     card.composer()->edit().insertText("from the threads page");
     CHECK(card.composer()->send());
     pump();
-    CHECK(card.replyRows() == rows + 1);
+    // The card keeps the newest few replies bounded; the sent one is in it.
+    CHECK(card.replyRows() == std::min<size_t>(3, rows + 1));
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 2 more replies");
     const auto *replies = h.store.replies(card.conv(), card.root());
     REQUIRE(replies);
     CHECK_STR(replies->back().text, "from the threads page");
+#ifdef MSGA_HAVE_MESSAGES
+    auto *shownReplies = static_cast<screens::MessageList *>(card.replyList());
+    REQUIRE(shownReplies != nullptr);
+    REQUIRE(!shownReplies->items().empty());
+    CHECK(shownReplies->items().back().ts == replies->back().ts);
+#endif
     // Confirmed by the server: still one row for it.
     for (int i = 0; i < 100; ++i)
         app().pump(5);
-    CHECK(card.replyRows() >= rows + 1);
+    CHECK(card.replyRows() == std::min<size_t>(3, rows + 1));
     CHECK(!card.unread());
 }
 
@@ -4818,7 +4835,7 @@ TEST("threads page: Unread only filters the cards; Mark all as read reads them a
     CHECK(page.shownCount() == all);
 }
 
-TEST("threads page: Mark all as read refused says so") {
+TEST("threads page: Mark all as read refused restores the cards") {
     struct Refusing : fake::FakeBackend {
         using FakeBackend::FakeBackend;
         void markAllThreadsRead(prim::Fn<void(bool)> done) override {
@@ -4831,9 +4848,240 @@ TEST("threads page: Mark all as read refused says so") {
     shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
     page.open();
     waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &unread = page.card(0);
+    const ConvRef conv = unread.conv();
+    const Ts      root = unread.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    const Ts lastRead = card->lastRead();
+    page.setUnreadOnly(true);
+    REQUIRE(card->visible());
+    CHECK(page.markAllButton()->enabled());
     page.markAllRead();
     pump();
     CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->visible());
+    CHECK(card->lastRead() == lastRead);
+    CHECK(page.shownCount() == 1);
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: cards follow live replies and arrivals") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    shell::ThreadsPage::Card &card = page.card(0);
+    const ConvRef             conv = card.conv();
+    const Ts                  root = card.root();
+    REQUIRE(card.replyRows() == 3);
+    REQUIRE(card.moreLink() != nullptr);
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 1 more reply");
+    const UserRef jonas = h.store.findUser("U0JONAS");
+    const UserRef tomas = h.store.findUser("U0TOMAS");
+    REQUIRE(jonas != kNoUser && tomas != kNoUser);
+    const std::string jonasName(h.store.user(jonas).label());
+    const std::string before  = card.participants();
+    CHECK(before.find(jonasName) == std::string::npos);
+    const Ts oldLatest = h.store.findMessage(conv, root)->latestReply;
+
+    // A live reply through the Store: loaded thread Append + root Update.
+    Message fresh;
+    fresh.ts       = oldLatest + 60000000;
+    fresh.threadTs = root;
+    fresh.user     = jonas;
+    fresh.text     = "live reply from the store";
+    const Ts freshTs = fresh.ts;
+    h.store.addMessage(conv, std::move(fresh));
+    CHECK(card.replyRows() == 3);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    CHECK(card.participants().find(jonasName) != std::string::npos);
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 2 more replies");
+    CHECK(page.markAllButton()->enabled());
+#ifdef MSGA_HAVE_MESSAGES
+    auto *replies = static_cast<screens::MessageList *>(card.replyList());
+    REQUIRE(replies != nullptr);
+    REQUIRE(replies->message(freshTs) != nullptr);
+    CHECK_STR(replies->message(freshTs)->text, "live reply from the store");
+#endif
+
+    // An unloaded thread's reply: the root was counted, then Store::announceReply
+    // (ChangeKind::Arrived) carries the message during the callback.
+    Message arrival;
+    arrival.ts       = freshTs + 60000000;
+    arrival.threadTs = root;
+    arrival.user     = tomas;
+    arrival.text     = "arrived without loading the thread";
+    h.store.updateMessage(conv, root, [&](Message &r) {
+        ++r.replyCount;
+        r.latestReply = std::max(r.latestReply, arrival.ts);
+        if (r.replyUsers.size() < 5 &&
+            std::find(r.replyUsers.begin(), r.replyUsers.end(), arrival.user) ==
+                r.replyUsers.end())
+            r.replyUsers.push_back(arrival.user);
+    });
+    const Ts arrivalTs = arrival.ts;
+    h.store.announceReply(conv, arrival);
+    CHECK(card.replyRows() == 3);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 3 more replies");
+    CHECK(card.participants() != before);
+    CHECK(card.participants().find("and 1 others") != std::string::npos);
+#ifdef MSGA_HAVE_MESSAGES
+    REQUIRE(replies->message(arrivalTs) != nullptr);
+    CHECK_STR(replies->message(arrivalTs)->text, "arrived without loading the thread");
+#endif
+}
+
+TEST("threads page: a remote thread read clears the pill without hiding the card") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &card = page.card(0);
+    const ConvRef conv = card.conv();
+    const Ts      root = card.root();
+    const Ts oldLatest = h.store.findMessage(conv, root)->latestReply;
+    Message reply;
+    reply.ts       = oldLatest + 60000000;
+    reply.threadTs = root;
+    reply.user     = h.store.findUser("U0JONAS");
+    reply.text     = "live reply";
+    const Ts replyTs = reply.ts;
+    h.store.addMessage(conv, std::move(reply));
+    REQUIRE(card.unread());
+    REQUIRE(card.newPill()->visible());
+    CHECK(page.markAllButton()->enabled());
+    page.setUnreadOnly(true);
+    REQUIRE(card.visible());
+    // An older cursor does not move the card back.
+    h.store.threadRead(conv, root, oldLatest);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    // The newest reply read from another client: the pill goes, the card
+    // stays where the filter had it until the next load or toggle.
+    h.store.threadRead(conv, root, replyTs);
+    CHECK_FALSE(card.unread());
+    CHECK_FALSE(card.newPill()->visible());
+    CHECK(card.visible());
+    CHECK_FALSE(page.markAllButton()->enabled());
+}
+
+TEST("threads page: deleting the newest reply recomputes reads; deleting the root removes the card") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &first = page.card(0);
+    const ConvRef conv = first.conv();
+    const Ts      root = first.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    const Ts newest = replies->back().ts;
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, newest);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    CHECK(card->lastRead() == newest - 1);
+
+    Message extra;
+    extra.ts       = newest + 60000000;
+    extra.threadTs = root;
+    extra.user     = h.store.findUser("U0JONAS");
+    extra.text     = "newest reply";
+    const Ts extraTs = extra.ts;
+    h.store.addMessage(conv, std::move(extra));
+    CHECK(card->unread());
+    CHECK_STR(card->moreLink()->accessibleName(), "Show 2 more replies");
+    Ts observedRead = 0;
+    const auto obs = h.store.observe(conv, [&](const Change &ch) {
+        if (ch.kind == ChangeKind::ThreadRead && ch.thread == root)
+            observedRead = ch.ts;
+    });
+    REQUIRE(h.store.removeMessage(conv, extraTs));
+    CHECK(card->unread());
+    CHECK(card->replyRows() == 3);
+    CHECK_STR(card->moreLink()->accessibleName(), "Show 1 more reply");
+#ifdef MSGA_HAVE_MESSAGES
+    auto *list = static_cast<screens::MessageList *>(card->replyList());
+    REQUIRE(list != nullptr);
+    CHECK(list->message(extraTs) == nullptr);
+    REQUIRE(list->message(newest) != nullptr);
+#endif
+    card->markRead();
+    CHECK_FALSE(card->unread());
+    CHECK_FALSE(card->newPill()->visible());
+    CHECK(observedRead == newest); // not the deleted reply's ts
+    h.store.unobserve(obs);
+
+    // Deleting the thread root drops its card and updates the filter/button.
+    REQUIRE(h.store.removeMessage(conv, root));
+    CHECK(page.cardCount() == 0);
+    CHECK(page.shownCount() == 0);
+    CHECK_FALSE(page.markAllButton()->enabled());
+}
+
+TEST("threads page: leaving the page cancels a pending fixed-card click") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &first = page.card(0);
+    const ConvRef conv = first.conv();
+    const Ts      root = first.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    auto *rootList = static_cast<screens::MessageList *>(card->rootList());
+    REQUIRE(rootList != nullptr);
+    pump(4);
+    REQUIRE(rootList->list().viewFor(0) != nullptr);
+    const ui::RectF  r  = rootList->list().viewFor(0)->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, rootList->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    rootList->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, rootList->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    rootList->onEvent(up);
+    const Ts lastRead = card->lastRead();
+    h.sh->showPage(shell::Shell::Page::Activity);
+    REQUIRE(h.sh->pageOpen(shell::Shell::Page::Activity));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
+    );
+    pump(10);
+    CHECK(h.sh->pageOpen(shell::Shell::Page::Activity));
+    CHECK_FALSE(h.sh->threadOpen());
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->lastRead() == lastRead);
 }
 
 // ── The Activity page ───────────────────────────────────────────────────────
@@ -5176,6 +5424,68 @@ TEST("overview: Activity retains last good snapshot across failure and retry") {
     CHECK_FALSE(page.canRetry());
     CHECK(page.itemCount() == 1);
     CHECK(page.statusText().empty());
+}
+
+TEST("overview: Activity refresh rebuilds rows for the new items") {
+    struct Controlled : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        std::vector<ActivityDone> pending;
+        void loadActivity(ActivityFilter, bool, std::string, ActivityDone done) override {
+            pending.push_back(std::move(done));
+        }
+        void finish(bool ok, size_t n, const char *error = "") {
+            REQUIRE(!pending.empty());
+            auto done = std::move(pending.front());
+            pending.erase(pending.begin());
+            ActivityFeed feed;
+            if (!ok) {
+                feed.error = error;
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    ActivityItem item;
+                    item.conv   = store().findConversation("C0DESIGN");
+                    item.ts     = model::Ts(1793818271076489) + model::Ts(i) * 1000000;
+                    item.unread = i == 0;
+                    item.count  = i == 0 ? 2 : 0;
+                    feed.items.push_back(std::move(item));
+                }
+            }
+            done(ok, std::move(feed));
+        }
+    };
+    Harness            h;
+    Controlled         backend{h.store, app().platform()};
+    screens::Context   ctx{app(), h.store, backend, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ActivityPage page(ctx, h.sh->avatars());
+    page.open();
+    backend.finish(true, 3);
+    REQUIRE(page.itemCount() == 3);
+    CHECK(page.rowCount() == 3);
+    CHECK(page.row(0).unread());
+    page.row(0).refreshLook();
+    page.toggleRead(0);
+    CHECK_FALSE(page.item(0).unread);
+
+    // A second successful refresh with fewer items replaces the old rows,
+    // instead of appending duplicates that index past the new items.
+    page.open();
+    backend.finish(true, 1);
+    REQUIRE(page.itemCount() == 1);
+    CHECK(page.rowCount() == 1);
+    page.row(0).refreshLook();
+    page.toggleRead(0);
+    CHECK_FALSE(page.item(0).unread);
+
+    // A failed refresh keeps the rows, and a retry rebuilds them in place.
+    page.open();
+    backend.finish(false, 0, "ratelimited");
+    CHECK(page.itemCount() == 1);
+    CHECK(page.rowCount() == 1);
+    page.retry();
+    backend.finish(true, 2);
+    REQUIRE(page.itemCount() == 2);
+    CHECK(page.rowCount() == 2);
+    page.row(1).refreshLook();
 }
 
 TEST("overview: Threads refresh is single-flight and retries failures") {
@@ -7281,6 +7591,76 @@ TEST("message jumps: a thread root beyond five pages asks before continuing") {
     REQUIRE(until([&] { return showsJump(list, target); }));
     CHECK(asked >= 7);
     CHECK_FALSE(w.sh->threadOpen());
+}
+
+TEST("message jumps: an old thread's root opens quietly once the thread is shown") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("D0MIRA");
+    REQUIRE(conv != kNoConv);
+    REQUIRE(!w.a.conversation(conv).messages.empty());
+    w.sh->open(conv);
+    pump();
+    const Ts front  = w.a.conversation(conv).messages.front().ts;
+    const Ts target = front - 210000000;
+    // A followed thread whose root is older than the channel's loaded
+    // history (a detached root), so the Threads card has it while its channel
+    // still has older pages to walk.
+    Message root;
+    root.ts          = target;
+    root.threadTs    = target;
+    root.user        = w.a.me;
+    root.text        = "An old thread root";
+    root.replyCount  = 1;
+    root.latestReply = target + 1000000;
+    root.replyUsers  = {w.a.me};
+    Message reply;
+    reply.ts       = target + 1000000;
+    reply.threadTs = target;
+    reply.user     = w.a.me;
+    reply.text     = "An old reply";
+    w.a.setThreadRoot(conv, std::move(root));
+    std::vector<Message> oldReplies;
+    oldReplies.push_back(std::move(reply));
+    w.a.addPage(conv, std::move(oldReplies));
+    std::vector<std::vector<Message>> older;
+    for (int page = 0; page < 7; ++page) {
+        std::vector<Message> p;
+        for (int i = 0; i < 30; ++i) {
+            Message m;
+            m.ts   = front - (page * 30 + 30 - i) * 1000000;
+            m.user = w.a.me;
+            m.text = "older";
+            p.push_back(std::move(m));
+        }
+        older.push_back(std::move(p));
+    }
+    int asked = 0, completed = 0;
+    w.fa.onLoadHistory = [&](ConvRef c, Ts, model::Backend::Done done) {
+        ++asked;
+        app().platform().post([&, c, done = std::move(done)]() mutable {
+            if (!older.empty()) {
+                w.a.addPage(c, std::move(older.front()));
+                older.erase(older.begin());
+            }
+            const bool more = !older.empty();
+            w.a.updateConversation(c, [more](Conversation &x) { x.hasMoreBefore = more; });
+            if (done) done(true, {});
+            ++completed;
+        });
+    };
+    w.sh->showPage(shell::Shell::Page::Threads);
+    auto &page = *w.sh->threadsPage();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, target);
+    REQUIRE(card != nullptr);
+    auto *open = static_cast<ui::Clickable *>(card->openThreadLink());
+    REQUIRE(open != nullptr);
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    open->activate();
+    REQUIRE(until([&] { return completed >= 5; }));
+    CHECK(asked == 5);
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK(w.sh->threadOpen());
 }
 
 TEST("message jumps: a cold reply inside the loaded history opens its thread without asking") {

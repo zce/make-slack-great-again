@@ -49,6 +49,7 @@ public:
 
     // Tests: what the page shows.
     size_t      itemCount() const { return _items.size(); }
+    size_t      rowCount() const { return _rows.size(); }
     const Item &item(size_t i) const { return _items[i]; }
     Row        &row(size_t i) const { return *_rows[i]; }
     void        activate(size_t i);   // a click on the item

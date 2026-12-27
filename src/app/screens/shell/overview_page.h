@@ -28,6 +28,7 @@ namespace shell {
 class TextLink final : public ui::Clickable {
 public:
     TextLink(std::string text, ui::Font f, ui::C c, bool underline);
+    void        setText(std::string text);
     bool        onEvent(ui::Event &e) override;
     std::string accessibleName() const override { return _text; }
 

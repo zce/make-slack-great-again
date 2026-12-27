@@ -301,6 +301,7 @@ public:
 
     void      layout() override;
     void      visibilityChanged(bool on) override;
+    void      hiddenByAncestor() override;
     bool      onEvent(ui::Event &e) override;
     ui::SizeF measureContent(float availW, float) override {
         return _fixedMode ? ui::SizeF{availW, _fitH} : ui::SizeF{0, 0};

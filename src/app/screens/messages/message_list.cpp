@@ -933,6 +933,7 @@ void MessageList::showFixed(ConvRef conv, std::vector<model::Message> messages, 
     hideFileBar();
     cancelFixedClick();
     clearSelection();
+    watchAncestorHide();
     _fixedMode     = true;
     _fixedMenuFull = fullMenu;
     _fixed         = std::move(messages);
@@ -978,7 +979,7 @@ void MessageList::scheduleFixedOpen(Ts ts) {
     const int delay = std::max(1, _ctx.app.platform().doubleClickMs());
     _fixedClickTimer = _ctx.app.addTimer(delay, false, [this, alive, ts] {
         _fixedClickTimer = 0;
-        if (!alive.expired() && _fixedMode && onOpenThread)
+        if (!alive.expired() && _fixedMode && onOpenThread && visible() && window())
             onOpenThread(ts);
     });
 }
@@ -1742,8 +1743,14 @@ void MessageList::setReading(bool on) {
 }
 
 void MessageList::visibilityChanged(bool on) {
+    if (!on)
+        cancelFixedClick();
     if (on && _reading && _conv != model::kNoConv)
         scheduleEdgeCheck();
+}
+
+void MessageList::hiddenByAncestor() {
+    cancelFixedClick();
 }
 
 void MessageList::scheduleEdgeCheck() {

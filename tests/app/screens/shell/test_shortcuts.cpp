@@ -10,6 +10,8 @@
 #include "base/utf8.h"
 #include "screens/common/message_text.h"
 #include "screens/settings/settings_dialog.h"
+#include "ui/controls.h"
+#include "ui/widgets.h"
 #include "screens/shell/activity_page.h"
 #include "screens/shell/composer.h"
 #include "screens/shell/context_menus.h"
@@ -1022,6 +1024,90 @@ TEST("shortcuts: Alt+Left/Right and Back/Forward walk the conversations opened")
     h.sh->closeThread();
     alt(K::Left);
     CHECK(h.sh->current() == eng);
+}
+
+TEST("shortcuts: modal dialogs and previews block history navigation") {
+    Harness       h;
+    const ConvRef design = h.conv("C0DESIGN"), eng = h.conv("C0ENG"), gen = h.conv("C0GENERAL");
+    h.sh->open(eng);
+    h.sh->open(gen);
+    REQUIRE(h.sh->navigateHistory(true));
+    CHECK(h.sh->current() == eng);
+    const auto alt = [&](K k) {
+#ifdef __APPLE__
+        h.win->setFocus(nullptr);
+#endif
+        h.chord(kAlt, k);
+    };
+    const auto side = [&](plat::Button b) {
+        hooks().injectPointerMove(h.win->native(), {600, 400});
+        hooks().injectButton(h.win->native(), b, true);
+        hooks().injectButton(h.win->native(), b, false);
+        pump();
+    };
+    // A fill dialog (the delete confirmation's shape) blocks keyboard and
+    // mouse history navigation and stays up.
+    auto dlgOwned = ui::Dialog::confirm(
+        "Delete message?",
+        "This can't be undone.",
+        "Delete",
+        ui::Button::Kind::Primary,
+        ui::themed(ui::C::FormText)
+    );
+    ui::Dialog *dlg = dlgOwned.get();
+    h.win->showPopup(std::move(dlgOwned));
+    pump();
+    REQUIRE(h.win->topPopup() == dlg);
+    alt(K::Left);
+    CHECK(h.sh->current() == eng);
+    alt(K::Right);
+    CHECK(h.sh->current() == eng);
+    h.key(K::Back);
+    CHECK(h.sh->current() == eng);
+    h.key(K::Forward);
+    CHECK(h.sh->current() == eng);
+    side(plat::Button::Back);
+    CHECK(h.sh->current() == eng);
+    side(plat::Button::Forward);
+    CHECK(h.sh->current() == eng);
+    CHECK(h.win->topPopup() == dlg);
+    dlg->reject();
+    pump();
+    CHECK(h.win->topPopup() == nullptr);
+
+    // A non-modal overlay does not block history navigation.
+    auto pop = std::make_unique<ui::Popup>();
+    pop->setModal(false);
+    pop->setAnchor({10, 10, 10, 10});
+    ui::Popup *overlay = h.win->showPopup(std::move(pop));
+    pump();
+    alt(K::Left);
+    CHECK(h.sh->current() == design);
+    CHECK(h.win->topPopup() == overlay);
+    overlay->close();
+    pump();
+
+#ifdef MSGA_HAVE_MESSAGES
+    // The image viewer is a Place::Over modal preview, not a Fill dialog.
+    h.sh->open(eng);
+    auto *messages = static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(messages != nullptr);
+    messages->openImage(std::string(MSGA_TEST_ASSETS) + "/images/atlas-dashboard.png", 120, 80);
+    pump();
+    ui::Popup *viewer = h.win->topPopup();
+    REQUIRE(viewer != nullptr);
+    CHECK(viewer->place() == ui::Popup::Place::Over);
+    CHECK(viewer->modal());
+    alt(K::Left);
+    CHECK(h.sh->current() == eng);
+    side(plat::Button::Back);
+    CHECK(h.sh->current() == eng);
+    h.key(K::Back);
+    CHECK(h.sh->current() == eng);
+    CHECK(h.win->topPopup() == viewer);
+    viewer->close();
+    pump();
+#endif
 }
 
 TEST("shortcuts: Alt+Up/Down walk the sidebar, with Shift its unread rows") {

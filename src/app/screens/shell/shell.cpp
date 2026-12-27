@@ -2565,6 +2565,8 @@ bool Shell::navigateHistory(bool back) {
     if constexpr (kMobile)
         if (back)
             return mobileBack();
+    if (blockingOverlay())
+        return false;
     // The open workspace's entries must still be listed (left since?), its
     // pages still offered; another workspace must still be running, its
     // entry is checked when its conversations are there.
@@ -2626,13 +2628,14 @@ bool Shell::navInput(const plat::Event &e) {
     using T = plat::EventType;
     // A press in a Threads card reads it (as opening the thread did); the
     // press goes on to whatever it is on.
-    if (e.type == T::PointerDown && _threadsPage && pageOpen(Page::Threads) && !topDialog())
+    if (e.type == T::PointerDown && _threadsPage && pageOpen(Page::Threads) &&
+        !blockingOverlay())
         _threadsPage->notePress({float(e.pos.x), float(e.pos.y)});
     if ((e.type == T::PointerDown || e.type == T::PointerUp) &&
         (e.button == plat::Button::Back || e.button == plat::Button::Forward)) {
-        if (e.type == T::PointerDown)
+        if (e.type == T::PointerDown && !blockingOverlay())
             navigateHistory(e.button == plat::Button::Back);
-        return true;
+        return true; // consumed even under a blocking overlay
     }
     if (e.type == T::Scroll)
         for (View *v = _win.viewAt({float(e.pos.x), float(e.pos.y)}); v; v = v->parent())
@@ -2659,6 +2662,11 @@ Popup *Shell::topDialog() const {
     return _win.topPopup([this](const Popup &p) {
         return &p == _switcher || (p.place() == Popup::Place::Fill && &p != _settingsDlg);
     });
+}
+
+bool Shell::blockingOverlay() const {
+    return settingsOverWindow() || topDialog() ||
+           _win.topPopup([](const Popup &p) { return p.modal(); });
 }
 
 void Shell::closeFrontmost() {
@@ -2949,11 +2957,11 @@ void Shell::buildThreadsPage(View *stack) {
         stack->add<ThreadsPage>(_ctx, _avatars, _drafts, [this](Composer &c) { setupComposer(c); });
     _threadsPage->setVisible(false);
     // The channel behind a card's thread or name at the thread's root.
-    const auto toRoot = [this](ConvRef c, Ts root) {
+    const auto toRoot = [this](ConvRef c, Ts root, bool quiet) {
 #ifdef MSGA_HAVE_MESSAGES
-        jumpToThreadRoot(c, root);
+        jumpToThreadRoot(c, root, quiet);
 #else
-        (void)c, (void)root;
+        (void)c, (void)root, (void)quiet;
 #endif
     };
     _threadsPage->onOpenThread = [this, toRoot](ConvRef c, Ts root, Ts message) {
@@ -2961,12 +2969,13 @@ void Shell::buildThreadsPage(View *stack) {
             jumpToMessage(c, message, root);
         else
             openThread(c, root);
-        toRoot(c, root);
+        // The thread is open: a root outside the loaded history simply stops.
+        toRoot(c, root, true);
     };
     // The channel's name: the channel alone, at the thread (as Slack does).
     _threadsPage->onOpenChannel = [this, toRoot](ConvRef c, Ts root) {
         open(c);
-        toRoot(c, root);
+        toRoot(c, root, false);
     };
     _sidebar->onThreads = [this] { showPage(Page::Threads); };
     _threadsPage->onRefreshStateChanged = [this] { updatePageRefresh(); };
@@ -3382,7 +3391,12 @@ void Shell::revealThreadMessage(ConvRef conv, Ts ts, Ts root) {
 }
 
 void Shell::pageBackTo(
-    ConvRef conv, Ts ts, std::string title, std::string question, prim::Fn<void(bool)> missing
+    ConvRef              conv,
+    Ts                   ts,
+    std::string          title,
+    std::string          question,
+    prim::Fn<void(bool)> missing,
+    bool                 quietMissing
 ) {
     // About 250 messages (Slack's pages are 50, Mattermost's 60).
     constexpr int  kLookBack = 5;
@@ -3394,9 +3408,11 @@ void Shell::pageBackTo(
     };
     static_cast<screens::MessageList *>(_messages)->jumpTo(
         ts,
-        [this, conv, ts, live, title = std::move(title), question = std::move(question),
-         missing = std::move(missing)]() mutable {
+        [this, conv, ts, live, quietMissing, title = std::move(title),
+         question = std::move(question), missing = std::move(missing)]() mutable {
             if (!live())
+                return;
+            if (quietMissing)
                 return;
             // The whole history is in, or `ts` falls inside what's loaded
             // (a reply, a gap): paging back can't reach it.
@@ -3432,7 +3448,7 @@ void Shell::pageBackTo(
     );
 }
 
-void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
+void Shell::jumpToThreadRoot(ConvRef conv, Ts root, bool quietMissing) {
     if (_current != conv)
         return;
     // Not there (deleted): the channel stays where it opened, unless the
@@ -3446,7 +3462,8 @@ void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
         [this](bool asked) {
             if (asked)
                 showError(tr("Couldn't find the thread's message in this channel."));
-        }
+        },
+        quietMissing
     );
 }
 #endif

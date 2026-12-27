@@ -34,6 +34,14 @@ TextLink::TextLink(std::string text, Font f, C c, bool underline)
     refreshLook();
 }
 
+void TextLink::setText(std::string text) {
+    if (text == _text)
+        return;
+    _text = std::move(text);
+    refreshLook();
+    invalidateLayout();
+}
+
 bool TextLink::onEvent(Event &e) {
     if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave)
         refreshLook();
