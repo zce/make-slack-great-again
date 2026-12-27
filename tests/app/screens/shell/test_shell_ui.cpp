@@ -656,15 +656,20 @@ TEST("sidebar footer: the presence toggle flips at once and settles on the servi
     CHECK(f.toggle()->tooltip().find("no official Slack app is connected") != std::string::npos);
     f.togglePresence();
     CHECK(f.showsHidden()); // optimistic
+    REQUIRE(until([&] { return h.backend.selfPresence().manualAway; }));
+    CHECK(f.showsHidden());
 #ifdef __APPLE__
-    // The original visible footer also animates the service response.
-    REQUIRE(until([&] { return !f.showsHidden(); }));
+    CHECK(f.toggle()->tooltip().find("Hidden") == 0);
 #else
     // The title-bar menu hides the internal toggle: only the immediate state
     // changes visually. The separate rejection test covers backend settling.
     CHECK_FALSE(f.toggle()->visible());
 #endif
-    CHECK_STR(f.avatarButton()->tooltip(), "Profile & status");
+    f.togglePresence(); // and visible again
+    CHECK_FALSE(f.showsHidden());
+    REQUIRE(until([&] { return !h.backend.selfPresence().manualAway; }));
+    CHECK_FALSE(f.showsHidden());
+    CHECK(f.toggle()->tooltip().find("no official Slack app is connected") != std::string::npos);    CHECK_STR(f.avatarButton()->tooltip(), "Profile & status");
 }
 
 TEST("sidebar footer: a presence change the service refuses says why and settles back") {

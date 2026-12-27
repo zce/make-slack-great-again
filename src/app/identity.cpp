@@ -65,7 +65,7 @@ std::string dataDir(plat::App &app) {
 #ifdef _WIN32
     // The data directory is in the roaming profile; plat's Data is the local one.
     return under(app.standardDir(plat::StandardDir::Config), "msga/MSGA");
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
     return under(app.standardDir(plat::StandardDir::Data), "msga");
 #else
     return under(app.standardDir(plat::StandardDir::Data), "msga/MSGA");
@@ -75,7 +75,7 @@ std::string dataDir(plat::App &app) {
 std::string cacheDir(plat::App &app) {
 #ifdef _WIN32
     return under(app.standardDir(plat::StandardDir::Cache), "msga/MSGA/cache");
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
     return under(app.standardDir(plat::StandardDir::Cache), "msga");
 #else
     return under(app.standardDir(plat::StandardDir::Cache), "msga/MSGA");
