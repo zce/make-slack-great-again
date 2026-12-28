@@ -1,6 +1,8 @@
-# The Flatpak of msga, as Flathub builds it (flathub/com.nisdos.msga holds a
-# copy). Local builds: packaging/flatpak/build-local.sh, which swaps the git
-# source for this checkout.
+# The upstream Flatpak manifest (flathub/com.nisdos.msga holds a copy),
+# retained for local builds via packaging/flatpak/build-local.sh, which swaps
+# the git source for this checkout. Fork releases do not publish Flatpak or
+# Flathub packages, so the upstream x-checker tag pattern is not part of the
+# fork release pipeline.
 id: com.nisdos.msga
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'

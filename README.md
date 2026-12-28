@@ -78,7 +78,7 @@ Implementation: [#5](https://github.com/zce/make-slack-great-again/pull/5), [#7]
 ### Independent CI and releases
 
 - Maintains a fork-specific SemVer release sequence independently of upstream's application version.
-- CI builds Linux with GCC and Clang, builds the optional Multibackend variant on Linux and Windows, and builds the Windows x86_64 production executable with MSYS2/MinGW. The Linux GCC/Clang jobs run the test suite; the Windows job validates the portable release build and checks that it has no MinGW runtime DLL dependency.
+- CI builds Linux with GCC and Clang, builds the optional Multibackend variant on Linux and Windows, and builds the Windows x86_64 production executable with MSYS2/MinGW. The Linux GCC/Clang jobs run the test suite; the Windows job validates the portable release build and checks that it has no MinGW runtime or bundled font/compression DLL dependencies.
 - Public releases are manually triggered and publish the Linux and Windows production artifacts from a successful CI run for the exact selected `dev` commit; checksums are verified before publishing.
 - The upstream in-app updater is disabled so it cannot replace the fork build.
 
@@ -293,7 +293,7 @@ Update the decisions document when MSGA makes a new long-term product decision, 
 
 The `.github/workflows/ci.yml` workflow runs on pull requests, pushes to `dev` and manual dispatches:
 
-- **Pull requests:** Ubuntu 24.04/GCC builds and runs the full test suite; Ubuntu 24.04/Clang compiles the same target set without running tests on PRs. The GCC job uploads a test-enabled Linux executable. The Ubuntu 24.04/GCC Multibackend job builds `msga` and the app tests and runs the Mattermost/shared-text test subset. The Windows x86_64/MinGW job builds the portable executable, verifies that it has no MinGW runtime DLL dependencies, compiles the optional Multibackend variant, and uploads the standard executable with its checksum for manual testing. Both PR artifacts have 14-day retention; Windows CTest is not run.
+- **Pull requests:** Ubuntu 24.04/GCC builds and runs the full test suite; Ubuntu 24.04/Clang compiles the same target set without running tests on PRs. The GCC job uploads a test-enabled Linux executable. The Ubuntu 24.04/GCC Multibackend job builds `msga` and the app tests and runs the Mattermost/shared-text test subset. The Windows x86_64/MinGW job builds the portable executable, verifies that it has no MinGW runtime or bundled font/compression DLL dependencies, compiles the optional Multibackend variant, and uploads the standard executable with its checksum for manual testing. Both PR artifacts have 14-day retention; Windows CTest is not run.
 - **Dev pushes and manual runs:** both Linux compiler jobs run the full test suite; the Multibackend job runs its filtered test subset. CTest starts with four workers; tests sharing global resources must declare `RESOURCE_LOCK` or `RUN_SERIAL`. The Windows job also builds and validates the portable executable and Multibackend variant.
 - **Successful dev pushes:** the GCC job makes a separate production build with tests, demo and upstream self-update disabled, then uploads the dynamically linked Linux x86_64 executable, SHA256 checksum and `DEPENDENCIES.txt`. The Windows job uploads `msga-windows-x86_64.exe` with its SHA256 checksum. Both production artifacts have 30-day retention.
 - Actions are pinned to reviewed commit SHAs. Keep PR test artifacts and production release artifacts distinct.
@@ -326,7 +326,7 @@ Fork release versions use an independent, monotonically increasing **SemVer** se
 The fork release workflow publishes:
 
 - **Linux x86_64:** `msga-linux-x86_64`, dynamically linked against Ubuntu 24.04 system libraries rather than built as a static-musl executable. Check the attached `DEPENDENCIES.txt` when evaluating runtime compatibility on another distribution.
-- **Windows x86_64:** `msga-windows-x86_64.exe`, a portable single-file executable built with MSYS2/MinGW and statically linked to its GCC runtime. The release build is checked for MinGW runtime DLL dependencies. No installer or code signing is produced.
+- **Windows x86_64:** `msga-windows-x86_64.exe`, a portable single-file executable built with MSYS2/MinGW and statically linked to its GCC runtime. The release build is checked for MinGW runtime and bundled font/compression DLL dependencies. No installer or code signing is produced.
 - **License and attribution:** `LICENSE` and `THIRD_PARTY_LICENSES`, covered by `SHA256SUMS` like the binaries.
 - **macOS:** not currently published by this fork's release workflow; upstream macOS packages are not fork releases.
 

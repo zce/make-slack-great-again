@@ -449,7 +449,9 @@ old upstream and earlier fork positional layouts (including `broadcastRoot`
 conversion) without a version-bump data loss. A legacy cache without
 `savedServer` uses its saved list as the server baseline so the first
 `saved.list` clears items removed elsewhere; newer caches keep optimistic
-local entries separate from that baseline. Keep the stricter Linux
+local entries separate from that baseline. Reading is one-way compatible:
+older MSGA builds cannot read the new appended layout, so downgrading requires
+clearing the workspace cache. Keep the stricter Linux
 `isOurDir` check (no symlinks, owner-only mode, writable/accessible).
 
 **Evidence:** `src/app/cache/workspace_cache.cpp`,

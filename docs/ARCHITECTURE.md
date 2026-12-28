@@ -246,7 +246,8 @@ Regression coverage lives in `tests/app/core/test_slack*`,
 - The Linux release remains dynamically linked to the Ubuntu 24.04 runtime;
   `DEPENDENCIES.txt` records the resolved libraries, which are supplied by the
   distribution and not redistributed. The Windows release statically links its
-  MinGW runtime and is checked for runtime DLL imports.
+  MinGW runtime and is checked for MinGW runtime and bundled font/compression
+  DLL imports.
 - `LICENSE` and `THIRD_PARTY_LICENSES` are published with every release and
   installed by the Nix package. `tests/workflows/test_dependency_licenses.py`
   guards version, hash and notice consistency.
