@@ -54,7 +54,7 @@ What was changed (msga.patch)
    msga lists only .dic files.
 
 Together with -Os and hidden visibility the library comes to about 120 KB of the
-static release binary (release-linux-static.sh; stock 1.7.2 at -O2 added about
+static release binary (stock 1.7.2 at -O2 added about
 734 KB). On about 3,500 words each in en_US, ru_RU, de_DE_frami
 and fa-IR (dictionary words, their case variants and generated typos) spell() and
 suggest() gave byte-identical output to stock 1.7.2.

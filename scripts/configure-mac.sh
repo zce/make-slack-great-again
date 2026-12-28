@@ -111,5 +111,6 @@ fi
 echo ""
 echo "Done. Build and test with:"
 echo "  scripts/build.sh --test"
-echo "Release (DMG into dist/):"
-echo "  scripts/release-mac.sh"
+echo "Local release-flags build:"
+echo "  scripts/release.sh"
+echo "Fork releases are published from GitHub Actions for Linux and Windows (see README.md)."

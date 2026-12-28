@@ -34,7 +34,7 @@
 }:
 
 let
-  # set(MSGA_VERSION 44) in version.cmake.
+  # Upstream application/runtime compatibility version in version.cmake.
   version = lib.head (
     builtins.match ".*MSGA_VERSION ([0-9]+).*" (builtins.readFile ../version.cmake)
   );
@@ -130,7 +130,7 @@ llvmPackages.stdenv.mkDerivation {
 
   meta = {
     description = "Fast native Slack client";
-    homepage = "https://github.com/punarinta/make-slack-great-again";
+    homepage = "https://github.com/zce/make-slack-great-again";
     license = lib.licenses.gpl3Plus;
     mainProgram = "msga";
     platforms = lib.platforms.linux;

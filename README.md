@@ -116,7 +116,7 @@ Grab a [fork release](https://github.com/zce/make-slack-great-again/releases) an
 - **Slack session (recommended).** Click *Sign in with Chrome* (or Chromium, Brave, Edge or Vivaldi, whichever you have) and log in to Slack the normal way. msga picks the session up from a private, throwaway browser profile and closes the window. There is nothing to register, nothing to build and no tokens to copy, and everything runs on your own account's limits. New messages arrive by polling, as there is no live push in this mode. (Already have the Slack desktop app on Linux? *Import from local Slack* takes its session in one click. You can also paste the session cookie by hand.)
 - **Your own Slack app.** Register a free Slack app for live message push (Socket Mode), then paste its client ID, client secret and app-level token into **Settings → General → Slack connection**.
 
-Both are covered step by step in the **[Slack setup guide](https://github.com/punarinta/make-slack-great-again/blob/dev/docs/SETUP_SLACK.md)**. Most people want session sign-in, because it needs no setup at all.
+Both are covered step by step in the **[Slack setup guide](docs/SETUP_SLACK.md)**. Most people want session sign-in, because it needs no setup at all.
 
 ## Slack deep links
 
@@ -187,7 +187,7 @@ A source build can also include Mattermost: configure with `-DMSGA_MULTIBACKEND=
 
 ### Step 1. Add Slack app keys (optional)
 
-To build in your own Slack app's keys, follow the **[Slack setup guide](https://github.com/punarinta/make-slack-great-again/blob/dev/docs/SETUP_SLACK.md)**: create a Slack app with its scopes, Socket Mode and events. The guide ends by writing the keys into `credentials.cmake` (copy `credentials.cmake.example`; the file is gitignored). The same file takes an optional GIPHY key for the GIF picker. Keys pasted in **Settings → General** take precedence over the built-in ones.
+To build in your own Slack app's keys, follow the **[Slack setup guide](docs/SETUP_SLACK.md)**: create a Slack app with its scopes, Socket Mode and events. The guide ends by writing the keys into `credentials.cmake` (copy `credentials.cmake.example`; the file is gitignored). The same file takes an optional GIPHY key for the GIF picker. Keys pasted in **Settings → General** take precedence over the built-in ones.
 
 The upstream app version lives in `version.cmake` (tracked in git). Fork GitHub Release tags use an independent SemVer sequence; see [Maintaining this fork](#maintaining-this-fork).
 
@@ -270,7 +270,7 @@ To try it on a phone, put `build-wasm/site/` on an https server that sends the t
 
 ### Step 4. Release builds (optional)
 
-`scripts/release.sh` (Linux, macOS) and `scripts\release.ps1` (Windows) make a stripped release-flags build for the machine you're on, always from a clean configure with no tests. They write to `build-release/` and print the per-module size report. `release.ps1` links the exe fully static, like the shipped one.
+`scripts/release.sh` (Linux, macOS) and `scripts\release.ps1` (Windows) make a stripped release-flags build for the machine you're on, always from a clean configure with no tests. They write to `build-release/`; the Linux script prints the per-module size report and the Windows script prints the binary/DLL sizes. `release.ps1` links the exe fully static, like the shipped one.
 
 For the source layout and the size rules, see [src/README.md](src/README.md).
 

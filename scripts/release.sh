@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Release-flags build of msga for this host → build-release/msga (macOS:
 # build-release/msga.app) with the per-module size report: what the size work
-# measures. Prefers clang (the toolchain the releases ship with) when CC/CXX
-# aren't set. Windows: scripts\release.ps1.
+# measures. Uses the machine's default compiler unless CC/CXX are set;
+# the Linux release artifact is built with GCC on Ubuntu 24.04 in CI.
+# Windows: scripts\release.ps1.
 #
 # Public release artifacts are assembled by .github/workflows/ci.yml and
 # .github/workflows/release.yml from the verified Linux and Windows CI builds.

@@ -1,5 +1,5 @@
-# mingw-w64.cmake with clang and lld in place of GCC and ld.bfd: what
-# scripts/release-windows.sh ships. Everything else is still the mingw-w64
+# mingw-w64.cmake with clang and lld in place of GCC and ld.bfd: an optional
+# local toolchain (fork releases use MSYS2/MinGW GCC). Everything else is still the mingw-w64
 # package's: headers, CRT, windres, and GCC's libstdc++, libgcc and winpthread.
 # The GCC toolchain file stays the one for everyday Windows builds.
 include(${CMAKE_CURRENT_LIST_DIR}/mingw-w64.cmake)

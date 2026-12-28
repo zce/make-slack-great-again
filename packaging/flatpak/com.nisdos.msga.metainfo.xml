@@ -58,11 +58,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>A Slack channel with images, files and reactions</caption>
-      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/punarinta/make-slack-great-again/master/gfx/screenshots/flathub-1.png</image>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/zce/make-slack-great-again/dev/gfx/screenshots/flathub-1.png</image>
     </screenshot>
     <screenshot>
       <caption>Threads, canvases and unread counts</caption>
-      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/punarinta/make-slack-great-again/master/gfx/screenshots/flathub-3.png</image>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/zce/make-slack-great-again/dev/gfx/screenshots/flathub-3.png</image>
     </screenshot>
   </screenshots>
 
@@ -80,6 +80,6 @@
   </requires>
 
   <releases>
-    <release version="47" date="2026-11-20"/>
+    <release version="55" date="2026-12-19"/>
   </releases>
 </component>
