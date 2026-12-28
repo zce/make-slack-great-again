@@ -501,9 +501,16 @@ void fields(IO &io, model::Conversation &c) {
     // Upstream and canonical records put the workflows array next; earlier
     // fork records put the shared byte first.
     if (io.reading() && !io.nextIsArray()) {
-        uint8_t shared = 0;
-        io.byte(shared);
-        c.extShared = shared == 0 ? std::nullopt : std::optional<bool>(shared == 2);
+        // Earlier fork records put the tri-state shared byte before workflows;
+        // older upstream records had neither and must keep the boolean flags
+        // bit they already read.
+        if (io.remaining() > 0) {
+            uint8_t shared = 0;
+            io.byte(shared);
+            c.extShared = shared == 0 ? std::nullopt : std::optional<bool>(shared == 2);
+        } else {
+            c.extShared = sharedFlag;
+        }
         workflows();
     } else {
         if (io.reading())

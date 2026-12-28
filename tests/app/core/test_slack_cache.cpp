@@ -425,6 +425,29 @@ TEST("slack cache: reads upstream positional records and legacy fork records") {
         wc.close(false);
     }
     wipe();
+    // Early upstream records: extShared in the flags word, with neither the
+    // featured-workflows array nor the fork trailing shared byte.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C3","external","",0,"",[],1,0,0,0,0,12,0,"","",""],["C4","internal","",0,"",[],1,0,0,0,0,4,0,"","",""]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef ext = s.findConversation("C3");
+        REQUIRE(ext != kNoConv);
+        REQUIRE(s.conversation(ext).extShared.has_value());
+        CHECK(s.conversation(ext).extShared.value());
+        CHECK(s.conversation(ext).featuredWorkflows.empty());
+        const ConvRef in = s.findConversation("C4");
+        REQUIRE(in != kNoConv);
+        REQUIRE(s.conversation(in).extShared.has_value());
+        CHECK_FALSE(s.conversation(in).extShared.value());
+        CHECK(s.conversation(in).featuredWorkflows.empty());
+        wc.close(false);
+    }
+    wipe();
 }
 
 TEST("slack cache: a thread turned off by hand stays off after a restart") {
