@@ -5832,7 +5832,9 @@ void Shell::applySettings() {
         _tray.reset();
     }
     _lastTray = -1; // the tray picture may have changed
-    _ctx.app.platform().setBadgePermissionPromptEnabled(_settings.notifications);
+    // Badges are independent of desktop alerts: the Dock badge needs its own
+    // permission prompt even when notifications are turned off.
+    _ctx.app.platform().setBadgePermissionPromptEnabled(true);
     updateAttention();
 }
 
