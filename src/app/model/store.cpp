@@ -555,7 +555,8 @@ auto metaOf(const Conversation &c) {
         c.huddleActive,
         c.huddleLink,
         c.huddleParticipants,
-        c.hasMoreBefore
+        c.hasMoreBefore,
+        c.refreshingHead
     );
 }
 
@@ -597,9 +598,10 @@ ConvRef Store::mergeConversation(Conversation c, bool *added) {
         // Keep the loaded messages: a roster refresh only brings metadata.
         const bool    metaOnly = c.messages.empty() && c.threads.empty();
         if (metaOnly) {
-            c.messages      = std::move(old.messages);
-            c.threads       = std::move(old.threads);
-            c.hasMoreBefore = old.hasMoreBefore;
+            c.messages       = std::move(old.messages);
+            c.threads        = std::move(old.threads);
+            c.hasMoreBefore  = old.hasMoreBefore;
+            c.refreshingHead = old.refreshingHead;
         }
         // A roster reload re-adds every conversation: only a real change is
         // news (N no-op Meta emits cost the sidebar and the shell N passes).
@@ -731,8 +733,18 @@ static bool eraseByTs(std::vector<Message> &v, Ts ts) {
     return true;
 }
 
-// Enforce one logical copy of a reply: a broadcast belongs to the channel
-// timeline, an ordinary reply to its thread. Removing a stale copy does not
+// A broadcast fetched with its thread can predate the entire channel page.
+// Keep it with the thread until history reaches it; putting an isolated row
+// at the front of the channel would skip everything between the two.
+static Ts messageThread(const Conversation &c, const Message &m, bool allowDetachedBroadcast) {
+    if (!m.isReply())
+        return 0;
+    if (!m.isBroadcast())
+        return m.threadTs;
+    return allowDetachedBroadcast && c.canPageTo(m.ts) ? m.threadTs : 0;
+}
+
+// Enforce one logical copy of a reply. Removing a stale copy does not
 // touch reply counts or unread state, because the same logical message stays.
 struct RemovedCopies {
     bool channel = false, thread = false;
@@ -795,8 +807,8 @@ std::vector<const Message *> Store::threadTimeline(ConvRef ref, Ts root) const {
     if (ref >= _convs.size() || !root)
         return out;
     const Conversation &c = _convs[ref];
-    // Broadcast replies live in the channel timeline (conversations.history
-    // lists them there), so they are the canonical copy for a shared ts.
+    // Once channel history reaches a broadcast, its channel row is the
+    // canonical copy. Older broadcasts are still in the thread below.
     for (const Message &m : c.messages)
         if (m.isBroadcast() && m.threadTs == root)
             out.push_back(&m);
@@ -832,7 +844,7 @@ size_t Store::indexOf(ConvRef ref, Ts ts, Ts thread) const {
     return (it != list->end() && it->ts == ts) ? size_t(it - list->begin()) : SIZE_MAX;
 }
 
-void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) {
+void Store::addPage(ConvRef ref, std::vector<Message> page, PageSource source) {
     if (ref >= _convs.size() || page.empty())
         return;
     // A page after restart may confirm a previously unacknowledged local
@@ -864,7 +876,7 @@ void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) 
     for (Message &m : page) {
         if (const Message *old = findMessage(ref, m.ts)) {
             m.saved = old->saved;
-            if (threadReplies)
+            if (source == PageSource::ThreadReplies)
                 continue;
             if (m.isBroadcast())
                 m.mergeBroadcastReference(*old);
@@ -873,16 +885,14 @@ void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) 
         }
     }
     // A page is not necessarily one list: conversations.history returns
-    // top-level messages and broadcast thread replies together. Broadcasts
-    // stay in the channel timeline, where Slack lists them; ordinary replies
-    // belong to their thread.
+    // top-level messages and broadcast thread replies together.
     struct Group {
         Ts                   thread = 0;
         std::vector<Message> messages;
     };
     std::vector<Group> groups;
     for (Message &m : page) {
-        const Ts thread = !m.isReply() || m.isBroadcast() ? 0 : m.threadTs;
+        const Ts thread = messageThread(c, m, source != PageSource::History);
         auto     it     = std::find_if(groups.begin(), groups.end(), [thread](const Group &g) {
             return g.thread == thread;
         });
@@ -1356,6 +1366,25 @@ void Store::setThreadRoot(ConvRef ref, Message root) {
     emit({ChangeKind::Update, ref, t->root, t->root});
 }
 
+void Store::detachThreadMessage(ConvRef ref, Ts ts) {
+    const size_t i = indexOf(ref, ts);
+    if (!ts || i == SIZE_MAX)
+        return;
+    Conversation &c = _convs[ref];
+    Message      &m = c.messages[i];
+    if (m.isBroadcast()) {
+        auto &replies = *listFor(c, m.threadTs, true);
+        replies.insert(lowerByTs(replies, ts), std::move(m));
+    } else {
+        listFor(c, ts, true);
+        findThread(c, ts)->detachedRoot = std::make_unique<Message>(std::move(m));
+    }
+    c.messages.erase(c.messages.begin() + ptrdiff_t(i));
+    recountUnread(c);
+    emit({ChangeKind::Remove, ref, 0, ts});
+    emit({ChangeKind::Meta, ref});
+}
+
 bool Store::updateMessage(ConvRef ref, Ts ts, prim::FnRef<void(Message &)> fn) {
     if (ref >= _convs.size())
         return false;
@@ -1367,11 +1396,11 @@ bool Store::updateMessage(ConvRef ref, Ts ts, prim::FnRef<void(Message &)> fn) {
     const MessageLocation oldLoc    = locateMessage(c, ts);
     fn(*m);
     const bool broadcast = m->isBroadcast();
-    const Ts   thread    = m->isReply() && !broadcast ? m->threadTs : 0;
+    const Ts   thread    = messageThread(c, *m, oldLoc.thread != 0);
     if (oldLoc.thread == thread) {
         const RemovedCopies removed = removeOtherCopies(c, ts, thread);
         emit({ChangeKind::Update, ref, thread, ts});
-        if (broadcast)
+        if (broadcast && !thread)
             emit({ChangeKind::Update, ref, m->threadTs, ts});
         if (removed.channel) {
             recountUnread(c);
@@ -1447,7 +1476,7 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
     if (!m)
         return false;
     Conversation &c = _convs[ref];
-    if (m->isBroadcast()) {
+    if (m->isBroadcast() && indexOf(ref, ts) != SIZE_MAX) {
         const Ts replyThread = m->threadTs;
         bool     removed     = eraseByTs(c.messages, ts);
         for (Thread &t : c.threads)

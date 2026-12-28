@@ -98,6 +98,7 @@ bool Shell::mobileBack() {
     if (threadOpen())
         closeThread();
     else {
+        cancelMessageJump();
         leavePages();
         showPane(true);
     }

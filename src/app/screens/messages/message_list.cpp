@@ -707,7 +707,18 @@ public:
 class MessageList::RowList final : public ui::VirtualList {
 public:
     RowList(Adapter *a, MessageList &owner) : VirtualList(a), _owner(owner) {}
-    bool onEvent(ui::Event &e) override { return _owner.selectKey(e) || VirtualList::onEvent(e); }
+    bool onEvent(ui::Event &e) override {
+        // Navigating the cached rows supersedes a link. Moving focus to
+        // Retry or pressing a modifier leaves the destination intact.
+        using K = plat::Key;
+        const bool navigate = e.type == ui::EventType::KeyDown &&
+                              (e.key == K::Up || e.key == K::Down || e.key == K::PageUp ||
+                               e.key == K::PageDown || e.key == K::Home || e.key == K::End);
+        if ((_owner._refreshJump || _owner._unreadJump) && !_owner._items.empty() &&
+            (e.type == ui::EventType::Scroll || e.type == ui::EventType::PointerDown || navigate))
+            _owner.cancelJump();
+        return _owner.selectKey(e) || VirtualList::onEvent(e);
+    }
     void layout() override {
         VirtualList::layout();
         if (_owner._keyed)
@@ -1087,7 +1098,6 @@ void MessageList::clear() {
     _threadFailed        = false;
     _threadRefreshFailed = false;
     _historyFailed       = false;
-    _unreadJump          = false;
     _inlineThreads.clear();
     _inlineFailed.clear();
     _inlineLoaded.clear();
@@ -1138,7 +1148,6 @@ void MessageList::showConversation(ConvRef conv) {
     _openAnchor        = {};
     _openLastRead      = 0;
     _unreadCursor      = _openPending ? _ctx.store().conversation(conv).lastRead : 0;
-    _unreadJump        = false;
     if (_openPending) {
         const std::string &id = _ctx.store().conversation(conv).id;
         const std::string &ws = _ctx.store().workspaceId;
@@ -1184,7 +1193,6 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _ctx.store().setVisibleRange(conv, 0, root);
     cancelJump();
     _jumpTs = jumpTarget;
-    _unreadJump = false;
     const bool haveThread =
         conv != model::kNoConv && _ctx.store().replies(conv, root) != nullptr &&
         _ctx.store().findMessage(conv, root) != nullptr;
@@ -1213,13 +1221,12 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
                 const bool wasLoading = _loadingThread;
                 if (!ok) {
                     const bool cancelled = err == "cancelled";
-                    if (!cancelled) {
-                        cancelJump();
-                        if (_ctx.backend.onError)
-                            _ctx.backend.onError(
-                                i18n::arg(tr("Couldn't load messages: %1"), err)
-                            );
-                    }
+                    // Suspend an unresolved link. An unrelated Store update
+                    // must not resume it before the user chooses Retry.
+                    if (_jumpTs && itemIndex(_jumpTs) < 0 && (wasLoading || !cancelled))
+                        _refreshJump = std::exchange(_jumpTs, 0);
+                    if (!cancelled && _ctx.backend.onError)
+                        _ctx.backend.onError(i18n::arg(tr("Couldn't load messages: %1"), err));
                     if (wasLoading) {
                         // Nothing was readable yet: show Error and Retry.
                         // A cancelled load is retryable too, but no banner.
@@ -1246,10 +1253,13 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
                     rebuild(false);
                     resetRows();
                 }
-                // A completed refresh is authoritative: if it did not bring
-                // the requested reply, the jump is over (onMissing runs).
-                if (ok)
+                // The refreshed timeline can replace the middle of the list
+                // (including the cached target). Resolve its timestamp again.
+                if (ok) {
+                    if (_refreshJump)
+                        _jumpTs = std::exchange(_refreshJump, 0);
                     finishJumpPage();
+                }
                 updateState();
                 scheduleEdgeCheck();
             }
@@ -1424,11 +1434,17 @@ void MessageList::retry() {
     if (_root != 0) {
         if ((!_threadFailed && !_threadRefreshFailed) || _conv == model::kNoConv)
             return;
+        const Ts target  = _refreshJump ? _refreshJump : _jumpTs;
+        auto     missing = std::move(_jumpMissing);
         showThread(_conv, _root);
+        if (target)
+            jumpTo(target, std::move(missing));
         return;
     }
     if (_historyFailed && _conv != model::kNoConv) {
         _historyFailed = false;
+        if (_refreshJump)
+            jumpTo(_refreshJump, std::move(_jumpMissing), _jumpPages);
         updateState();
         scheduleEdgeCheck();
     }
@@ -1513,6 +1529,15 @@ void MessageList::onChange(const model::Change &ch) {
         updateTyping();
         return;
     case CK::Meta:
+        // Recheck the channel timestamp against the final page boundary.
+        // A disjoint head may have evicted even a previously visible row.
+        if (!_root && ch.conv == _conv && (_refreshJump || _unreadJump) &&
+            !_ctx.store().conversation(_conv).refreshingHead) {
+            if (_unreadJump)
+                scheduleEdgeCheck();
+            else if (!_historyFailed)
+                jumpTo(_refreshJump, std::move(_jumpMissing), _jumpPages);
+        }
         // A thread hidden or shown (an app-local mark: muted threads and
         // reminders move the revision too, and leave the items as they are).
         if (_root == 0 && ch.conv == _conv && _ctx.store().localRevision() != _seenLocalRev)
@@ -1567,7 +1592,7 @@ void MessageList::onChange(const model::Change &ch) {
     // dispatch, avoiding a transient sidebar unread until the edge timer.
     // Other arrivals wait for the post-layout visibility check.
     const bool readOnArrival = _root == 0 && ch.kind == CK::Append && ch.live && visible() &&
-                               _reading && !_openPending && !_jumpTs &&
+                               _reading && !_openPending && !_jumpTs && !_refreshJump &&
                                !_ctx.unreadHeld(_conv, 0) &&
                                (_list->pinned() || _list->atEnd());
     if (ch.kind == CK::Reset) {
@@ -1926,20 +1951,30 @@ void MessageList::checkEdges() {
         // A reply that lands in the background stays unread; regaining
         // focus schedules this check again and reads it then.
         const auto timeline = _ctx.store().threadTimeline(_conv, _root);
-        if (visible() && _reading && !_loadingThread && !timeline.empty() && !_items.empty() &&
-            _list->lastVisible() >= int(_items.size()) - 1 && !timeline.back()->pending &&
-            timeline.back()->ts != _markedTs && !_ctx.unreadHeld(_conv, _root)) {
+        if (visible() && _reading && !_loadingThread && !_jumpTs && !timeline.empty() &&
+            !_items.empty() && _list->lastVisible() >= int(_items.size()) - 1 &&
+            !timeline.back()->pending && timeline.back()->ts != _markedTs &&
+            !_ctx.unreadHeld(_conv, _root)) {
             _markedTs = timeline.back()->ts;
             _ctx.backend().markThreadRead(_conv, _root, _markedTs);
         }
         return;
     }
+    if (_refreshJump) {
+        // A poll or live arrival can replace the empty error screen, taking
+        // Retry with it. Resume once, using the rows we now have.
+        if (_historyFailed && !_items.empty())
+            retry();
+        return;
+    }
+    const model::Conversation &c = _ctx.store().conversation(_conv);
+    if (_unreadJump && c.refreshingHead)
+        return; // page towards the unread cursor from the refreshed boundary
     // Don't mark the temporary bottom as read while waiting for an explicit target.
     if (_openPending && applyOpenTarget()) {
         scheduleEdgeCheck(); // once the list is where it landed
         return;
     }
-    const model::Conversation &c = _ctx.store().conversation(_conv);
     // Marked unread here: it stays so, new messages and all, until opened
     // again.
     if (visible() && _reading && !_jumpTs && !_openPending && !c.messages.empty() &&
@@ -1982,11 +2017,17 @@ void MessageList::checkEdges() {
                         _ctx.backend.onError(i18n::arg(tr("Couldn't load messages: %1"), err));
                 }
                 const model::Conversation &loaded = _ctx.store().conversation(conv);
-                const bool                 noProgress =
-                    before != 0 && !loaded.messages.empty() && loaded.messages.front().ts >= before;
+                const bool noProgress =
+                    loaded.messages.empty() || (before && loaded.messages.front().ts >= before);
+                // The viewport can also request pages on its own. Stop it
+                // from reissuing a stationary boundary after the jump ends.
+                if (ok && noProgress && loaded.hasMoreBefore)
+                    _historyFailed = true;
                 if (!applyJump() && _jumpTs) {
-                    const bool failed = !ok || loaded.messages.empty() || noProgress;
-                    finishJumpPage(!failed); // one page consumed; continue if allowed
+                    if (_historyFailed && loaded.messages.empty())
+                        _refreshJump = std::exchange(_jumpTs, 0); // Retry on the empty screen
+                    else
+                        finishJumpPage(ok && !noProgress);
                 }
                 if (!ok || noProgress)
                     _unreadJump = false; // failure or a cursor that did not move
@@ -3229,7 +3270,9 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
     _jumpTs      = ts;
     _jumpMissing = std::move(onMissing);
     _jumpPages   = pages > 0 ? pages : INT_MAX;
-    if (applyJump() || _conv == model::kNoConv || itemIndex(ts) >= 0)
+    if (!threadMode() && _conv != model::kNoConv && _ctx.store().conversation(_conv).refreshingHead)
+        _refreshJump = ts;
+    if (applyJump() || _refreshJump || _conv == model::kNoConv || itemIndex(ts) >= 0)
         return;
     // Thread loads are owned by showThread. A jump registered while its
     // refresh is pending is applied by that request's completion callback.
@@ -3242,7 +3285,7 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
     // Only an older page can still bring it in: the target is kept across each
     // contiguous page, and onMissing runs once the walk completes, fails or makes
     // no progress.
-    if (c.hasMoreBefore && (c.messages.empty() || ts < c.messages.front().ts)) {
+    if (c.canPageTo(ts)) {
         _historyFailed = false; // an explicit jump retries a failed history page
         scheduleEdgeCheck();
     } else
@@ -3251,10 +3294,13 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
 
 void MessageList::cancelJump() {
     _jumpTs      = 0;
+    _refreshJump = 0;
+    _unreadJump  = false;
     _jumpMissing = {};
     // A message timestamp is conversation-scoped: its highlight cannot
     // outlive the jump or leak into another conversation.
     if (_flashTs) {
+        _list->interruptAnimation();
         const int i = itemIndex(_flashTs);
         _flashTs    = 0;
         if (ui::View *v = i >= 0 ? _list->viewFor(i) : nullptr)
@@ -3271,13 +3317,14 @@ void MessageList::finishJumpPage(bool canContinue) {
     // asks for it while the target is missing).
     if (canContinue && !threadMode() && _conv != model::kNoConv && --_jumpPages > 0) {
         const model::Conversation &c = _ctx.store().conversation(_conv);
-        if (c.hasMoreBefore && !c.messages.empty() && _jumpTs < c.messages.front().ts) {
+        if (!c.messages.empty() && c.canPageTo(_jumpTs)) {
             scheduleEdgeCheck();
             return;
         }
     }
-    _jumpTs = 0;
-    if (auto missing = std::exchange(_jumpMissing, {}))
+    auto missing = std::move(_jumpMissing);
+    cancelJump();
+    if (missing)
         missing();
 }
 
@@ -3286,7 +3333,10 @@ bool MessageList::applyJump() {
         return false;
     _openPending = false;
     const Ts ts  = _jumpTs;
-    cancelJump();
+    if (_threadLoadPending || _refreshJump)
+        _refreshJump = std::exchange(_jumpTs, 0);
+    else
+        cancelJump();
     scrollToMessage(ts);
     return true;
 }
@@ -3606,8 +3656,8 @@ void MessageList::saveAnchor() {
 }
 
 bool MessageList::applyOpenTarget() {
-    if (!_openPending || _jumpTs || _root != 0 || _conv == model::kNoConv || _items.empty() ||
-        _list->height() <= 0)
+    if (!_openPending || _jumpTs || _refreshJump || _root != 0 || _conv == model::kNoConv ||
+        _items.empty() || _list->height() <= 0)
         return false;
     _openPending = false;
     if (!_openAnchor.conv.empty()) {

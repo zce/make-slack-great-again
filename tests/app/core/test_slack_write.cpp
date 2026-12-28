@@ -440,6 +440,34 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     CHECK(e.store.findMessage(e.general, e.old)->latestReply == replyTs);
 }
 
+TEST("permalinks: a refused delete keeps an old broadcast outside channel history") {
+    if (!haveServer())
+        return;
+    Env      e;
+    const Ts root = e.old - 100, reply = e.old - 50;
+    model::Message parent;
+    parent.ts          = root;
+    parent.replyCount  = 1;
+    parent.latestReply = reply;
+    e.store.setThreadRoot(e.general, std::move(parent));
+    model::Message m;
+    m.ts               = reply;
+    m.threadTs         = root;
+    m.user             = e.me;
+    m.extras().subtype = "thread_broadcast";
+    std::vector<model::Message> page;
+    page.push_back(std::move(m));
+    e.store.addPage(e.general, std::move(page), model::Store::PageSource::ThreadReplies);
+    REQUIRE(e.store.indexOf(e.general, reply, root) != SIZE_MAX);
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, reply);
+    CHECK(!e.store.findMessage(e.general, reply));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, reply) != nullptr; }));
+    CHECK(e.store.findMessage(e.general, reply)->isBroadcast());
+    CHECK(e.store.indexOf(e.general, reply, root) != SIZE_MAX);
+    CHECK(e.store.conversation(e.general).messages.front().ts == e.old);
+}
+
 TEST("slack write: a refused delete restores server-known root reply state") {
     if (!haveServer())
         return;

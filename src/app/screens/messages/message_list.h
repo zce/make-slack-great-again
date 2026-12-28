@@ -128,10 +128,9 @@ public:
     // Scroll so the message is visible (search hits, permalinks); `flash`
     // briefly highlights it.
     void scrollToMessage(Ts ts, bool animated = true, bool flash = true);
-    // A search result: scrollToMessage, or — while the
-    // conversation's first page is still loading — once it is in. A target
-    // that page doesn't have is dropped; so is one the loaded list lacks.
-    // If an adjacent history page or the thread refresh lacks it, call onMissing.
+    // Reveal an exact message, waiting for layout, contiguous older pages
+    // or the open thread's refresh. Call onMissing if the search ends
+    // without the target. A failed thread load can be retried explicitly.
     // `pages`: how many older history pages it may load looking for ts
     // (one at a time, each a request), before onMissing. 0: no limit
     // (MSGA's contiguous permalink paging).
@@ -431,6 +430,9 @@ private:
     std::shared_ptr<char>      _alive; // guards timers and backend callbacks
     ConvRef                    _conv = model::kNoConv;
     Ts                         _root = 0, _markedTs = 0, _flashTs = 0, _jumpTs = 0;
+    // A channel head or thread refresh can replace the cached placement.
+    // Keep the target until the refresh finishes, or for an explicit retry.
+    Ts                         _refreshJump = 0;
     prim::Fn<void()>           _jumpMissing;
     uint32_t                   _observer  = 0;
     uint64_t                   _historyLoadGeneration = 0, _threadLoadGeneration = 0;

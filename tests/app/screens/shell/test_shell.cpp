@@ -8104,6 +8104,124 @@ TEST("message jumps: a late permalink lookup cannot redirect a later conversatio
     CHECK(!w.sh->threadOpen());
 }
 
+TEST("permalinks: a newer link waiting for a workspace supersedes an in-flight lookup") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      ts   = w.a.conversation(conv).latest + 1000000;
+    model::Backend::MessageDone pending;
+    w.fa.onLookupMessage = [&](ConvRef, Ts, model::Backend::MessageDone done) {
+        pending = std::move(done);
+    };
+    w.sh->jumpToMessage(conv, ts, 0);
+    REQUIRE(pending);
+    w.sh->setWorkspaceLive(kKeyB, false);
+    const ConvRef dest = w.b.findConversation("C0ENG");
+    const Ts      next = w.b.conversation(dest).messages.front().ts;
+    REQUIRE(w.sh->openLink("slack://channel?team=T0SECOND&id=C0ENG&message=" + model::formatTs(next)));
+    Message old;
+    old.ts       = ts;
+    old.threadTs = w.a.conversation(conv).messages.back().ts;
+    pending(true, std::move(old));
+    CHECK_FALSE(w.sh->threadOpen());
+    w.sh->setWorkspaceLive(kKeyB, true);
+    REQUIRE(&w.ctx.store() == &w.b);
+    CHECK(w.sh->current() == dest);
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    REQUIRE(until([&] { return showsJump(list, next); }));
+}
+
+TEST("permalinks: an explicit tab change cancels a pending workspace link") {
+    TwoWorkspaces w;
+    w.sh->setWorkspaceLive(kKeyB, false);
+    REQUIRE(w.sh->openLink("msga://channel?team=T0SECOND&id=C0ENG&message=1797900000.654321"));
+    w.sh->showTab(shell::ConvTabs::kFiles);
+    w.sh->setWorkspaceLive(kKeyB, true);
+    CHECK(&w.ctx.store() == &w.a);
+    CHECK(w.switched.empty());
+}
+
+TEST("permalinks: after sign-in the refreshed host routes each spelling to the same reply") {
+    TwoWorkspaces w;
+    w.b.workspaceUrl = "https://old-name.slack.com/";
+    w.sh->setWorkspaceLive(kKeyB, false);
+    const ConvRef conv = w.b.findConversation("C0DESIGN");
+    const Ts root = 1797400000123456, target = 1797900000654321;
+    Message parent;
+    parent.ts   = root;
+    parent.user = w.b.me;
+    parent.text = "Parent";
+    w.b.setThreadRoot(conv, std::move(parent));
+    Message reply;
+    reply.ts       = target;
+    reply.threadTs = root;
+    reply.user     = w.b.me;
+    reply.text     = "Linked reply";
+    w.b.addMessage(conv, std::move(reply));
+    const char *urls[] = {
+        "https://fixture-2.slack.com/archives/C0DESIGN/p1797900000654321?thread_ts=1797400000.123456",
+        "msga://fixture-2.slack.com/archives/C0DESIGN/p1797900000654321?cid=C0DESIGN&thread_ts=1797400000.123456",
+        "slack://channel?team=T0SECOND&id=C0DESIGN&message=1797900000.654321&thread_ts=1797400000.123456",
+        "msga://channel?team=T0SECOND&id=C0DESIGN&message=1797900000.654321&thread_ts=1797400000.123456",
+        "https://app.slack.com/client/T0SECOND/C0DESIGN/p1797900000654321?thread_ts=1797400000.123456"
+    };
+    auto &list = static_cast<screens::ThreadPanel *>(w.sh->threadPanel())->list();
+    for (size_t i = 0; i < std::size(urls); ++i) {
+        REQUIRE(w.sh->openLink(urls[i]));
+        if (i == 0) {
+            CHECK(&w.ctx.store() == &w.a);
+            w.b.workspaceUrl = "https://fixture-2.slack.com/";
+            w.sh->setWorkspaceLive(kKeyB, true);
+        }
+        REQUIRE(&w.ctx.store() == &w.b);
+        CHECK(w.sh->current() == conv);
+        REQUIRE(w.sh->threadOpen());
+        CHECK(list.threadRoot() == root);
+        REQUIRE(until([&] { return showsJump(list, target); }));
+        w.sh->closeThread();
+        CHECK_FALSE(list.flashing(target));
+    }
+}
+
+TEST("permalinks: an ambiguous workspace alias cannot reopen itself via the launcher") {
+    TwoWorkspaces w;
+    std::string   browser;
+    w.ctx.openUrl = [&](const std::string &url) { browser = url; };
+    w.sh->setWorkspaceLive(kKeyB, false);
+    REQUIRE(w.sh->openLink("msga://app.slack.com/archives/C0DESIGN/p1797900000654321"
+                           "?thread_ts=1797400000.123456"));
+    CHECK_FALSE(w.sh->threadOpen());
+    w.sh->setWorkspaceLive(kKeyB, true);
+    CHECK_FALSE(w.sh->threadOpen());
+    CHECK(w.switched.empty());
+    CHECK(browser.empty());
+    CHECK(w.sh->pendingSlackLink().empty());
+}
+
+TEST("permalinks: a known reply without thread_ts skips unrelated channel pages") {
+    TwoWorkspaces w;
+    w.a.workspaceUrl = "https://lumen.slack.com/";
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      ts   = w.a.conversation(conv).messages.front().ts - 1000000;
+    const Ts      root = ts - 1000000;
+    Message parent;
+    parent.ts   = root;
+    parent.user = w.a.me;
+    parent.text = "Parent outside channel history";
+    w.a.setThreadRoot(conv, std::move(parent));
+    Message reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = w.a.me;
+    reply.text     = "Cached thread-only reply";
+    w.a.addMessage(conv, std::move(reply));
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    REQUIRE(w.sh->openLink(w.a.permalink(conv, ts)));
+    REQUIRE(w.sh->threadOpen());
+    auto &list = static_cast<screens::ThreadPanel *>(w.sh->threadPanel())->list();
+    CHECK(list.threadRoot() == root);
+    REQUIRE(until([&] { return showsJump(list, ts); }));
+}
+
 TEST("message jumps: an old result keeps paging the channel without a prompt") {
     TwoWorkspaces w;
     const ConvRef conv = w.a.findConversation("D0MIRA");

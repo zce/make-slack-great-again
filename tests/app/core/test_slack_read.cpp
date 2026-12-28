@@ -518,6 +518,73 @@ TEST("slack read: a deep-linked old parent loads without changing channel pagina
     CHECK_STR(Log().get("conversations.replies")["form"]["ts"].str(), "1792674458.384049");
 }
 
+TEST("permalinks: an older successful thread request cannot erase a newer target") {
+    if (!haveServer())
+        return;
+    Env             e(nullptr);
+    const ConvRef   c      = e.addChannel("C1");
+    const Ts        root   = model::parseTs("1797400000.123456");
+    const Ts        target = model::parseTs("1797900000.654321");
+    fakeslack::Hold earlier("earlier");
+    script("conversations.replies", R"([
+        {"ok":true,"__hold":"earlier","messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":1},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"Old"}]},
+        {"ok":true,"messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":2},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"Edited"},
+            {"ts":"1797900000.654321","user":"UMIRA","text":"Target"}]}
+    ])");
+    bool first = false, second = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { first = ok; });
+    REQUIRE(pumpUntil([&] { return Log().count("conversations.replies") == 1; }));
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { second = ok; });
+    REQUIRE(pumpUntil([&] { return second; }));
+    REQUIRE(e.store.findMessage(c, target));
+    earlier.releaseNow();
+    REQUIRE(pumpUntil([&] { return first; }));
+    CHECK(e.store.findMessage(c, target));
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    CHECK_STR(e.store.findMessage(c, target - 1)->text, "Edited");
+}
+
+TEST("permalinks: time-paged replies continue past has_more without a cursor") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c      = e.addChannel("C1");
+    const Ts      root   = model::parseTs("1797400000.123456");
+    const Ts      target = model::parseTs("1797900000.654321");
+    script("conversations.replies", R"([
+        {"ok":true,"has_more":true,"messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":2},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"First"}]},
+        {"ok":true,"has_more":false,"messages":[
+            {"ts":"1797900000.654321","user":"UMIRA","text":"Target"}]}
+    ])");
+    bool done = false, ok = false;
+    const auto load = [&] {
+        done = false;
+        e.be->loadThread(c, root, [&](bool success, const std::string &) {
+            done = true;
+            ok   = success;
+        });
+        return pumpUntil([&] { return done; });
+    };
+    REQUIRE(load() && ok);
+    REQUIRE(e.store.findMessage(c, target));
+    CHECK_STR(Log().get("conversations.replies", 1)["form"]["oldest"].str(), "1797900000.654320");
+
+    // A server ignoring the boundary must not cause a loop or reconcile a
+    // partial answer as a deletion of the cached target.
+    set(R"({"conversations.replies":{"ok":true,"has_more":true,"messages":[
+        {"ts":"1797900000.654320","user":"UMIRA","text":"First"}]}})");
+    REQUIRE(load());
+    CHECK_FALSE(ok);
+    CHECK(Log().count("conversations.replies") == 4);
+    CHECK(e.store.findMessage(c, target));
+}
+
 // The thread download relies on it: one failed page fails the whole load
 // (no partial thread reported as complete), and a looping cursor ends.
 TEST("slack read: a failed replies page fails the thread load; a looping cursor stops") {
@@ -685,10 +752,26 @@ TEST("slack read: back in a chat, an unchanged head page still speaks for what c
 TEST("slack read: an open thread that hasn't caught up is re-read on each poll") {
     if (!haveServer())
         return;
-    Env e;
+    Env e(kWorkspace, /*session=*/false);
     REQUIRE(e.connect());
     const ConvRef c    = e.conv("C1");
     const Ts      root = model::parseTs("1700000200.000200");
+    set(R"({"conversations.history?channel=C1":{"ok":true,"messages":[
+              {"ts":"1700000200.000200","user":"UMIRA","text":"root","reply_count":1,
+               "latest_reply":"1700000300.000000"}]},
+            "conversations.replies":{"ok":true,"messages":[
+              {"ts":"1700000200.000200","user":"UMIRA","text":"root","reply_count":1,
+               "latest_reply":"1700000300.000000"},
+              {"ts":"1700000300.000000","user":"UJONAS","text":"one"}]}})");
+    REQUIRE(e.history(c, 0));
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.thread == root)
+            ++arrivals;
+    });
     // The root on the head page says two replies; the replies read gives one
     // (Slack's replies index lagging): the head page never changes.
     set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
@@ -701,14 +784,12 @@ TEST("slack read: an open thread that hasn't caught up is re-read on each poll")
                "latest_reply": "1700000400.000000"},
               {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
                "user": "UJONAS", "text": "one"}]}})");
-    REQUIRE(e.history(c, 0));
-    bool loaded = false;
-    e.be->loadThread(c, root, [&](bool, const std::string &) { loaded = true; });
-    REQUIRE(pumpUntil([&] { return loaded; }));
     e.be->setActiveConversation(c, root);
     const int reads0 = Log().count("conversations.replies", "limit", "50");
-    fakeslack::pumpFor(1000);
-    CHECK(Log().count("conversations.replies", "limit", "50") >= reads0 + 3);
+    REQUIRE(pumpUntil([&] {
+        return Log().count("conversations.replies", "limit", "50") >= reads0 + 3;
+    }, 5000));
+    CHECK(arrivals == 0);
     // The index catches up: the reply comes, and the re-reading stops.
     set(R"({"conversations.replies": {"ok": true, "messages": [
               {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
@@ -717,12 +798,15 @@ TEST("slack read: an open thread that hasn't caught up is re-read on each poll")
               {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
                "user": "UJONAS", "text": "one"},
               {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
-               "user": "UMIRA", "text": "two"}]}})");
+               "user": "UMIRA", "text": "two <@UME>"}]}})");
     REQUIRE(pumpUntil([&] { return e.store.replies(c, root)->size() == 2; }, 3000));
     fakeslack::pumpFor(300);
     const int reads1 = Log().count("conversations.replies", "limit", "50");
     fakeslack::pumpFor(1000);
     CHECK(Log().count("conversations.replies", "limit", "50") <= reads1 + 1);
+    CHECK(arrivals == 1);
+    CHECK(e.store.conversation(c).mentions == 1);
+    e.store.unobserve(obs);
 }
 
 TEST("slack read: an unchanged head page isn't mapped again") {
@@ -1408,20 +1492,26 @@ TEST("slack read: an open thread whose root left the head page asks for its root
     Log l;
     CHECK(l.count("conversations.replies", "limit", "1") >= 5);
     CHECK(l.count("conversations.replies", "limit", "50") == full0);
-    // A reply lands: latest_reply moves, one full read delivers it.
+    // The thread catches up. Its older broadcast still precedes the entire
+    // channel page, even though the previous thread snapshot lacked it.
     set(R"({"conversations.replies?limit=1": {"ok": true, "has_more": true, "messages": [
               {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
-               "user": "UMIRA", "text": "root", "reply_count": 2,
+               "user": "UMIRA", "text": "root", "reply_count": 3,
                "latest_reply": "1700000400.000000"}]},
             "conversations.replies": {"ok": true, "messages": [
               {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
-               "user": "UMIRA", "text": "root", "reply_count": 2,
+               "user": "UMIRA", "text": "root", "reply_count": 3,
                "latest_reply": "1700000400.000000"},
               {"type": "message", "ts": "1700000300.000000", "thread_ts": "1700000200.000200",
                "user": "UJONAS", "text": "one"},
+              {"type": "message", "ts": "1700000350.000000", "thread_ts": "1700000200.000200",
+               "user": "UMIRA", "subtype": "thread_broadcast", "text": "shared"},
               {"type": "message", "ts": "1700000400.000000", "thread_ts": "1700000200.000200",
                "user": "UMIRA", "text": "two"}]}})");
-    REQUIRE(pumpUntil([&] { return e.store.replies(c, root)->size() == 2; }, 3000));
+    REQUIRE(pumpUntil([&] { return e.store.threadTimeline(c, root).size() == 3; }, 3000));
+    CHECK(e.store.threadTimeline(c, root)[1]->isBroadcast());
+    REQUIRE(!e.store.conversation(c).messages.empty());
+    CHECK(e.store.conversation(c).messages.front().ts == model::parseTs("1700009000.000000"));
     CHECK_STR(e.store.replies(c, root)->back().text, "two");
     fakeslack::pumpFor(500);
     CHECK(Log().count("conversations.replies", "limit", "50") <= full0 + 2);
@@ -2386,6 +2476,44 @@ TEST("slack read: an open loaded thread's live refresh does not double its reply
     CHECK(e.store.conversation(c).unread == 1);
     CHECK(e.store.conversation(c).mentions == 1);
     CHECK(e.store.findMessage(c, first) != nullptr);
+    e.store.unobserve(obs);
+}
+
+TEST("permalinks: a cached broadcast does not turn later thread history into new mentions") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, /*session=*/false);
+    const Ts root = model::parseTs("1700000200.000200");
+    const Ts tip  = model::parseTs("1700000300.000300");
+    set(R"({
+      "conversations.history?channel=C1":{"ok":true,"messages":[
+        {"ts":"1700000250.000250","thread_ts":"1700000200.000200","user":"UMIRA",
+         "subtype":"thread_broadcast","text":"Shared"},
+        {"ts":"1700000200.000200","user":"UMIRA","text":"Parent","reply_count":2,
+         "latest_reply":"1700000300.000300"}]},
+      "conversations.replies":{"ok":true,"has_more":true,"messages":[
+        {"ts":"1700000200.000200","user":"UMIRA","text":"Parent","reply_count":2,
+         "latest_reply":"1700000300.000300"},
+        {"ts":"1700000250.000250","thread_ts":"1700000200.000200","user":"UMIRA",
+         "subtype":"thread_broadcast","text":"Shared"}]},
+      "conversations.replies?oldest=1700000250.000250":{"ok":true,"messages":[
+        {"ts":"1700000300.000300","user":"UMIRA","text":"Earlier mention <@UME>"}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    REQUIRE(e.store.threadTimeline(c, root).size() == 1);
+    REQUIRE(e.store.findMessage(c, root)->latestReply == tip);
+    const auto mentions = e.store.conversation(c).mentions;
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.thread == root)
+            ++arrivals;
+    });
+    e.be->setActiveConversation(c, root);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, tip) != nullptr; }, 3000));
+    CHECK(arrivals == 0);
+    CHECK(e.store.conversation(c).mentions == mentions);
     e.store.unobserve(obs);
 }
 

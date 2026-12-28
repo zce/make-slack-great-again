@@ -219,6 +219,7 @@ struct SlackBackend::Read {
         prim::Fn<void(const json::Value &)> onPage;
         prim::Fn<void(const std::string &)> onDone;
         int                                 maxPages = 0, pages = 0; // 0: no cap
+        Ts                                  oldestReply = 0;
         Lane                                lane  = Lane::Normal;
         bool                                quiet = false;
     };
@@ -417,6 +418,13 @@ struct SlackBackend::Read {
     // ── History and threads ─────────────────────────────────────────────────
     std::vector<model::Message> mapPage(ConvRef c, const json::Value &arr, bool topLevel);
     void                        loadThreadPages(ConvRef c, Ts root, bool live, Backend::Done done);
+    // Interactive loads and polls can overlap. Only a newer *successful*
+    // snapshot supersedes an earlier one. Forget the key after the last answer.
+    struct ThreadLoads {
+        uint64_t issued = 0, applied = 0;
+        int      pending = 0;
+    };
+    std::unordered_map<std::string, ThreadLoads> threadLoads;
     // A broadcast gone from the channel may have been unbroadcast (its thread
     // reply still exists) or deleted. conversations.replies is the authority;
     // read it before removing the logical message.
@@ -430,6 +438,8 @@ struct SlackBackend::Read {
     // ── Polling (the realtime health check) ─────────────────────────────────
     ConvRef         openConv   = kNoConv;
     Ts              openThread = 0;
+    Ts              openThreadHistory = 0;
+    void            rememberThreadHistory();
     int64_t         lastRoster = 0, lastCounts = 0, lastThreads = 0, lastFg = 0, lastBg = 0;
     int64_t         lastPresence = 0, lastSelf = 0, lastDnd = 0, lastStarred = 0;
     int64_t         lastSaved = 0, lastUsers = 0;
@@ -832,6 +842,8 @@ void SlackBackend::Read::pageFrom(std::shared_ptr<Pager> p, std::string cursor) 
         return;
     }
     std::string form = p->form;
+    if (p->oldestReply)
+        addParam(form, "oldest", model::formatTs(p->oldestReply));
     if (!cursor.empty())
         addParam(form, "cursor", cursor);
     call(
@@ -845,9 +857,23 @@ void SlackBackend::Read::pageFrom(std::shared_ptr<Pager> p, std::string cursor) 
             const json::Value root = doc.root();
             p->onPage(root[p->key]);
             const std::string_view next = root["response_metadata"]["next_cursor"].str();
-            if (next.empty())
-                p->onDone({});
-            else if (p->lane == Lane::Normal && !paced.empty())
+            if (next.empty()) {
+                if (p->method != "conversations.replies" || !root["has_more"].boolean()) {
+                    p->onDone({});
+                    return;
+                }
+                // Time-paged replies arrive oldest first. Never reconcile a
+                // partial result as a complete thread if the boundary stalls.
+                Ts newest = 0;
+                for (const json::Value m : root[p->key])
+                    newest = std::max(newest, model::parseTs(m["ts"].str()));
+                if (newest <= p->oldestReply) {
+                    p->onDone("incomplete_thread");
+                    return;
+                }
+                p->oldestReply = newest;
+            }
+            if (p->lane == Lane::Normal && !paced.empty())
                 // A long listing lets the paced lane in between its pages
                 // (it only moves while no Normal call is outstanding).
                 later(0, [this, p, next = std::string(next)] { pageFrom(p, next); });
@@ -3047,28 +3073,16 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
         std::vector<char>           parentIsMe; // per reply
         // A live refresh's pre-refresh baseline: what was already known
         // before the thread load's own response can update the Store root.
-        Ts                          liveBase     = 0;
-        bool                        liveBaseline = false;
+        Ts                          liveBase = 0;
     };
+    const auto key     = threadKey(c, root);
+    auto      &loads   = threadLoads[key];
+    const auto request = ++loads.issued;
+    ++loads.pending;
     auto acc = std::make_shared<Acc>();
     if (live) {
-        const std::vector<const model::Message *> have = s.threadTimeline(c, root);
-        for (size_t i = have.size(); i-- > 0;)
-            if (!have[i]->pending) {
-                acc->liveBase     = have[i]->ts;
-                acc->liveBaseline = true;
-                break;
-            }
-        if (!acc->liveBaseline)
-            if (const model::Message *rm = s.findMessage(c, root)) {
-                if (rm->latestReply) {
-                    acc->liveBase     = rm->latestReply;
-                    acc->liveBaseline = true;
-                } else if (rm->replyCount == 0) {
-                    acc->liveBase     = rm->ts;
-                    acc->liveBaseline = true;
-                }
-            }
+        rememberThreadHistory();
+        acc->liveBase = std::max(newestHeldReply(c, root), openThreadHistory);
     }
     paginate(
         "conversations.replies",
@@ -3091,7 +3105,19 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                 }
             }
         },
-        [this, c, root, live, acc, done = std::move(done)](const std::string &err) {
+        [this, c, root, live, acc, key, request, done = std::move(done)](const std::string &err) {
+            auto      &loads = threadLoads[key];
+            const bool stale = request < loads.applied;
+            if (!stale && err.empty())
+                loads.applied = request;
+            if (!--loads.pending)
+                threadLoads.erase(key);
+            if (stale) {
+                // The caller can use the newer timeline already in the Store.
+                if (done)
+                    done(true, {});
+                return;
+            }
             if (!err.empty()) {
                 LOG_WARN("slack", "conversations.replies: %s", err.c_str());
                 if (done)
@@ -3125,25 +3151,21 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                 for (Ts ts : gone)
                     s.removeMessage(c, ts);
             }
-            // A refresh of the open thread delivers replies past what we held
-            // before (even when the thread was root-only and held none). An
-            // unloaded thread with existing replies uses the pre-refresh root
-            // tip as its baseline; with no baseline at all the first response
-            // is an authoritative load, never a wave of arrivals.
-            if (live) {
-                Ts   floor    = newest;
-                bool injectOk = floor != 0;
-                if (!injectOk && acc->liveBaseline) {
-                    floor    = acc->liveBase;
-                    injectOk = true;
+            // Also exclude replies loaded while the request was in flight.
+            // With no baseline the first response is history, not arrivals.
+            const Ts floor = std::max(newest, acc->liveBase);
+            if (live && floor)
+                for (size_t i = 0; i < acc->replies.size(); ++i) {
+                    const auto &reply = acc->replies[i];
+                    // A broadcast older than the channel page is history
+                    // even when the thread's last known reply is older still.
+                    if (reply.ts <= floor ||
+                        (reply.isBroadcast() && s.conversation(c).canPageTo(reply.ts)))
+                        continue;
+                    inject(c, reply.clone(), acc->parentIsMe[i]);
                 }
-                if (injectOk)
-                    for (size_t i = 0; i < acc->replies.size(); ++i)
-                        if (acc->replies[i].ts > floor)
-                            inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
-            }
             if (!acc->replies.empty())
-                s.addPage(c, std::move(acc->replies), true);
+                s.addPage(c, std::move(acc->replies), model::Store::PageSource::ThreadReplies);
             // A root in the loaded history gets its thread fields refreshed;
             // an older one is kept beside the replies for the thread view.
             // Applied after the arrivals so its authoritative reply_count is
@@ -3179,6 +3201,16 @@ void SlackBackend::Read::reconcileMissingBroadcasts(ConvRef c, const std::vector
     }
 }
 
+// A cached broadcast may be just one of many replies known at open. Freeze
+// the first available root tip: later polls can announce a new latest_reply
+// several polls before conversations.replies actually returns its body.
+void SlackBackend::Read::rememberThreadHistory() {
+    if (!openThread || openThreadHistory)
+        return;
+    if (const model::Message *root = s.findMessage(openConv, openThread))
+        openThreadHistory = root->latestReply ? root->latestReply : root->replyCount ? 0 : root->ts;
+}
+
 void SlackBackend::setActiveConversation(ConvRef conv, Ts thread) {
     Read &r = *_read;
     if (r.openConv != conv) {
@@ -3186,8 +3218,11 @@ void SlackBackend::setActiveConversation(ConvRef conv, Ts thread) {
         // cooldown resets, so hopping between chats can't starve one).
         r.lastFg = 0;
     }
+    if (r.openConv != conv || r.openThread != thread)
+        r.openThreadHistory = 0;
     r.openConv   = conv;
     r.openThread = thread;
+    r.rememberThreadHistory();
     if (!r.cache || conv == kNoConv || conv >= _store.conversationCount())
         return;
     // Opening a conversation: the cached messages show at once, the network
@@ -3414,12 +3449,15 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
 // goes and paging starts from the head. Only messages that came from the cache are judged (ts at
 // most cachedNewest); anything that arrived live since is left alone.
 void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
+    s.updateConversation(c, [](model::Conversation &x) { x.refreshingHead = true; });
     call(
         "conversations.history",
         net::formEncode({{"channel", b.convId(c)}, {"limit", kHistoryLimit}}),
         [this, c, cachedNewest](const json::Document &doc, const std::string &err) {
-            if (!err.empty() || c >= s.conversationCount())
+            if (!err.empty() || c >= s.conversationCount()) {
+                s.updateConversation(c, [](model::Conversation &x) { x.refreshingHead = false; });
                 return;
+            }
             std::vector<model::Message> page = mapPage(c, doc.root()["messages"], true);
             const bool                  more = doc.root()["has_more"].boolean();
             applyHuddleRoom(c, doc.root()["messages"]);
@@ -3436,13 +3474,19 @@ void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
             for (const model::Message &m : s.conversation(c).messages)
                 overlap = overlap || (!m.pending && m.ts <= cachedNewest && inPage(m.ts));
             const bool      cut = more && !page.empty() && !overlap;
-            std::vector<Ts> gone;
+            std::vector<Ts> detach, gone;
             for (const model::Message &m : s.conversation(c).messages) {
-                if (m.pending || m.ts > cachedNewest || inPage(m.ts))
+                if (m.pending || inPage(m.ts))
                     continue;
-                if (m.ts >= lo || !more || cut)
+                // An earlier thread response may have brought a broadcast
+                // newer than the cache but still behind the new page.
+                if (cut && m.ts < lo && (m.isBroadcast() || (c == openConv && m.ts == openThread)))
+                    detach.push_back(m.ts);
+                else if (m.ts <= cachedNewest && (m.ts >= lo || !more || cut))
                     gone.push_back(m.ts);
             }
+            for (Ts ts : detach)
+                s.detachThreadMessage(c, ts);
             if (!gone.empty())
                 reconcileMissingBroadcasts(c, gone);
             resolveAuthors(page);
@@ -3451,8 +3495,11 @@ void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
                 base     = std::max(base, page.back().ts);
             }
             s.addPage(c, std::move(page));
-            if ((cut || !more) && s.conversation(c).hasMoreBefore != more)
-                s.updateConversation(c, [more](model::Conversation &x) { x.hasMoreBefore = more; });
+            s.updateConversation(c, [cut, more](model::Conversation &x) {
+                if (cut || !more)
+                    x.hasMoreBefore = more;
+                x.refreshingHead = false;
+            });
         }
     );
 }
@@ -4649,7 +4696,7 @@ void SlackBackend::Read::cacheThreadSnapshot(const FollowedThread &thread) {
     }
     // addPage routes replies by threadTs; it does not advance channel latest,
     // recount channel unreads, or announce these snapshots as live arrivals.
-    s.addPage(thread.conv, std::move(replies));
+    s.addPage(thread.conv, std::move(replies), model::Store::PageSource::ThreadSnapshot);
 }
 
 // One page of the
@@ -4896,11 +4943,11 @@ void SlackBackend::loadMessage(ConvRef conv, Ts ts, MessageDone done) {
 bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe, bool countUnread) {
     if (c >= s.conversationCount())
         return false;
-    if (s.findMessage(c, m.ts)) {
+    if (const model::Message *known = s.findMessage(c, m.ts)) {
         // A loaded ordinary thread reply may later be broadcast. Let that
-        // event move it into the channel; anything else is already seen.
-        const bool needsChannelRow = m.isBroadcast() && s.indexOf(c, m.ts) == SIZE_MAX;
-        if (!needsChannelRow)
+        // event move it into the channel. An older broadcast held with its
+        // thread is already seen even before channel history reaches it.
+        if (!m.isBroadcast() || known->isBroadcast() || s.indexOf(c, m.ts) != SIZE_MAX)
             return false;
     }
     const bool own            = s.me != kNoUser && m.user == s.me;

@@ -287,6 +287,7 @@ public:
     bool openLink(const std::string &url);
     // A Slack deep link or permalink.
     bool openSlackLink(const std::string &url);
+    const std::string &pendingSlackLink() const { return _pendingSlackLink; }
 #ifdef MSGA_MULTIBACKEND
     // A link one of the workspaces resolves itself (Mattermost): true when
     // one took it (opened once resolved, or an error shown).
@@ -402,6 +403,7 @@ private:
     // Holds p as _forward until it closes (detachWorkspace closes it).
     void        trackForward(ui::Popup *p);
     std::string _pendingSlackLink;
+    void        applyPendingSlackLink();
     void        cancelMessageJump();
     uint64_t    _messageJump = 0;
 #ifdef MSGA_MULTIBACKEND

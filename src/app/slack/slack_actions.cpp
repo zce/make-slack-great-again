@@ -1264,6 +1264,7 @@ struct SlackBackend::Write {
         uint32_t                    unread      = 0;
         uint32_t                    mentions    = 0;
         bool                        hasConv     = false;
+        model::Store::PageSource    source      = model::Store::PageSource::History;
     };
     // chat.delete is idempotent (a repeat answers message_not_found), so it
     // goes as a read does: an ambiguous failure is sent again, a bounded
@@ -1293,7 +1294,9 @@ struct SlackBackend::Write {
         const Ts                    root = restore.message.isReply() ? restore.message.threadTs : 0;
         std::vector<model::Message> page;
         page.push_back(std::move(restore.message));
-        store().addPage(conv, std::move(page)); // a page: no unread bump
+        // Restore an out-of-page broadcast to its thread unless channel
+        // history has since reached it. A page never bumps unread counts.
+        store().addPage(conv, std::move(page), restore.source);
         if (root && restore.root) // addPage leaves the root's derived fields alone
             store().updateMessage(conv, restore.root, [&restore](model::Message &r) {
                 r.replyCount  = restore.replyCount;
@@ -1635,6 +1638,8 @@ void SlackBackend::remove(ConvRef conv, Ts ts) {
     if (const model::Message *m = _store.findMessage(conv, ts)) {
         restore          = std::make_shared<Write::Restore>();
         restore->message = m->clone();
+        if (m->isBroadcast() && _store.indexOf(conv, ts) == SIZE_MAX)
+            restore->source = model::Store::PageSource::ThreadSnapshot;
         const Ts replyRoot = m->isReply() ? m->threadTs : 0;
         if (replyRoot && replyRoot != ts)
             if (const model::Message *r = _store.findMessage(conv, replyRoot)) {

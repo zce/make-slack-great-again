@@ -608,26 +608,27 @@ int main(int argc, char **argv) {
 
     std::optional<shell::Accounts> accounts;
     const auto openSlack = [&](const std::string &url, const std::string &token = {}) {
-        if ((accounts && accounts->handleUrl(url)) || sh.openLink(url)) {
-            LOG_DEBUG("shell", "Handled Slack deep link");
-            sh.restore(token);
-            return true;
-        }
-        return false;
+        if (accounts && accounts->handleUrl(url)) {
+            if (str::startsWith(url, "msga://"))
+                return true; // OAuth handles its own window
+        } else if (!sh.openLink(url))
+            return false;
+        LOG_DEBUG("shell", "Handled Slack deep link");
+        sh.restore(token);
+        return true;
     };
+    // On Linux forwarded argv is available even while the desktop entry is
+    // being installed. OpenUrls only duplicates registered schemes, and can
+    // be absent until installation finishes. Handle each URI exactly once.
+#ifdef MSGA_FREEDESKTOP
+    constexpr bool msgaFromArgv = true;
+#else
+    constexpr bool msgaFromArgv = false;
+#endif
     app->onEvent = [&](const plat::Event &e) {
-        // OpenUrls is authoritative for the registered msga:// scheme (the OAuth
-        // callback, and the msga:// deep-link alias): the same URI is not
-        // processed again in InstanceActivated. Apple Events deliver slack://
-        // URLs independently of argv; Linux and Windows launch the executable
-        // with the URL (handled below).
         if (e.type == plat::EventType::OpenUrls)
             for (const std::string &url : e.strings) {
-                if (str::startsWith(url, "msga://")) {
-                    // The OAuth callback, or a link in MSGA's own scheme of
-                    // Slack links (msga://channel?…, msga://<team>.slack.com/…).
-                    if (accounts && accounts->handleUrl(url))
-                        continue;
+                if (!msgaFromArgv && str::startsWith(url, "msga://")) {
                     openSlack(url, e.activationToken);
 #if defined(__APPLE__) || defined(MSGA_PORT)
                 } else if (shell::isSlackUrl(url)) {
@@ -646,9 +647,10 @@ int main(int argc, char **argv) {
                 std::string action;
                 if (parseNotificationClick(s, &id, &action))
                     sh.activateNotification(id, action, e.activationToken);
-                else if (
-                    !str::startsWith(s, "msga://") && linkArg(s) && !openSlack(s, e.activationToken)
-                )
+                else if (str::startsWith(s, "msga://")) {
+                    if (msgaFromArgv)
+                        openSlack(s, e.activationToken);
+                } else if (linkArg(s) && !openSlack(s, e.activationToken))
                     pa.openUrl(s);
             }
     };
@@ -697,9 +699,6 @@ int main(int argc, char **argv) {
         sh.oauthSlackWorkspaces = [&acc] { return acc.oauthSlackWorkspaces(); };
         acc.start();
         for (const std::string &url : urls) {
-            // msga:// is the OAuth callback, or a link in MSGA's own scheme.
-            if (str::startsWith(url, "msga://") && acc.handleUrl(url))
-                continue;
             // A link nobody could open goes to the browser, unless it is ours
             // (which would launch msga again).
             if (!openSlack(url) && str::startsWith(url, "http"))

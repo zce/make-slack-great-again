@@ -127,7 +127,9 @@ MSGA accepts Slack message permalinks and the native Slack URI routes for openin
 - **MSGA thread link:** `msga://thread/<channel>/<root-ts>`.
 - **Slack native routes:** `slack://open?team=<team-id>`, `slack://channel?team=<team-id>&id=<channel-id>`, and `slack://user?team=<team-id>&id=<user-id>`. A channel route may also include `message=<timestamp>` and `thread_ts=<root-ts>` to open a specific reply. The same `open`, `channel` and `user` routes are accepted under `msga://`.
 
-A specific reply is identified by its message timestamp; `thread_ts` identifies its parent thread. When a target is not cached, MSGA loads older channel history or the thread before applying the jump, and a target the loaded pages never bring is fetched by its timestamp (an isolated old message opens in the thread viewer). Stale navigation requests are ignored.
+A reply's timestamp follows `p` in the path. `thread_ts` identifies its parent, and `cid` is optional. MSGA waits for the workspace named in the link during startup, loads the thread or pages back through channel history, then highlights the requested row. A refreshed cache can move that row, so MSGA checks its position again after loading. If the initial load fails, **Retry** keeps the original destination. Opening another conversation or message link supersedes the pending jump.
+
+See the [permalink scenario matrix and desktop checks](docs/REFRESH_NAVIGATION_SMOKE.md#message-permalink-scenarios) for launch states, link formats, cache and network conditions, and unavailable targets.
 
 To open an official HTTPS permalink from a terminal, pass it directly to MSGA:
 
