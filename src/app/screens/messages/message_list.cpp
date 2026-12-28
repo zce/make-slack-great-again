@@ -540,6 +540,8 @@ private:
 class MessageList::ListState final : public ui::View {
 public:
     ListState() : _ring([this] { refresh(); }) {
+        setRole(ui::Role::Button);
+        setFocusable(false, false);
         setHitTransparent(true);
         style().dir = ui::Dir::None;
         _hint       = add<ui::Label>();
@@ -564,6 +566,14 @@ public:
             }
             if (e.type == ui::EventType::PointerCancel)
                 return true;
+            if (e.type == ui::EventType::KeyDown &&
+                (e.key == plat::Key::Enter || e.key == plat::Key::KpEnter ||
+                 e.key == plat::Key::Space) &&
+                !(e.mods & (plat::ModCtrl | plat::ModAlt | plat::ModSuper))) {
+                if (onRetry)
+                    onRetry();
+                return true;
+            }
         }
         return ui::View::onEvent(e);
     }
@@ -582,8 +592,20 @@ public:
         _empty->setVisible(s == State::Empty || s == State::Error);
         setHitTransparent(s != State::Error);
         setCursor(s == State::Error ? plat::Cursor::Hand : plat::Cursor::Arrow);
+        if (s != State::Error && focused() && window())
+            window()->setFocus(nullptr);
+        setFocusable(s == State::Error, false);
         setVisible(s != State::None);
         refresh();
+    }
+    std::string accessibleName() const override {
+        return _s == State::Error ? std::string(tr("Retry")) : std::string();
+    }
+    void paintOver(gfx::Painter &p) override {
+        if (_s != State::Error || !focused())
+            return;
+        const ui::RectF r = _empty->frame();
+        ui::paintFocusRing(*this, p, {r.x - 8, r.y - 4, r.w + 16, r.h + 8}, 4);
     }
     State       state() const { return _s; }
     std::string text() const {
@@ -999,8 +1021,15 @@ void MessageList::scheduleFixedOpen(Ts ts) {
     const int delay = std::max(1, _ctx.app.platform().doubleClickMs());
     _fixedClickTimer = _ctx.app.addTimer(delay, false, [this, alive, ts] {
         _fixedClickTimer = 0;
-        if (!alive.expired() && _fixedMode && onOpenThread && visible() && window())
-            onOpenThread(ts);
+        if (alive.expired() || !_fixedMode || !onOpenThread || !visible() || !window())
+            return;
+        if (!fixedCopy(_fixed, ts))
+            return;
+        const int i   = itemIndex(ts);
+        ui::View *row = i >= 0 ? _list->viewFor(i) : nullptr;
+        if (!row || !row->visible() || ui::empty(row->windowRect()))
+            return;
+        onOpenThread(ts);
     });
 }
 
@@ -1052,12 +1081,13 @@ void MessageList::clear() {
     _conv              = model::kNoConv;
     _root              = 0;
     cancelJump();
-    _loadingOlder      = false;
-    _loadingThread     = false;
-    _threadLoadPending = false;
-    _threadFailed      = false;
-    _historyFailed     = false;
-    _unreadJump        = false;
+    _loadingOlder        = false;
+    _loadingThread       = false;
+    _threadLoadPending   = false;
+    _threadFailed        = false;
+    _threadRefreshFailed = false;
+    _historyFailed       = false;
+    _unreadJump          = false;
     _inlineThreads.clear();
     _inlineFailed.clear();
     _inlineLoaded.clear();
@@ -1094,13 +1124,14 @@ void MessageList::showConversation(ConvRef conv) {
     _conv = conv;
     _root = 0;
     _ctx.store().setVisibleRange(conv, 0, 0);
-    _markedTs          = 0;
+    _markedTs            = 0;
     cancelJump();
-    _loadingOlder      = false;
-    _loadingThread     = false;
-    _threadLoadPending = false;
-    _threadFailed      = false;
-    _historyFailed     = false;
+    _loadingOlder        = false;
+    _loadingThread       = false;
+    _threadLoadPending   = false;
+    _threadFailed        = false;
+    _threadRefreshFailed = false;
+    _historyFailed       = false;
     // Where to land: where it was left, else its first unread
     // (switching away and back never jumps the view).
     _openPending       = conv != model::kNoConv;
@@ -1157,9 +1188,10 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     const bool haveThread =
         conv != model::kNoConv && _ctx.store().replies(conv, root) != nullptr &&
         _ctx.store().findMessage(conv, root) != nullptr;
-    _loadingThread = conv != model::kNoConv && !haveThread;
-    _threadLoadPending = conv != model::kNoConv;
-    _threadFailed = false;
+    _loadingThread       = conv != model::kNoConv && !haveThread;
+    _threadLoadPending   = conv != model::kNoConv;
+    _threadFailed        = false;
+    _threadRefreshFailed = false;
 
     // A thread reads from its root down; a short one sits at the top.
     _list->setBottomAligned(false);
@@ -1178,24 +1210,39 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
                 if (alive.expired() || generation != _threadLoadGeneration || conv != _conv ||
                     root != _root)
                     return;
+                const bool wasLoading = _loadingThread;
                 if (!ok) {
-                    // A failed or cancelled load is not an answer: do not
-                    // report the requested message as missing.
-                    cancelJump();
-                    if (err != "cancelled") {
-                        _threadFailed = true;
+                    const bool cancelled = err == "cancelled";
+                    if (!cancelled) {
+                        cancelJump();
                         if (_ctx.backend.onError)
                             _ctx.backend.onError(
                                 i18n::arg(tr("Couldn't load messages: %1"), err)
                             );
                     }
+                    if (wasLoading) {
+                        // Nothing was readable yet: show Error and Retry.
+                        // A cancelled load is retryable too, but no banner.
+                        _threadFailed = true;
+                    } else {
+                        // A refresh failed: keep the cached root and replies
+                        // readable; a cancelled refresh also keeps the jump.
+                        _threadRefreshFailed = true;
+                        if (cancelled) {
+                            _threadLoadPending = false;
+                            _loadingThread     = false;
+                            updateState();
+                            scheduleEdgeCheck();
+                            return;
+                        }
+                    }
                 } else {
-                    _threadFailed = false;
+                    _threadFailed        = false;
+                    _threadRefreshFailed = false;
                 }
-                const bool wasLoading = _loadingThread;
-                _threadLoadPending    = false;
-                _loadingThread        = false;
-                if (wasLoading || !ok) {
+                _threadLoadPending = false;
+                _loadingThread     = false;
+                if (wasLoading) {
                     rebuild(false);
                     resetRows();
                 }
@@ -1375,7 +1422,7 @@ void MessageList::updateState() {
 
 void MessageList::retry() {
     if (_root != 0) {
-        if (!_threadFailed || _conv == model::kNoConv)
+        if ((!_threadFailed && !_threadRefreshFailed) || _conv == model::kNoConv)
             return;
         showThread(_conv, _root);
         return;
@@ -1451,6 +1498,7 @@ void MessageList::onChange(const model::Change &ch) {
         if (!copy)
             return;
         if (ch.kind == CK::Remove) {
+            cancelFixedClick();
             _fixed.erase(_fixed.begin() + (copy - _fixed.data()));
             rebuild(true);
         } else if (const model::Message *m = _ctx.store().findMessage(_conv, ch.ts)) {
@@ -1833,6 +1881,11 @@ void MessageList::visibilityChanged(bool on) {
 
 void MessageList::hiddenByAncestor() {
     cancelFixedClick();
+}
+
+void MessageList::windowChanged() {
+    if (!window())
+        cancelFixedClick();
 }
 
 void MessageList::scheduleEdgeCheck() {
@@ -3702,7 +3755,7 @@ void MessageList::loadInline(Ts root) {
     std::weak_ptr<char> alive = _alive;
     const ConvRef       conv  = _conv;
     _ctx.backend().loadThread(
-        conv, root, [this, alive, conv, root, generation](bool ok, const std::string &err) {
+        conv, root, [this, alive, conv, root, generation](bool ok, const std::string &) {
             if (alive.expired() || conv != _conv || !has(_inlineThreads, root))
                 return;
             const bool current = std::any_of(
@@ -3717,8 +3770,7 @@ void MessageList::loadInline(Ts root) {
             std::erase(_inlineFailed, root);
             std::erase(_inlineLoaded, root);
             if (!ok) {
-                if (err != "cancelled")
-                    _inlineFailed.push_back(root);
+                _inlineFailed.push_back(root);
             } else {
                 _inlineLoaded.push_back(root);
             }

@@ -309,6 +309,7 @@ public:
     void      layout() override;
     void      visibilityChanged(bool on) override;
     void      hiddenByAncestor() override;
+    void      windowChanged() override;
     bool      onEvent(ui::Event &e) override;
     ui::SizeF measureContent(float availW, float) override {
         return _fixedMode ? ui::SizeF{availW, _fitH} : ui::SizeF{0, 0};
@@ -441,6 +442,7 @@ private:
     bool                       _loadingOlder = false, _loadingThread = false;
     bool                       _threadLoadPending = false;
     bool                       _threadFailed = false;  // a thread load failed: show Error, retry
+    bool                       _threadRefreshFailed = false; // cached refresh failed: keep reading
     bool                       _historyFailed = false; // a first page failed: stop auto-paging
     State                      _workspaceState = State::None;
     // The hidden threads' roots as last drawn, at this Store local revision.

@@ -5078,6 +5078,144 @@ TEST("threads page: Mark all failure keeps a reply that arrived meanwhile visibl
     CHECK(page.markAllButton()->enabled());
 }
 
+TEST("threads page: Mark all failure after Unread only is turned off shows every card") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const ConvRef unreadConv = page.card(0).conv();
+    const Ts      unreadRoot = page.card(0).root();
+    const ConvRef readConv   = page.card(1).conv();
+    const Ts      readRoot   = page.card(1).root();
+    const auto   *replies    = h.store.replies(unreadConv, unreadRoot);
+    const auto   *readReplies = h.store.replies(readConv, readRoot);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(readReplies && !readReplies->empty());
+    rb.markThreadRead(readConv, readRoot, readReplies->back().ts);
+    rb.markThreadUnread(unreadConv, unreadRoot, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *unreadCard = findCard(page, unreadConv, unreadRoot);
+    auto *readCard   = findCard(page, readConv, readRoot);
+    REQUIRE(unreadCard != nullptr && readCard != nullptr);
+    REQUIRE(unreadCard->unread());
+    REQUIRE(!readCard->unread());
+    page.setUnreadOnly(true);
+    REQUIRE(unreadCard->visible());
+    CHECK_FALSE(readCard->visible());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    // The filter changes while the request is in flight: every card is shown.
+    page.setUnreadOnly(false);
+    REQUIRE(page.shownCount() == page.cardCount());
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(unreadCard->unread());
+    CHECK(unreadCard->visible());
+    CHECK(readCard->visible());
+    CHECK(page.shownCount() == page.cardCount());
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure leaves Store and backend thread cursors unread") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        int                  calls = 0;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            if (++calls == 1) {
+                pendingMarkAll = std::move(done);
+                return;
+            }
+            FakeBackend::markAllThreadsRead(std::move(done));
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const ConvRef conv    = page.card(0).conv();
+    const Ts      root    = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    REQUIRE(h.store.unreadThreads() > 0);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    const Ts lastRead = card->lastRead();
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    CHECK_FALSE(card->unread());
+    auto done = std::move(rb.pendingMarkAll);
+    rb.pendingMarkAll = {};
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->lastRead() == lastRead);
+    CHECK(h.store.unreadThreads() > 0);
+    CHECK(page.markAllButton()->enabled());
+    // Reopening reads the authoritative backend cursor: still unread.
+    page.open();
+    waitForThreads(page);
+    auto *reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK(reopened->unread());
+    CHECK(reopened->lastRead() == lastRead);
+    CHECK(h.store.unreadThreads() > 0);
+    // Retrying succeeds through the backend and clears the thread again.
+    page.markAllRead();
+    REQUIRE(rb.calls == 2);
+    pump();
+    CHECK(h.store.unreadThreads() == 0);
+    reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK_FALSE(reopened->unread());
+    page.open();
+    waitForThreads(page);
+    reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK_FALSE(reopened->unread());
+}
+
 TEST("threads page: a reload or clear invalidates an in-flight Mark all failure") {
     struct Holding : fake::FakeBackend {
         using FakeBackend::FakeBackend;

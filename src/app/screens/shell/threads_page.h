@@ -119,7 +119,7 @@ public:
 
     void showComposer();                    // "Reply in thread…"
     void openThread(model::Ts message = 0); // marks it read, then onOpenThread
-    void markRead(); // up to its newest reply; the pill goes
+    void markRead(bool syncBackend = true); // up to its newest reply; the pill goes
     void restoreRead(model::Ts lastRead); // rollback of a refused Mark all
     // Store changes in this thread (a reply arrived, was confirmed, went).
     void onChange(const model::Change &ch);

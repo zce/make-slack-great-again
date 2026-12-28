@@ -269,6 +269,8 @@ ui::View *findByTooltip(ui::View *v, std::string_view needle) {
 }
 
 ui::View *findLeaf(ui::View *v, std::string_view needle);
+ui::View *findNamed(ui::View *v, std::string_view needle);
+bool       tabTo(ui::Window &w, ui::View *target);
 
 } // namespace
 
@@ -4518,6 +4520,116 @@ TEST("loading: a failed thread page reports the error without staying loading") 
     CHECK(shown);
 }
 
+TEST("loading: a cached thread refresh failure keeps its replies readable and retries") {
+    using State = MessageList::State;
+    HoldEnv                  e;
+    std::vector<std::string> errors;
+    e.ctx.backend.onError                  = [&](const std::string &m) { errors.push_back(m); };
+    const ConvRef  c      = e.conv("C8");
+    model::Message root   = msg(e.mira, 3000, "root");
+    root.replyCount       = 1;
+    const Ts rootTs       = root.ts;
+    e.store.addMessage(c, std::move(root));
+    model::Message reply = msg(e.mira, 3100, "cached reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    REQUIRE(e.store.replies(c, rootTs) != nullptr);
+
+    e.list->showThread(c, rootTs);
+    REQUIRE(e.backend.threads.size() == 1);
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    // A failed refresh does not wipe what was already readable.
+    e.backend.threads[0](false, "network_error");
+    pump(4);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") == nullptr);
+    // Retrying refreshes it and shows the newer reply.
+    e.list->retry();
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message fresh = msg(e.mira, 3200, "refreshed reply");
+    fresh.threadTs       = rootTs;
+    std::vector<model::Message> more;
+    more.push_back(std::move(fresh));
+    e.store.addPage(c, std::move(more));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    CHECK(findLeaf(e.list, "refreshed reply") != nullptr);
+}
+
+TEST("loading: a cancelled first thread load is retryable without an error banner") {
+    using State = MessageList::State;
+    HoldEnv                  e;
+    std::vector<std::string> errors;
+    e.ctx.backend.onError                  = [&](const std::string &m) { errors.push_back(m); };
+    const ConvRef  c    = e.conv("C9");
+    model::Message root = msg(e.mira, 3000, "root");
+    const Ts      rootTs = root.ts;
+    e.store.addMessage(c, std::move(root));
+    e.list->showThread(c, rootTs);
+    REQUIRE(e.backend.threads.size() == 1);
+    CHECK(e.list->state() == State::Loading);
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(e.list->state() == State::Error);
+    CHECK(findLeaf(e.list, "Couldn't load messages") != nullptr);
+    CHECK(errors.empty());
+    e.list->retry();
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message reply = msg(e.mira, 3100, "retried reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "retried reply") != nullptr);
+}
+
+TEST("loading: a cancelled cached-thread refresh keeps content and scroll position") {
+    using State = MessageList::State;
+    HoldEnv       e;
+    const ConvRef  c    = e.conv("C10");
+    const int64_t  t0   = sameDayStart(7200);
+    model::Message root = msg(e.mira, t0, "thread root");
+    root.replyCount     = 40;
+    const Ts rootTs     = root.ts;
+    e.store.addMessage(c, std::move(root));
+    std::vector<model::Message> replies;
+    for (int i = 0; i < 40; ++i) {
+        model::Message reply = msg(e.mira, t0 + 60 * (i + 1), "cached reply");
+        reply.threadTs       = rootTs;
+        replies.push_back(std::move(reply));
+    }
+    e.store.addPage(c, std::move(replies));
+    REQUIRE(e.store.replies(c, rootTs) != nullptr);
+    const Ts target = model::Ts(t0 + 60 * 30) * 1000000;
+    e.list->showThread(c, rootTs, target);
+    REQUIRE(e.backend.threads.size() == 1);
+    pump(8);
+    REQUIRE(e.list->flashing(target));
+    const int   first  = e.list->list().firstVisible();
+    const float offset = e.list->list().scrollOffset();
+    REQUIRE(first > 0);
+    std::vector<std::string> errors;
+    e.ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(e.list->state() == State::None);
+    CHECK(e.list->flashing(target));
+    CHECK(e.list->list().firstVisible() == first);
+    CHECK(e.list->list().scrollOffset() == offset);
+    CHECK(errors.empty());
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+}
+
 TEST("loading: reopening a channel keeps its new jump when the old request finishes") {
     HoldEnv       e;
     const ConvRef first  = e.conv("C1");
@@ -4637,6 +4749,36 @@ TEST("loading: a permalink finds an old thread parent and highlights the late re
     CHECK(e.list->flashing(target));
     CHECK(e.store.indexOf(c, root) == SIZE_MAX); // did not splice channel history
 }
+TEST("loading: the error Retry is keyboard focusable and activates with Enter and Space") {
+    using State = MessageList::State;
+    HoldEnv e;
+    e.list->showConversation(e.conv("C1"));
+    REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+    e.backend.history[0](false, "channel_not_found");
+    pump(200);
+    CHECK(e.list->state() == State::Error);
+    ui::View *retry = findNamed(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    CHECK(retry->visible());
+    CHECK(retry->focusable());
+    auto *hooks = app().platform().testHooks();
+    REQUIRE(tabTo(*e.win, retry));
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.history.size() == 2; }));
+    e.backend.history[1](false, "network_error");
+    pump(200);
+    CHECK(e.list->state() == State::Error);
+    retry = findNamed(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    REQUIRE(tabTo(*e.win, retry));
+    hooks->injectKey(e.win->native(), plat::Key::Space, true);
+    hooks->injectKey(e.win->native(), plat::Key::Space, false);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.history.size() == 3; }));
+}
+
 TEST("loading: a channel permalink pages back contiguously until the exact message is found") {
     HoldEnv       e;
     const ConvRef c = e.conv("C3");
@@ -4947,6 +5089,25 @@ ui::View *findLeaf(ui::View *v, std::string_view needle) {
         if (ui::View *f = findLeaf(v->child(i), needle))
             return f;
     return nullptr;
+}
+
+bool tabTo(ui::Window &w, ui::View *target) {
+    if (w.focusView() == target)
+        return true;
+    ui::View *first = nullptr;
+    for (int i = 0; i < 1000; ++i) {
+        w.focusNext(false);
+        ui::View *f = w.focusView();
+        if (!f)
+            return false;
+        if (f == target)
+            return true;
+        if (!first)
+            first = f;
+        else if (f == first)
+            return false;
+    }
+    return false;
 }
 
 // $MSGA_TEST_DUMP=<dir>: the window as a PPM (for looking at the rows).
@@ -6700,6 +6861,47 @@ TEST("threads: inline load failure says so and Retry loads the replies") {
     CHECK(findLeaf(e.list, "Couldn't load messages") == nullptr);
 }
 
+TEST("threads: a cancelled inline load is retryable instead of loading forever") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C11");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    ui::View *retry = findLeaf(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    const ui::RectF rr = retry->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {rr.x + rr.w / 2, rr.y + rr.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump(4);
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message reply = msg(e.mira, 4100, "inline reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(findLeaf(e.list, "inline reply") != nullptr);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+}
+
 TEST("threads: an empty inline thread stops loading once the request succeeds") {
     HoldEnv       e;
     const ConvRef c     = e.conv("C2");
@@ -7464,6 +7666,82 @@ TEST(
     e.list->runMenuAction(oldTs, MessageList::kUnsave);
     CHECK(e.store.findSaved(c, oldTs) == nullptr);
     CHECK(menuLabels(oldTs).find("Save for later") != std::string::npos);
+}
+
+TEST("thread: deleting a clicked fixed message cancels its delayed open") {
+    Env                         e(false);
+    const int64_t               t0 = sameDayStart(3600);
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, "delete me"));
+    const ConvRef c  = addConv(e.store, std::move(ms));
+    const Ts      ts = model::Ts(t0) * 1000000;
+    std::vector<model::Message> copies;
+    copies.push_back(e.store.findMessage(c, ts)->clone());
+    int opens = 0;
+    e.list->onOpenThread = [&](Ts) { ++opens; };
+    e.list->showFixed(c, std::move(copies));
+    pump(4);
+    ui::View *row = e.list->list().viewFor(0);
+    REQUIRE(row != nullptr);
+    const ui::RectF  r  = row->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, e.list->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    e.list->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, e.list->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    e.list->onEvent(up);
+    // The message is deleted before the double-click window elapses.
+    REQUIRE(e.store.removeMessage(c, ts));
+    pump(4);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
+    );
+    pump(10);
+    CHECK(opens == 0);
+}
+
+TEST("thread: scrolling a clicked fixed message out of view cancels its delayed open") {
+    Env                         e(false);
+    const int64_t               t0 = sameDayStart(7200);
+    std::vector<model::Message> ms;
+    for (int i = 0; i < 60; ++i)
+        ms.push_back(msg(0, t0 + i * 60, "fixed row"));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    std::vector<model::Message> copies;
+    for (const model::Message &m : e.store.conversation(c).messages)
+        copies.push_back(m.clone());
+    e.win->root().clearChildren();
+    auto *sv = e.win->root().add<ui::ScrollView>();
+    sv->style().flex(1);
+    auto *list          = sv->content()->add<MessageList>(e.ctx);
+    int   opens         = 0;
+    list->onOpenThread  = [&](Ts) { ++opens; };
+    list->showFixed(c, std::move(copies));
+    pump(8);
+    REQUIRE(sv->canScroll());
+    REQUIRE(list->list().viewFor(0) != nullptr);
+    const ui::RectF  r  = list->list().viewFor(0)->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, list->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    list->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, list->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    list->onEvent(up);
+    // The card's row scrolls out of the viewport before the timer fires.
+    sv->scrollTo(10000, false);
+    pump(4);
+    ui::View *row = list->list().viewFor(0);
+    REQUIRE(row != nullptr);
+    CHECK(ui::empty(row->windowRect()));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
+    );
+    pump(10);
+    CHECK(opens == 0);
 }
 
 namespace {

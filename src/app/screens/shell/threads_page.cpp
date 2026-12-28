@@ -197,7 +197,6 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     refreshUnread();
     _replyBtn =
         _body->add<Button>(tr("Reply in thread…"), Button::Kind::Secondary, Button::Form::Small);
-    _replyBtn->setFocusable(false);
     _replyBtn->style().alignSelf(Align::Start).margins(kGutter, 4, 0, 0);
     _replyBtn->onClick = [this] { showComposer(); };
 }
@@ -292,9 +291,10 @@ void ThreadsPage::Card::rebuildReplies() {
 #endif
 }
 
-void ThreadsPage::Card::markRead() {
+void ThreadsPage::Card::markRead(bool syncBackend) {
     const Ts upTo = _latest ? _latest : _item.root.ts;
-    _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
+    if (syncBackend)
+        _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
     _item.lastRead = std::max(_item.lastRead, upTo);
     refreshUnread();
     _page.refreshMarkAll();
@@ -629,15 +629,16 @@ void ThreadsPage::markAllRead() {
         Ts      root;
         Ts      lastRead;
         Ts      markedRead;
-        bool    visible;
     };
     std::vector<Snapshot> before;
     before.reserve(_cards.size());
     for (Card *c : _cards)
-        before.push_back({c->conv(), c->root(), c->lastRead(), c->lastRead(), c->visible()});
+        before.push_back({c->conv(), c->root(), c->lastRead(), c->lastRead()});
+    // Update the cards only; the batch request owns the backend and Store
+    // cursors, so a refusal leaves nothing to roll back there.
     for (Card *c : _cards)
         if (c->unread())
-            c->markRead();
+            c->markRead(false);
     const auto findCard = [this](ConvRef conv, Ts root) -> Card * {
         for (Card *c : _cards)
             if (c->conv() == conv && c->root() == root)
@@ -672,14 +673,13 @@ void ThreadsPage::markAllRead() {
                         }
                     if (!c)
                         continue; // removed meanwhile
-                    if (c->lastRead() != s.markedRead) {
-                        // Read further meanwhile: keep the newer read state.
-                        c->setVisible(_unreadOnly ? c->unread() : s.visible);
-                        continue;
-                    }
+                    if (c->lastRead() != s.markedRead)
+                        continue; // read further meanwhile: keep the newer state
                     c->restoreRead(s.lastRead);
-                    c->setVisible(_unreadOnly ? c->unread() : s.visible);
                 }
+                // Visibility follows the filter as it is now, not as it was
+                // when the request started.
+                applyFilter();
                 setStatus(tr("Couldn't mark threads as read. Try again later."));
             }
             refreshMarkAll();

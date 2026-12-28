@@ -810,6 +810,59 @@ TEST("shell: a delayed join from find a channel cannot navigate another workspac
     h.ctx.store.setTarget(h.store);
 }
 
+TEST("shell: an older join success cannot win over the latest choice that fails") {
+    Harness h;
+    const ConvRef a = h.conv("C0RANDOM");
+    const ConvRef b = h.conv("C0ENG");
+    REQUIRE(a != kNoConv && b != kNoConv);
+    h.store.updateConversation(a, [](Conversation &c) { c.member = false; });
+    h.store.updateConversation(b, [](Conversation &c) { c.member = false; });
+    h.backend.deferJoin = true;
+    h.sh->openJoining(a);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto first = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    h.sh->openJoining(b);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto second = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    first(a, "");
+    pump();
+    CHECK(h.sh->current() != a);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    second(kNoConv, "channel_not_found");
+    pump();
+    CHECK(h.sh->current() != a);
+    CHECK(h.sh->errorBanner()->visible());
+    CHECK_STR(h.sh->errorBanner()->text(), "channel_not_found");
+}
+
+TEST("shell: an older join failure does not show over the latest choice") {
+    Harness h;
+    const ConvRef a = h.conv("C0RANDOM");
+    const ConvRef b = h.conv("C0ENG");
+    REQUIRE(a != kNoConv && b != kNoConv);
+    h.store.updateConversation(a, [](Conversation &c) { c.member = false; });
+    h.store.updateConversation(b, [](Conversation &c) { c.member = false; });
+    h.backend.deferJoin = true;
+    h.sh->openJoining(a);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto first = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    h.sh->openJoining(b);
+    REQUIRE(bool(h.backend.pendingJoin));
+    auto second = std::move(h.backend.pendingJoin);
+    h.backend.pendingJoin = {};
+    first(kNoConv, "channel_not_found");
+    pump();
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+    CHECK(h.sh->current() != a);
+    second(b, "");
+    pump();
+    CHECK(h.sh->current() == b);
+    CHECK_FALSE(h.sh->errorBanner()->visible());
+}
+
 TEST("shell: a join started after switching workspaces still opens the new one") {
     Harness h;
     h.backend.deferJoin = true;
@@ -2848,6 +2901,25 @@ TEST("keyboard: Threads controls are reachable and activate") {
     h.key(K::Enter);
     REQUIRE(until([&] { return requests == 2 && seen == "next-threads"; }));
     CHECK_FALSE(more->visible());
+}
+
+TEST("keyboard: a Threads card Reply in thread is reachable and opens its composer") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    REQUIRE(until([&] { return !page.refreshing() && page.cardCount() > 0; }));
+    shell::ThreadsPage::Card &card = page.card(0);
+    ui::View *reply = card.replyButton();
+    REQUIRE(reply != nullptr);
+    CHECK(reply->visible());
+    CHECK(reply->focusable());
+    REQUIRE(tabTo(*h.win, reply));
+    h.key(K::Enter);
+    pump();
+    REQUIRE(card.composer() != nullptr);
+    CHECK(card.composer()->visible());
+    CHECK_FALSE(card.replyButton()->visible());
+    CHECK(card.composer()->edit().focused());
 }
 
 TEST("keyboard: Activity row read toggle, filter and paging are reachable") {

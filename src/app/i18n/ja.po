@@ -642,6 +642,10 @@ msgstr "まだメッセージはありません"
 msgid "Couldn't load messages"
 msgstr ""
 
+#: src/app/screens/messages/message_list.cpp src/app/screens/messages/rows.cpp src/app/screens/shell/overview_page.cpp
+msgid "Retry"
+msgstr ""
+
 #: src/app/screens/messages/message_list.cpp
 msgid "Lost connection to the servers, attempting to reconnect..."
 msgstr "サーバーとの接続が切れました。再接続を試みています…"
@@ -1086,10 +1090,6 @@ msgstr "%1、%2"
 #: src/app/screens/messages/rows.cpp
 msgid "%1 reacted with :%2:"
 msgstr "%1 が :%2: でリアクションしました"
-
-#: src/app/screens/messages/rows.cpp src/app/screens/shell/overview_page.cpp
-msgid "Retry"
-msgstr ""
 
 #: src/app/screens/messages/rows.cpp
 msgid "Loading replies…"

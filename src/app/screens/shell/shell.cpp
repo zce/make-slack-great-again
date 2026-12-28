@@ -5303,6 +5303,7 @@ void Shell::renameConversation(ConvRef c) {
 void Shell::openJoining(ConvRef c) {
     if (!_signedIn)
         return;
+    cancelMessageJump();
     // Already a member: just open it (even if the sidebar hides it).
     if (c >= _ctx.store().conversationCount() || _ctx.store().conversation(c).member ||
         _ctx.store().conversation(c).isDirect()) {
