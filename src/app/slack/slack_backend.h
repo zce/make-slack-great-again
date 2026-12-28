@@ -427,6 +427,8 @@ private:
     // Merge an authoritative DM snapshot without losing live messages received
     // after the snapshot was taken.
     void reconcileDirectConversation(const std::string &id, const model::Conversation &info);
+    // A local Mark unread on this conversation is still awaiting confirmation.
+    bool directConversationHeld(const std::string &id) const;
     // A read call — or a write that is safe to repeat — with rate limits,
     // lost connections and transient errors waited out; background: the
     // paced 1.2 s lane, which holds while a Normal call is outstanding.

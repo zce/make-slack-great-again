@@ -48,6 +48,18 @@ void SlackBackend::reconcileDirectConversation(
     if (ref == model::kNoConv)
         return;
     const model::Conversation &current = _store.conversation(ref);
+    if (directConversationHeld(id)) {
+        // Keep the local Mark unread; only newer activity moves the head.
+        if (info.latest > current.latest)
+            _store.updateConversation(ref, [&info](model::Conversation &x) {
+                x.latest = std::max(x.latest, info.latest);
+            });
+        return;
+    }
+    // An answer with an older read cursor and no newer head predates our
+    // local read: it cannot resurrect unread state or roll the cursor back.
+    if (info.lastRead < current.lastRead && info.latest <= current.latest)
+        return;
     if (info.lastRead <= current.lastRead && info.latest <= current.latest &&
         info.unread <= current.unread && info.unread <= current.mentions)
         return;

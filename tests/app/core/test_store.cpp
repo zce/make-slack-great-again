@@ -1866,6 +1866,25 @@ TEST("store: trimHistory leaves a pending send's conversation alone") {
     CHECK(f.s.conversation(f.c).messages.size() == 101);
 }
 
+TEST("store: trimHistory protects failed, pinned and saved messages") {
+    for (const auto kind : {0, 1, 2}) {
+        Fixture              f;
+        std::vector<Message> msgs;
+        for (Ts t = 1; t <= 100; ++t)
+            msgs.push_back(msg(t * 10, f.mira));
+        if (kind == 0)
+            msgs[0].delivery = DeliveryState::Failed;
+        else if (kind == 1)
+            msgs[0].pinned = true;
+        else
+            msgs[0].saved = true;
+        f.s.addPage(f.c, std::move(msgs));
+        f.s.markRead(f.c, 1000);
+        CHECK(f.s.trimHistory(f.c, 5, 0) == 0);
+        CHECK(f.s.conversation(f.c).messages.size() == 100);
+    }
+}
+
 TEST("store: the idle sweep skips a watched conversation and a short one") {
     Fixture      f;
     Conversation other;

@@ -697,6 +697,75 @@ TEST("slack read: a pending broadcast missing from the channel poll stays in bot
     CHECK(timeline.front()->ts == ts);
 }
 
+TEST("slack read: a failed local send survives the open chat's poll") {
+    if (!haveServer())
+        return;
+    Env e;
+    set(R"({"conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "old"}]}})");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    e.be->setActiveConversation(c, 0);
+    script("chat.postMessage", R"([{"ok": false, "error": "channel_not_found"}])");
+    bool called = false, ok = true;
+    e.be->send(c, "will fail", 0, [&](bool o, const std::string &) {
+        called = true;
+        ok     = o;
+    });
+    REQUIRE(pumpUntil([&] { return called; }));
+    CHECK(!ok);
+    REQUIRE(!e.store.conversation(c).messages.empty());
+    const Ts failedTs = e.store.conversation(c).messages.back().ts;
+    const model::Message *failed = e.store.findMessage(c, failedTs);
+    REQUIRE(failed != nullptr);
+    CHECK(failed->delivery == model::DeliveryState::Failed);
+    pumpFor(300); // several open-chat polls over the unchanged server page
+    CHECK(e.store.findMessage(c, failedTs) != nullptr);
+    CHECK(e.store.findMessage(c, failedTs)->delivery == model::DeliveryState::Failed);
+}
+
+TEST("slack read: a failed local thread reply survives a thread refresh") {
+    if (!haveServer())
+        return;
+    Env e;
+    const Ts root = model::parseTs("1700000100.000000");
+    set(R"({"conversations.replies": {"ok": true, "has_more": false, "messages": [
+              {"type": "message", "ts": "1700000100.000000", "user": "UJONAS", "text": "root"},
+              {"type": "message", "ts": "1700000100.000001", "user": "UMIRA",
+               "text": "reply", "thread_ts": "1700000100.000000"}]}})");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    model::Message rootMsg;
+    rootMsg.ts          = root;
+    rootMsg.user        = e.store.findUser("UJONAS");
+    rootMsg.text        = "root";
+    rootMsg.replyCount  = 1;
+    rootMsg.latestReply = model::parseTs("1700000100.000001");
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    e.store.addPage(c, std::move(page));
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool, const std::string &) { loaded = true; });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    script("chat.postMessage", R"([{"ok": false, "error": "restricted_action"}])");
+    bool called = false;
+    e.be->send(c, "failed reply", root, [&](bool, const std::string &) { called = true; });
+    REQUIRE(pumpUntil([&] { return called; }));
+    const auto timeline = e.store.threadTimeline(c, root);
+    Ts         localTs  = 0;
+    for (const model::Message *m : timeline)
+        if (m->delivery == model::DeliveryState::Failed)
+            localTs = m->ts;
+    REQUIRE(localTs != 0);
+    loaded = false;
+    e.be->loadThread(c, root, [&](bool, const std::string &) { loaded = true; });
+    REQUIRE(pumpUntil([&] { return loaded; }, 3000));
+    const model::Message *failed = e.store.findMessage(c, localTs);
+    REQUIRE(failed != nullptr);
+    CHECK(failed->delivery == model::DeliveryState::Failed);
+}
+
 // The head page the open chat's poll gets, unchanged between polls.
 constexpr const char *kSteadyPage = R"({"conversations.history?channel=C1": {"ok": true,
     "has_more": false, "messages": [

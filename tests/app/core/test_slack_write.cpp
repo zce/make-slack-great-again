@@ -1012,6 +1012,28 @@ TEST("slack write: read cursors — conversations.mark, thread marks, mark unrea
     CHECK(tm["ts"].str() == model::formatTs(e.old + 50));
 }
 
+TEST("slack write: a refused thread Mark unread restores the pre-mark thread state") {
+    if (!haveServer())
+        return;
+    Env                         e;
+    std::vector<model::Message> page;
+    for (Ts d : {50, 80}) {
+        model::Message reply;
+        reply.ts       = e.old + d;
+        reply.threadTs = e.old;
+        reply.user     = e.mira;
+        page.push_back(std::move(reply));
+    }
+    e.store.addPage(e.general, std::move(page));
+    script("subscriptions.thread.mark", R"([{"ok": true}, {"ok": false, "error": "unavailable"}])");
+    e.be->markThreadRead(e.general, e.old, e.old + 80);
+    CHECK(e.store.unreadThreads() == 0);
+    e.be->markThreadUnread(e.general, e.old, e.old + 50);
+    CHECK(e.store.unreadThreads() == 1);
+    REQUIRE(pumpUntil([&] { return Log().count("subscriptions.thread.mark") == 2; }, 3000));
+    REQUIRE(pumpUntil([&] { return e.store.unreadThreads() == 0; }, 3000));
+}
+
 TEST("slack write: a broadcast reply as the newest channel message marks the channel read") {
     if (!haveServer())
         return;

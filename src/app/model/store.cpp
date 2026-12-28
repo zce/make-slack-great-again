@@ -1540,12 +1540,15 @@ size_t Store::trimHistory(ConvRef ref, size_t keep, Ts quietBefore, std::vector<
         return 0;
     Conversation &c = _convs[ref];
     for (const Message &m : c.messages)
-        if (m.pending)
+        if (historyProtected(m))
             return 0;
-    for (const Thread &t : c.threads)
+    for (const Thread &t : c.threads) {
+        if (t.detachedRoot && historyProtected(*t.detachedRoot))
+            return 0;
         for (const Message &m : t.replies)
-            if (m.pending)
+            if (historyProtected(m))
                 return 0;
+    }
     // The newest `keep`, and every unread one (what the counts are read from).
     const auto firstUnread = std::upper_bound(
         c.messages.begin(), c.messages.end(), c.lastRead, [](Ts t, const Message &m) {
@@ -1562,7 +1565,7 @@ size_t Store::trimHistory(ConvRef ref, size_t keep, Ts quietBefore, std::vector<
     size_t     gone  = 0;
     const auto quiet = [&](const Thread &t) {
         const Ts newest = t.replies.empty() ? t.root : t.replies.back().ts;
-        return t.root < oldestKept && newest < quietBefore;
+        return t.root < oldestKept && newest < quietBefore && threadReclaimable(t);
     };
     std::erase_if(c.threads, [&](Thread &t) {
         if (!quiet(t))

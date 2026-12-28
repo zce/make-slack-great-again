@@ -805,6 +805,31 @@ void setRosterRead(Ts lastRead) {
 
 } // namespace
 
+TEST("slack realtime: a refused Mark unread releases its hold") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    ConvRef c;
+    REQUIRE(setMarkedHold(e, c));
+    script("conversations.mark", R"([{"ok": false, "error": "channel_not_found"}])");
+    e.be->markUnread(c, model::parseTs("1800000000.000200"));
+    REQUIRE(pumpUntil([&] { return count("conversations.mark") >= 1; }, 3000));
+    pumpFor(200);
+    CHECK(e.store.conversation(c).lastRead == model::parseTs("1800000000.000200") - 1);
+    // The failed write no longer blocks an authoritative marked event.
+    REQUIRE(push(envelope(
+        "marked-after-refused-mark",
+        R"({"type":"channel_marked","channel":"C1","ts":"1800000000.000300",)"
+        R"("unread_count_display":0,"mention_count_display":0})"
+    )));
+    REQUIRE(pumpUntil(
+        [&] { return e.store.conversation(c).lastRead == model::parseTs("1800000000.000300"); },
+        3000
+    ));
+}
+
 TEST("slack realtime: a rejected marked event requests roster reconciliation") {
     if (!haveServer())
         return;
