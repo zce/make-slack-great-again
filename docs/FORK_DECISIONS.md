@@ -115,8 +115,11 @@ patterns.
 **Must stay true:** Upstream feature additions are integrated into the existing
 MSGA presentation instead of copying an upstream redesign. Existing window
 rounding/shadow, Wayland decoration handling and layout geometry are
-product/visual decisions. Preserve desktop keyboard focus and layout choices
-while adopting compatible upstream focus/navigation capabilities.
+product/visual decisions. The MSGA title strip is part of the single-sidebar
+surface and follows the sidebar/nav gradient; upstream's separate custom
+title-bar pin is not painted as a separate bar. Preserve desktop keyboard
+focus and layout choices while adopting compatible upstream focus/navigation
+capabilities.
 
 **Follow upstream freely:** internal widget implementation, rendering fixes,
 accessibility semantics not already fixed by an MSGA decision, and new
@@ -196,7 +199,8 @@ remain background-serialized with teardown lifetime guards.
 installed non-colour families including monospace/CJK faces (wider than
 upstream's single UI-only candidate list). Exact user casing is preserved, an
 unavailable family shows an inline warning and falls back safely, and changes
-apply before views/layouts are created on the next launch.
+apply before views/layouts are created on the next launch. Loading an existing
+settings file falls back to upstream's `uiFont` key when `fontFamily` is absent.
 
 **Follow upstream freely:** the `text::uiFamilies()`/`text::defaultUiFamily()`/
 `text::setUiFamily()` API naming, font cache/default-family internals and
@@ -289,8 +293,9 @@ same routes, `msga://thread/<channel>/<ts>`, and Slack native
 ### 3.3 Keyboard navigation and shortcuts
 
 **Decision.** Keep MSGA's shortcut set and labels, including
-`Alt+Shift+Up/Down` unread navigation, `Ctrl/Cmd+J` jump to first unread
-message, `Ctrl/Cmd+F` scoped search, `Ctrl/Cmd+Shift+A` save, and the
+`Alt+Shift+Up/Down` unread navigation through the shared sidebar navigation
+path (including unread rows in collapsed sections), `Ctrl/Cmd+J` jump to first
+unread message, `Ctrl/Cmd+F` scoped search, `Ctrl/Cmd+Shift+A` save, and the
 close-panel shortcut. Adopt upstream's compatible navigation additions
 (`Alt+Up/Down` sidebar rows, pane focus/Tab navigation, message list
 selection/Arrow/Enter/Shift+F10, workspace `Ctrl/Cmd+1..9`, Threads shortcut)
@@ -343,8 +348,7 @@ MSGA's notification/unread audit:
   workspace/tray/app badges without double counting.
 - Activity/Saved/Threads actions preserve their read/rollback semantics.
 
-**Evidence:** `docs/MSGA-notification-unread-audit.md`,
-`src/app/screens/shell/shell_notify.cpp`, `shell.cpp`,
+**Evidence:** `docs/ARCHITECTURE.md`, `src/app/screens/shell/shell_notify.cpp`, `shell.cpp`,
 `src/app/model/store.cpp`, `tests/app/core/test_slack_read.cpp`,
 `tests/app/screens/shell/test_shell.cpp`.
 
@@ -357,7 +361,10 @@ MSGA's notification/unread audit:
   retriable.
 - Unconfirmed deliveries become **Uncertain** and are never auto-resent;
   pending/uncertain/failed sends survive restart and reconcile via
-  `client_msg_id`/idempotency keys.
+  `client_msg_id`/idempotency keys. History/thread/cache reconciliation and
+  missing-message sweeps never treat local failed/uncertain copies as
+  server-deleted, and a refused Mark-unread write releases its local guard
+  instead of blocking later authoritative reads.
 - Upload progress, partial failures and failure details remain available;
   MSGA presents upload progress in the sidebar footer task list
   (`model::jobs`) rather than restoring upstream's agent-coupled header job
@@ -432,7 +439,10 @@ behavior: backward-compatible trailing optional fields, retry failed writes on
 flush/close, newer-write-wins content hashing, `close(false)` discards queued
 writes, offline/expired workspace attachment, empty-conversation persistence,
 Saved/reminder optimistic state. Adopt upstream's cache identity
-(`workspace.json`) and compatible new cache fields. Keep the stricter Linux
+(`workspace.json`) and compatible new cache fields. Cache records keep the
+upstream-compatible prefix with MSGA fields appended; the reader also accepts
+old upstream and earlier fork positional layouts (including `broadcastRoot`
+conversion) without a version-bump data loss. Keep the stricter Linux
 `isOurDir` check (no symlinks, owner-only mode, writable/accessible).
 
 **Evidence:** `src/app/cache/workspace_cache.cpp`,
@@ -507,8 +517,9 @@ builds; never import upstream release automation that can replace fork builds.
   artifacts or rebuild silently.
 - CI keeps GCC tests/build + Linux production artifact, Clang compile (and
   tests on dev pushes), Multibackend build/filtered tests, Windows MinGW
-  static release validation + Multibackend compile, and memory ASan/LSan +
-  scheduled soak validation. Keep workflow files, README CI/release docs and
+  static release validation (including font/runtime DLL import checks) +
+  Multibackend compile, and memory ASan/LSan + scheduled soak validation.
+  Keep workflow files, README CI/release docs, portable workflow scripts and
   release-provenance tests in sync; do not hardcode a stale job list in the
   sync Skill.
 - Upstream updates are merged through real merge commits with upstream
