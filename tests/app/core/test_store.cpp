@@ -284,8 +284,10 @@ TEST("store: a whole sections list stays whole; telling it alone is a change") {
     s.setSections({}); // an edit of the whole list keeps it whole
     CHECK(s.sectionsComplete());
     CHECK(s.sections().empty());
+    const uint64_t confirmed = s.sectionsConfirmedRevision();
     s.clear();
     CHECK_FALSE(s.sectionsComplete());
+    CHECK(s.sectionsConfirmedRevision() == confirmed); // monotonic across clear
 }
 
 TEST("store: a local section edit keeps the redacted ids") {
@@ -1939,7 +1941,9 @@ TEST("store: clear drops drafts, saved items, marks, arrived and DirectElsewhere
     f.s.setThreadHidden(f.c, 100, true, 0);
 #ifdef MSGA_MULTIBACKEND
     f.s.setDirectElsewhere(true);
+    f.s.directScope = "mattermost:https://chat.example.com|U1";
     REQUIRE(f.s.directElsewhere());
+    REQUIRE(!f.s.directScope.empty());
 #endif
     Recorder r;
     f.s.observe(Store::kAnyConv, r.fn());
@@ -1962,6 +1966,7 @@ TEST("store: clear drops drafts, saved items, marks, arrived and DirectElsewhere
     CHECK(f.s.arrived() == nullptr);
 #ifdef MSGA_MULTIBACKEND
     CHECK_FALSE(f.s.directElsewhere());
+    CHECK(f.s.directScope.empty());
 #endif
     bool roster = false, users = false, reset = false;
     for (const Change &ch : r.log) {
@@ -1982,11 +1987,13 @@ TEST("store: resolved channel names and linked authors are bounded and clear") {
     CHECK(f.s.channelName("C0") == nullptr); // evicted when the cache hit its cap
     REQUIRE(f.s.channelName("C5000") != nullptr);
     CHECK_STR(*f.s.channelName("C5000"), "name 5000");
+    CHECK(f.s.channelName("C4000") != nullptr); // recent entries survive the cap
 
     f.s.setLinkedAuthor("C1", "100", f.mira);
     for (int i = 1; i <= 5000; ++i)
         f.s.setLinkedAuthor("C1", std::to_string(1000 + i), f.mira);
     CHECK(f.s.linkedAuthor("C1", "100") == kNoUser);
+    CHECK(f.s.linkedAuthor("C1", "4000") == f.mira); // recent entries survive the cap
     CHECK(f.s.linkedAuthor("C1", "6000") == f.mira);
 
     f.s.clear();

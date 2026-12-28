@@ -462,6 +462,9 @@ private:
     void rearmReminders();
     // A local saved/reminder change: meta.json's extras and the alarm follow.
     void savedChanged();
+    // A local optimistic saved/reminder state change (or rollback), for the
+    // saved.list diff's local-cancellation tracking.
+    void savedChangedLocal(model::ConvRef conv, model::Ts ts, bool saved);
     // cancelScheduled's calls (slack_actions.cpp): a session's draft (retry:
     // once more on draft_has_conflict), a token's scheduled message, and
     // what either answer does to the Store's list.

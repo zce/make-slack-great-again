@@ -151,6 +151,32 @@ struct DownloadingBackend : fake::FakeBackend {
     std::vector<std::string> resolved; // resolveChannel ids
     bool                     immediateThreadLoads = false;
     bool                     reminders            = true; // Capabilities::messageReminders
+    int                      removes              = 0;
+    int                      remindersSet         = 0;
+    prim::Fn<void(ConvRef, std::string, Ts, prim::Fn<void(bool, const std::string &)>)> onSend;
+    prim::Fn<void(ConvRef, Ts)> onRemove;
+    prim::Fn<void(ConvRef, Ts, int64_t)> onReminder;
+    void send(ConvRef conv, std::string text, Ts threadTs, Done done) override {
+        if (onSend) {
+            onSend(conv, std::move(text), threadTs, std::move(done));
+            return;
+        }
+        fake::FakeBackend::send(conv, std::move(text), threadTs, std::move(done));
+    }
+    void remove(ConvRef conv, Ts ts) override {
+        ++removes;
+        if (onRemove)
+            onRemove(conv, ts);
+        else
+            fake::FakeBackend::remove(conv, ts);
+    }
+    void setReminder(ConvRef conv, Ts ts, int64_t due) override {
+        ++remindersSet;
+        if (onReminder)
+            onReminder(conv, ts, due);
+        else
+            fake::FakeBackend::setReminder(conv, ts, due);
+    }
     void         resolveChannel(const std::string &id) override { resolved.push_back(id); }
     void         loadThread(ConvRef conv, Ts root, Done done) override {
         if (!immediateThreadLoads) {
@@ -3860,7 +3886,205 @@ TEST("actions: the delete, move to thread and reminder dialogs and the CSV viewe
     CHECK(e.win->topPopup() == nullptr);
 }
 
+TEST("actions: a failed move to thread keeps the original and reports it") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    e.list->showConversation(eng);
+    pump(10);
+    bool sent = false;
+    e.backend.send(eng, "move me", 0, [&](bool ok, const std::string &) { sent = ok; });
+    REQUIRE(until([&] { return sent; }));
+    const Ts mine = sentTs(e.store, eng, "move me");
+    std::vector<std::string> errors;
+    e.ctx.backend.onError     = [&](const std::string &m) { errors.push_back(m); };
+    e.ctx.openThread          = [](ConvRef, Ts) {};
+    std::optional<prim::Fn<void(bool, const std::string &)>> pending;
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        pending.emplace(std::move(done));
+    };
+    e.list->runMenuAction(mine, MessageList::kMoveToThread);
+    REQUIRE(e.win->topPopup() != nullptr);
+    auto *hooks = app().platform().testHooks();
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    (*pending)(false, "channel_not_found");
+    pending.reset();
+    pump(2);
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].find("Couldn't move the message") != std::string::npos);
+    CHECK(e.store.findMessage(eng, mine) != nullptr);
+    // Same-workspace success still removes the original.
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        app().platform().post([done = std::move(done)]() mutable { done(true, ""); });
+    };
+    e.list->runMenuAction(mine, MessageList::kMoveToThread);
+    REQUIRE(e.win->topPopup() != nullptr);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    REQUIRE(until([&] { return e.store.findMessage(eng, mine) == nullptr; }));
+}
+
+TEST("actions: a stale move-to-thread send result does not touch another workspace") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    e.list->showConversation(eng);
+    pump(10);
+    bool sentOne = false, sentTwo = false;
+    e.backend.send(eng, "move one", 0, [&](bool ok, const std::string &) { sentOne = ok; });
+    e.backend.send(eng, "move two", 0, [&](bool ok, const std::string &) { sentTwo = ok; });
+    REQUIRE(until([&] { return sentOne && sentTwo; }));
+    const Ts one = sentTs(e.store, eng, "move one");
+    const Ts two = sentTs(e.store, eng, "move two");
+    std::vector<std::string> errors;
+    e.ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    e.ctx.openThread      = [](ConvRef, Ts) {};
+    std::optional<prim::Fn<void(bool, const std::string &)>> pendingOne, pendingTwo;
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        if (!pendingOne)
+            pendingOne.emplace(std::move(done));
+        else
+            pendingTwo.emplace(std::move(done));
+    };
+    auto *hooks = app().platform().testHooks();
+    const auto openMove = [&](Ts ts) {
+        e.list->runMenuAction(ts, MessageList::kMoveToThread);
+        REQUIRE(e.win->topPopup() != nullptr);
+        hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+        hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    };
+    openMove(one);
+    openMove(two);
+    REQUIRE(until([&] { return pendingOne.has_value() && pendingTwo.has_value(); }));
+    model::Store       otherStore;
+    otherStore.workspaceId = "T0OTHER";
+    DownloadingBackend otherBackend(otherStore, app().platform());
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    (*pendingOne)(true, "");
+    (*pendingTwo)(false, "channel_not_found");
+    pendingOne.reset();
+    pendingTwo.reset();
+    pump(4);
+    CHECK(otherBackend.removes == 0);
+    CHECK(errors.empty());
+    CHECK(e.store.findMessage(eng, one) != nullptr);
+    CHECK(e.store.findMessage(eng, two) != nullptr);
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+}
+
+TEST("actions: a move-to-thread callback after teardown is dropped") {
+    model::Store       a, b;
+    auto               backendA = std::make_unique<DownloadingBackend>(a, app().platform());
+    DownloadingBackend backendB(b, app().platform());
+    ImageCache         images{app().platform()};
+    Context            ctx{app(), a, *backendA, images};
+    model::User        me;
+    me.id          = "U1";
+    me.displayName = "Me";
+    a.me           = a.addUser(me);
+    model::Conversation conv;
+    conv.id   = "C1";
+    conv.name = "general";
+    const ConvRef c = a.addConversation(std::move(conv));
+    const Ts      rootTs  = model::Ts(100) * 1000000;
+    const Ts      mineTs  = model::Ts(200) * 1000000;
+    const Ts      mine2Ts = model::Ts(300) * 1000000;
+    std::vector<model::Message> page;
+    model::Message root;
+    root.ts   = rootTs;
+    root.user = a.me;
+    root.text = "root";
+    model::Message mine;
+    mine.ts   = mineTs;
+    mine.user = a.me;
+    mine.text = "mine";
+    model::Message mine2;
+    mine2.ts   = mine2Ts;
+    mine2.user = a.me;
+    mine2.text = "mine two";
+    page.push_back(std::move(root));
+    page.push_back(std::move(mine));
+    page.push_back(std::move(mine2));
+    a.addPage(c, std::move(page));
+    plat::WindowDesc d;
+    d.size        = {800, 600};
+    auto win      = std::make_unique<ui::Window>(d);
+    std::optional<prim::Fn<void(bool, const std::string &)>> pending;
+    backendA->onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        pending.emplace(std::move(done));
+    };
+    std::vector<std::string> errors;
+    ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    auto *hooks = app().platform().testHooks();
+    const auto openMove = [&](Ts ts) {
+        showMoveToThreadDialog(ctx, *win, c, ts, {rootTs});
+        REQUIRE(win->topPopup() != nullptr);
+        hooks->injectKey(win->native(), plat::Key::Enter, true);
+        hooks->injectKey(win->native(), plat::Key::Enter, false);
+    };
+    openMove(mineTs);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    auto first = std::move(*pending);
+    pending.reset();
+    openMove(mine2Ts);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    auto second = std::move(*pending);
+    pending.reset();
+    // The originating backend is gone and the slots point at another one:
+    // its late settlements must be dropped without touching anything.
+    ctx.backend.setTarget(backendB);
+    ctx.store.setTarget(b);
+    backendA.reset();
+    first(false, "cancelled");
+    second(true, "");
+    pump(2);
+    CHECK(backendB.removes == 0);
+    CHECK(errors.empty());
+    CHECK(a.findMessage(c, mineTs) != nullptr);
+    CHECK(a.findMessage(c, mine2Ts) != nullptr);
+}
+
+TEST("actions: delete and reminder dialogs stay with the workspace they opened in") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    bool          sent = false;
+    e.backend.send(eng, "delete me", 0, [&](bool ok, const std::string &) { sent = ok; });
+    REQUIRE(until([&] { return sent; }));
+    const Ts mine = sentTs(e.store, eng, "delete me");
+    model::Store       otherStore;
+    DownloadingBackend otherBackend(otherStore, app().platform());
+
+    auto *del = static_cast<ui::Dialog *>(showDeleteMessageDialog(e.ctx, *e.win, eng, mine));
+    REQUIRE(del != nullptr);
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    del->accept();
+    pump(2);
+    CHECK(otherBackend.removes == 0);
+    CHECK(e.store.findMessage(eng, mine) != nullptr);
+
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+    auto *rem = static_cast<ui::Dialog *>(showReminderDialog(e.ctx, *e.win, eng, mine));
+    REQUIRE(rem != nullptr);
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    rem->accept();
+    pump(2);
+    CHECK(otherBackend.remindersSet == 0);
+    CHECK(e.store.reminderAt(eng, mine) == 0);
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+}
+
 // ── Remote images ───────────────────────────────────────────────────────────
+
 
 namespace {
 
@@ -7968,13 +8192,16 @@ TEST("messages: dismissed previews, folded images and expanded cards clear on sw
     CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
     CHECK_FALSE(e.list->attachmentHidden(copy, 0));
 
-    // The key sets stay bounded: adding past the cap drops the oldest.
+    // The key sets stay bounded: adding past the cap drops the oldest,
+    // keeping the recent entries rather than clearing everything.
     for (int i = 1; i <= 5000; ++i)
         e.list->toggleImage(model::Ts(i), 0, 0);
     CHECK_FALSE(e.list->imageCollapsed(model::Ts(1), 0, 0));
+    CHECK(e.list->imageCollapsed(model::Ts(4000), 0, 0));
     CHECK(e.list->imageCollapsed(model::Ts(5000), 0, 0));
     for (int i = 1; i <= 5000; ++i)
         e.list->toggleUnfurl(model::Ts(i), 0);
     CHECK_FALSE(e.list->unfurlExpanded(model::Ts(1), 0));
+    CHECK(e.list->unfurlExpanded(model::Ts(4000), 0));
     CHECK(e.list->unfurlExpanded(model::Ts(5000), 0));
 }

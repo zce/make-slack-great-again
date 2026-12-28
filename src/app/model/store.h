@@ -13,6 +13,7 @@
 #include "app/model/types.h"
 
 #include "prim/fn.h"
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -562,6 +563,7 @@ private:
     std::vector<Usergroup>                       _usergroups;
     std::unordered_map<std::string, std::string> _channelNames;
     std::unordered_map<std::string, UserRef>     _linkedAuthors; // "conv/ts"
+    std::deque<std::string>                      _channelNameOrder, _linkedAuthorOrder;
     const Message                      *_arrived        = nullptr;
     ConvRef                             _visibleConv       = kNoConv;
     Ts                                  _visibleFirstTs    = 0;

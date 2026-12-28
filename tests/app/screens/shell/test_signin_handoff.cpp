@@ -1,4 +1,5 @@
 #include "app/screens/messages/image_cache.h"
+#include "app/slack/slack_backend.h"
 #include "base/process.h"
 #include "base/str.h"
 #include "plat/testing.h"
@@ -542,5 +543,97 @@ TEST("sign-in handoff: converting to session skips removed or already-session ta
     CHECK_STR(slack::fromRecord(*c).cookie, "xoxd-shared");
     CHECK(settings.slackSession);
     CHECK(accounts.store().active() == keyS);
+}
+
+TEST("sign-in handoff: a retired backend's late token refresh cannot overwrite new credentials") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "auth.test":{"ok":true,"team_id":"TROT","team":"Rot Co","user_id":"UME",
+                         "url":"https://files.slack.com/"},
+            "users.conversations":{"ok":true,"channels":[],"response_metadata":{"next_cursor":""}}
+        })")
+            .ok()
+    );
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    ui::Window          win(plat::WindowDesc{});
+    shell::Shell        sh(ctx, win, settings, {});
+    net::Client         client(app->platform());
+    shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+
+    slack::Credentials oldCreds;
+    oldCreds.teamId       = "TROT";
+    oldCreds.teamName     = "Rot Co";
+    oldCreds.token        = "xoxp-old";
+    oldCreds.refreshToken = "xoxe-1";
+    oldCreds.workspaceUrl = "https://files.slack.com/";
+    oldCreds.iconUrl      = "https://example.test/rot.png";
+    const auto rec = slack::toRecord(oldCreds);
+    const auto key = rec.key();
+    accounts.store().save(rec);
+    accounts.store().setActive(key);
+    accounts.start();
+    REQUIRE(waitLocal(*app, [&] { return sh.signedIn() && !sh.waiting(); }));
+    const auto slackBackend = [&](const std::string &k) -> slack::SlackBackend * {
+        for (const auto &w : sh.liveWorkspaces())
+            if (w.key == k)
+                return static_cast<slack::SlackBackend *>(w.backend);
+        return nullptr;
+    };
+    slack::SlackBackend *oldBe = slackBackend(key);
+    REQUIRE(oldBe != nullptr);
+    REQUIRE(bool(oldBe->onCredentialsChanged));
+
+    // Retire the old running workspace and sign in again on fresh credentials
+    // before its deferred destruction runs.
+    accounts.signOut(key);
+    slack::Credentials fresh = oldCreds;
+    fresh.token              = "xoxp-fresh";
+    fresh.refreshToken       = "xoxe-2";
+    fresh.cookie             = "xoxd-fresh";
+    fresh.workspaceUrl       = "https://files2.slack.com/";
+    accounts.store().save(slack::toRecord(fresh));
+    accounts.store().setActive(key);
+    accounts.start();
+    slack::SlackBackend *liveBe = slackBackend(key);
+    REQUIRE(liveBe != nullptr);
+    REQUIRE(liveBe != oldBe);
+
+    // A late refresh from the retired backend must not write back its token.
+    slack::Credentials stale = oldCreds;
+    stale.token              = "xoxp-stale";
+    stale.refreshToken       = "xoxe-9";
+    stale.cookie             = "xoxd-old";
+    stale.expiresAt          = base::nowSecs() + 43200;
+    oldBe->onCredentialsChanged(stale);
+    const auto *nowRec = accounts.store().find(key);
+    REQUIRE(nowRec != nullptr);
+    slack::Credentials now = slack::fromRecord(*nowRec);
+    CHECK_STR(now.token, "xoxp-fresh");
+    CHECK_STR(now.refreshToken, "xoxe-2");
+    CHECK_STR(now.cookie, "xoxd-fresh");
+
+    // A live backend's refresh still saves the rotated credentials.
+    slack::Credentials rotated = fresh;
+    rotated.token              = "xoxp-rotated";
+    rotated.refreshToken       = "xoxe-3";
+    rotated.expiresAt          = base::nowSecs() + 43200;
+    REQUIRE(bool(liveBe->onCredentialsChanged));
+    liveBe->onCredentialsChanged(rotated);
+    nowRec = accounts.store().find(key);
+    REQUIRE(nowRec != nullptr);
+    now = slack::fromRecord(*nowRec);
+    CHECK_STR(now.token, "xoxp-rotated");
+    CHECK_STR(now.refreshToken, "xoxe-3");
+    pumpLocal(*app, 50);
+    accounts.signOut(key);
 }
 #endif

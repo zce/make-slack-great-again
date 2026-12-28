@@ -1396,6 +1396,90 @@ TEST("slack cache: optimistic saved items and reminders persist before saved.lis
     wipe();
 }
 
+TEST("slack cache: optimistic saved items survive the first saved.list after a warm start") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts      confirmed = model::parseTs("1800000000.000100");
+    const Ts      bookmark  = model::parseTs("1700000001.000000");
+    const Ts      reminder  = model::parseTs("1700000002.000000");
+    const int64_t duePast   = base::nowSecs() - 1;
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 0, "date_created": 1}]}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, confirmed) != nullptr; }, 5000));
+        bool loaded = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { loaded = true; });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        e.be->setSaved(c, bookmark, true);
+        e.be->setReminder(c, reminder, duePast);
+        REQUIRE(e.store.findSaved(c, bookmark));
+        REQUIRE(e.store.findSaved(c, reminder));
+        REQUIRE(pumpUntil([&] { return count("saved.add") >= 2; }));
+        REQUIRE(pumpUntil([&] {
+            const auto *it = e.store.findSaved(c, reminder);
+            return it && it->fired;
+        }, 3000));
+        CHECK(!e.due.empty());
+        fakeslack::pumpFor(100);
+        CHECK(e.store.savedList().size() == 3);
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        const auto *bm = again.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        const auto *rm = again.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+        CHECK(again.store.findSaved(c, confirmed) != nullptr);
+        // First saved.list after the warm start lacks both optimistic items
+        // and updates the server-confirmed item authoritatively.
+        const int before = count("saved.list");
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 1900000000, "date_created": 2}]}})");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil(
+            [&] {
+                const auto *it = again.store.findSaved(c, confirmed);
+                return count("saved.list") > before && it && it->due == 1900000000;
+            },
+            5000
+        ));
+        fakeslack::pumpFor(150);
+        bm = again.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        rm = again.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+        CHECK(again.store.reminderAt(c, reminder) == duePast);
+        CHECK(again.due.empty());
+    }
+    {
+        Env third(false);
+        REQUIRE(third.warm);
+        const ConvRef c = third.conv("C1");
+        REQUIRE(c != kNoConv);
+        const auto *bm = third.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        const auto *rm = third.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+    }
+    wipe();
+}
+
 TEST("slack cache: unsaving a server-listed item does not resurrect it") {
     if (!haveServer())
         return;
@@ -1419,6 +1503,14 @@ TEST("slack cache: unsaving a server-listed item does not resurrect it") {
         REQUIRE(again.warm);
         const ConvRef c = again.conv("C1");
         REQUIRE(c != kNoConv);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
+        // Even if the server still lists it on the first refresh after the
+        // warm start, a locally unsaved item must not come back.
+        const int before = count("saved.list");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil([&] { return count("saved.list") > before; }, 5000));
+        fakeslack::pumpFor(150);
         CHECK(again.store.findSaved(c, ts) == nullptr);
         CHECK(again.store.reminderAt(c, ts) == 0);
     }

@@ -1252,11 +1252,24 @@ struct SlackBackend::Write {
     }
 
     // ── Deleting ────────────────────────────────────────────────────────────
+    // What a refused delete needs to put back exactly: the message and the
+    // root/conversation state from before the optimistic removal, including
+    // reply fields the server knew but whose replies were never loaded.
+    struct Restore {
+        model::Message              message;
+        Ts                          root        = 0;
+        uint32_t                    replyCount  = 0;
+        Ts                          latestReply = 0;
+        std::vector<model::UserRef> replyUsers;
+        uint32_t                    unread      = 0;
+        uint32_t                    mentions    = 0;
+        bool                        hasConv     = false;
+    };
     // chat.delete is idempotent (a repeat answers message_not_found), so it
     // goes as a read does: an ambiguous failure is sent again, a bounded
     // number of times. `restore` is the removed copy, put back if Slack
     // refuses.
-    void deleteMessage(ConvRef conv, Ts ts, std::shared_ptr<model::Message> restore) {
+    void deleteMessage(ConvRef conv, Ts ts, std::shared_ptr<Restore> restore) {
         b.readCall(
             "chat.delete",
             net::formEncode({{"channel", b.convId(conv)}, {"ts", model::formatTs(ts)}}),
@@ -1276,19 +1289,22 @@ struct SlackBackend::Write {
         );
     }
 
-    void putBack(ConvRef conv, model::Message m) {
-        const Ts                    root = m.isReply() ? m.threadTs : 0;
+    void putBack(ConvRef conv, Restore restore) {
+        const Ts                    root = restore.message.isReply() ? restore.message.threadTs : 0;
         std::vector<model::Message> page;
-        page.push_back(std::move(m));
+        page.push_back(std::move(restore.message));
         store().addPage(conv, std::move(page)); // a page: no unread bump
-        if (root) {                             // addPage leaves the root's derived fields alone
-            const auto timeline = store().threadTimeline(conv, root);
-            const Ts   latest   = timeline.empty() ? 0 : timeline.back()->ts;
-            store().updateMessage(conv, root, [latest](model::Message &r) {
-                ++r.replyCount;
-                r.latestReply = latest;
+        if (root && restore.root) // addPage leaves the root's derived fields alone
+            store().updateMessage(conv, restore.root, [&restore](model::Message &r) {
+                r.replyCount  = restore.replyCount;
+                r.latestReply = restore.latestReply;
+                r.replyUsers  = restore.replyUsers;
             });
-        }
+        if (restore.hasConv)
+            store().updateConversation(conv, [&restore](model::Conversation &c) {
+                c.unread   = restore.unread;
+                c.mentions = restore.mentions;
+            });
     }
 
     // ── Saved items (saved.*: "Save for later" and "Remind me") ─────────────
@@ -1304,6 +1320,7 @@ struct SlackBackend::Write {
         const bool                     wasListed = item != nullptr;
         const int64_t wasAt = item ? item->savedAt : 0, wasItemDue = item ? item->due : 0;
         store().setSaved(conv, ts, on, due);
+        b.savedChangedLocal(conv, ts, on);
         b.savedChanged();
         std::string form = net::formEncode(
             {{"item_type", "message"}, {"item_id", b.convId(conv)}, {"ts", model::formatTs(ts)}}
@@ -1342,6 +1359,7 @@ struct SlackBackend::Write {
                         y.saved = wasSaved;
                     });
                 store().setReminderAt(conv, ts, wasDue);
+                b.savedChangedLocal(conv, ts, wasListed);
                 b.savedChanged();
             }
         );
@@ -1613,9 +1631,25 @@ void SlackBackend::remove(ConvRef conv, Ts ts) {
     std::erase_if(_write->confirmed, [&](const Write::Confirmed &c) {
         return c.conv == conv && c.server == ts;
     });
-    std::shared_ptr<model::Message> restore;
-    if (const model::Message *m = _store.findMessage(conv, ts))
-        restore = std::make_shared<model::Message>(m->clone());
+    std::shared_ptr<Write::Restore> restore;
+    if (const model::Message *m = _store.findMessage(conv, ts)) {
+        restore          = std::make_shared<Write::Restore>();
+        restore->message = m->clone();
+        const Ts replyRoot = m->isReply() ? m->threadTs : 0;
+        if (replyRoot && replyRoot != ts)
+            if (const model::Message *r = _store.findMessage(conv, replyRoot)) {
+                restore->root        = replyRoot;
+                restore->replyCount  = r->replyCount;
+                restore->latestReply = r->latestReply;
+                restore->replyUsers  = r->replyUsers;
+            }
+        if (conv < _store.conversationCount()) {
+            const model::Conversation &cv = _store.conversation(conv);
+            restore->unread               = cv.unread;
+            restore->mentions             = cv.mentions;
+            restore->hasConv              = true;
+        }
+    }
     _store.removeMessage(conv, ts);
     _write->deleteMessage(conv, ts, std::move(restore));
 }

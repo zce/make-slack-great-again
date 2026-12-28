@@ -333,10 +333,14 @@ void Store::clear() {
     _redactedSections.clear();
     _sectionsComplete = false;
     _sectionsDirty    = false; // the next confirmed snapshot is a new state
+    // _sectionsConfirmedRev stays monotonic across clears: observers compare
+    // it to avoid re-pruning a snapshot they already handled.
     ++_sectionsRev;
     _usergroups.clear();
     _channelNames.clear();
     _linkedAuthors.clear();
+    _channelNameOrder.clear();
+    _linkedAuthorOrder.clear();
     ++_localRev;
     ++_groupRev;
     _unreadThreads        = 0;
@@ -345,6 +349,7 @@ void Store::clear() {
 #ifdef MSGA_MULTIBACKEND
     _unreadThreadMentions = 0;
     _directElsewhere      = false;
+    directScope.clear();
 #endif
     _unreadActivity       = 0;
     _keysAnyCase.clear();
@@ -1452,8 +1457,12 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
         if (Message *root = findMessage(ref, replyThread)) {
             if (root->replyCount)
                 --root->replyCount;
-            const auto timeline = threadTimeline(ref, replyThread);
-            root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            // Keep a newer reply the server reported even if its body was
+            // never loaded; only recompute when this was the latest one.
+            if (root->latestReply <= ts) {
+                const auto timeline = threadTimeline(ref, replyThread);
+                root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            }
             emit({ChangeKind::Update, ref, 0, replyThread});
         }
         recountUnread(c);
@@ -1475,8 +1484,10 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
         if (Message *root = findMessage(ref, thread)) {
             if (root->replyCount)
                 --root->replyCount;
-            const auto timeline = threadTimeline(ref, thread);
-            root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            if (root->latestReply <= ts) {
+                const auto timeline = threadTimeline(ref, thread);
+                root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            }
             emit({ChangeKind::Remove, ref, thread, ts});
             emit({ChangeKind::Update, ref, 0, thread});
             return true;
@@ -2032,23 +2043,31 @@ void Store::setLinkedAuthor(std::string_view conv, std::string_view ts, UserRef 
     if (conv.empty() || ts.empty() || u == kNoUser)
         return;
     const std::string key = str::concat({conv, "/", ts});
-    if (_linkedAuthors.find(key) == _linkedAuthors.end() &&
-        _linkedAuthors.size() >= kMaxResolvedLookupCache)
-        _linkedAuthors.clear();
+    if (_linkedAuthors.find(key) == _linkedAuthors.end()) {
+        while (_linkedAuthors.size() >= kMaxResolvedLookupCache && !_linkedAuthorOrder.empty()) {
+            std::string oldest = std::move(_linkedAuthorOrder.front());
+            _linkedAuthorOrder.pop_front();
+            _linkedAuthors.erase(oldest);
+        }
+        _linkedAuthorOrder.push_back(key);
+    }
     _linkedAuthors[std::move(key)] = u;
 }
 
 void Store::setChannelName(std::string id, std::string name) {
-    if (_channelNames.find(id) == _channelNames.end() &&
-        _channelNames.size() >= kMaxResolvedLookupCache) {
-        _channelNames.clear();
-        ++_textRev;
-        textUnlisted();
-        _channelNames[std::move(id)] = std::move(name);
-        emit({ChangeKind::Users});
-        return;
+    std::vector<std::string> evicted;
+    if (_channelNames.find(id) == _channelNames.end()) {
+        while (_channelNames.size() >= kMaxResolvedLookupCache && !_channelNameOrder.empty()) {
+            std::string oldest = std::move(_channelNameOrder.front());
+            _channelNameOrder.pop_front();
+            _channelNames.erase(oldest);
+            evicted.push_back(std::move(oldest));
+        }
+        _channelNameOrder.push_back(id);
     }
     ++_textRev;
+    for (const std::string &old : evicted)
+        logText(TextChange::Kind::Channel, old);
     logText(TextChange::Kind::Channel, id);
     _channelNames[std::move(id)] = std::move(name);
     emit({ChangeKind::Users});

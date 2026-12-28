@@ -3838,13 +3838,6 @@ std::string Shell::bookmarkKey(ConvRef conv) const {
     return str::concat({st.workspaceId, "/", st.conversation(conv).id});
 }
 
-bool Shell::workspaceCached(const std::string &workspaceId) const {
-    for (const auto &r : _running)
-        if (r->store->workspaceId == workspaceId)
-            return true;
-    return _running.empty() && _signedIn && _ctx.store().workspaceId == workspaceId;
-}
-
 const std::vector<model::Bookmark> &Shell::bookmarks() const {
     static const std::vector<model::Bookmark> kNone;
     if (_current == kNoConv)
@@ -3856,28 +3849,44 @@ const std::vector<model::Bookmark> &Shell::bookmarks() const {
 // Read as a conversation opens; again only once they are 5 minutes old, so
 // going back and forth between conversations asks nothing.
 void Shell::lookUpBookmarks(ConvRef conv) {
-    const auto &c   = _ctx.store().conversation(conv);
-    const bool  app = c.kind == model::ConvKind::Dm && _ctx.store().user(c.dmUser).bot;
-    if (!_ctx.backend().capabilities().bookmarks || app)
+    model::Store   &st  = _ctx.store();
+    model::Backend &be  = _ctx.backend();
+    const auto     &c   = st.conversation(conv);
+    const bool      app = c.kind == model::ConvKind::Dm && st.user(c.dmUser).bot;
+    if (!be.capabilities().bookmarks || app)
         return;
     const std::string key = bookmarkKey(conv);
     const int64_t     now = base::nowSecs();
     if (const auto it = _bookmarks.find(key); it != _bookmarks.end() && now - it->second.at < 300)
         return;
-    _bookmarks[key].at       = now; // asked: not again while this one runs
-    // The backend can outlive this shell (a test's restart): the answer
-    // checks it is still here; a detached workspace's late answer is dropped.
+    _bookmarks[key].at = now; // asked: not again while this one runs
+    // Bind the answer to the Store and Backend that issued it: the backend
+    // can outlive this shell (a test's restart), and another workspace may be
+    // open by the time it answers. Its late answer is dropped and left
+    // retryable when that Store is still alive, never applied to the current
+    // workspace's backend or cache.
     std::weak_ptr<int> life = _alive;
-    const std::string  ws   = _ctx.store().workspaceId;
-    _ctx.backend().loadBookmarks(
-        conv, [this, life, key, ws](bool ok, std::vector<model::Bookmark> items) {
-            if (life.expired() || !workspaceCached(ws))
+    const std::string  ws   = st.workspaceId;
+    be.loadBookmarks(
+        conv,
+        [this, life, key, ws, st = &st, be = &be, conv](
+            bool ok, std::vector<model::Bookmark> items
+        ) {
+            if (life.expired())
                 return;
+            const bool current =
+                st == &_ctx.store() && be == &_ctx.backend() && st->workspaceId == ws;
+            if (!current) {
+                if (storeAlive(st))
+                    if (const auto it = _bookmarks.find(key); it != _bookmarks.end())
+                        it->second.at = 0; // unknown: ask again when it is current
+                return;
+            }
             if (!ok) {
                 _bookmarks[key].at = 0; // unknown: ask again on the next open
                 return;
             }
-            lookUpWorkflowTitles(items);
+            lookUpWorkflowTitles(ws, st, be, conv, items);
             _bookmarks[key].items = std::move(items);
             if (_current != kNoConv && bookmarkKey(_current) == key)
                 updateHeader();
@@ -4017,11 +4026,34 @@ void Shell::showWorkflowsMenu() {
 
 // A bookmark keeps the title it had when it was made: the workflows' titles
 // (and descriptions, the menu's hints) as they are now, once per workspace.
-void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
-    if (!_ctx.backend().capabilities().workflows)
+void Shell::lookUpWorkflowTitles(
+    const std::string &ws, model::Store *st, model::Backend *be, model::ConvRef conv,
+    const std::vector<model::Bookmark> &items
+) {
+    if (!st || !be || !be->capabilities().workflows)
         return;
-    const std::string   ws   = _ctx.store().workspaceId;
     std::weak_ptr<int> life = _alive;
+    const auto         drop = [this, life, ws, st, be](const std::string &key) {
+        if (life.expired())
+            return;
+        if (st != &_ctx.store() || be != &_ctx.backend() || st->workspaceId != ws) {
+            if (storeAlive(st)) {
+                bool dropped = false;
+                if (const auto it = _workflowInfo.find(key);
+                    it != _workflowInfo.end() && it->second.title.empty()) {
+                    _workflowInfo.erase(it); // unknown: ask again when it is current
+                    dropped = true;
+                }
+                if (dropped) {
+                    const std::string prefix = ws + "/";
+                    for (auto &[k, b] : _bookmarks)
+                        if (k.starts_with(prefix))
+                            b.at = 0; // reopen reloads the bookmarks/titles
+                }
+            }
+            return;
+        }
+    };
     for (const model::Bookmark &b : items) {
         if (b.workflow.empty())
             continue;
@@ -4029,9 +4061,12 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
         if (_workflowInfo.count(key))
             continue;
         _workflowInfo[key] = {b.workflow, {}, {}}; // asked: not again
-        _ctx.backend().lookUpWorkflow(b.workflow, [this, life, key, ws](model::WorkflowLink w) {
-            if (life.expired() || !workspaceCached(ws))
+        be->lookUpWorkflow(b.workflow, [this, life, key, ws, st, be, drop](model::WorkflowLink w) {
+            if (life.expired() || st != &_ctx.store() || be != &_ctx.backend() ||
+                st->workspaceId != ws) {
+                drop(key);
                 return;
+            }
             if (w.title.empty()) {
                 _workflowInfo.erase(key); // unknown: ask again another time
                 return;
@@ -4041,20 +4076,26 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
         });
     }
     // The featured ones' descriptions.
-    if (_current != kNoConv && _current < _ctx.store().conversationCount())
-        for (const model::WorkflowLink &w : _ctx.store().conversation(_current).featuredWorkflows) {
+    if (conv != kNoConv && conv < st->conversationCount())
+        for (const model::WorkflowLink &w : st->conversation(conv).featuredWorkflows) {
             const std::string key = ws + "/" + w.trigger;
             if (_workflowInfo.count(key))
                 continue;
             _workflowInfo[key] = {w.trigger, {}, {}};
-            _ctx.backend().lookUpWorkflow(w.trigger, [this, life, key, ws](model::WorkflowLink x) {
-                if (life.expired() || !workspaceCached(ws))
-                    return;
-                if (x.title.empty())
-                    _workflowInfo.erase(key);
-                else
-                    _workflowInfo[key] = std::move(x);
-            });
+            be->lookUpWorkflow(
+                w.trigger,
+                [this, life, key, ws, st, be, drop](model::WorkflowLink x) {
+                    if (life.expired() || st != &_ctx.store() || be != &_ctx.backend() ||
+                        st->workspaceId != ws) {
+                        drop(key);
+                        return;
+                    }
+                    if (x.title.empty())
+                        _workflowInfo.erase(key);
+                    else
+                        _workflowInfo[key] = std::move(x);
+                }
+            );
         }
 }
 

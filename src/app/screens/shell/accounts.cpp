@@ -566,12 +566,16 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
         };
         // Dead credentials found by any later call: the same as at connect().
         backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
-        // A refresh rotated the token: this workspace's record keeps the new one.
-        backend->onCredentialsChanged = [this, key](const slack::Credentials &c) {
-            if (const auth::WorkspaceRecord *x = _store.find(key)) {
-                auth::WorkspaceRecord rec = *x;
-                rec.auth                  = slack::toRecord(c).auth;
-                _store.save(std::move(rec));
+        // A refresh rotated the token: this workspace's record keeps the new
+        // one. A retired backend (restart, conversion, auth loss) must not
+        // write its late answer over the replacement's credentials.
+        backend->onCredentialsChanged = [this, key, serial](const slack::Credentials &c) {
+            if (Running *x = bySerial(serial); !x || x->key != key)
+                return;
+            if (const auth::WorkspaceRecord *rec = _store.find(key)) {
+                auth::WorkspaceRecord updated = *rec;
+                updated.auth                  = slack::toRecord(c).auth;
+                _store.save(std::move(updated));
             }
         };
         backend->setAppConfig(

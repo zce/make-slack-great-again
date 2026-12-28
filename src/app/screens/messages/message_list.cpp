@@ -3788,8 +3788,8 @@ bool MessageList::has(const std::vector<Key> &v, Key k) {
 
 void MessageList::remember(std::vector<Key> &v, Key k) {
     constexpr size_t kMaxUiStateKeys = 4096;
-    if (v.size() >= kMaxUiStateKeys)
-        v.clear();
+    while (v.size() >= kMaxUiStateKeys)
+        v.erase(v.begin()); // drop the oldest, keep recent UI state
     v.push_back(k);
 }
 
@@ -3852,9 +3852,14 @@ void MessageList::dismissAttachment(Ts ts, size_t index) {
     std::weak_ptr<char>      alive = _alive;
     Context                 &ctx   = _ctx;
     const ConvRef            conv  = _conv;
+    Backend                 *be    = &ctx.backend();
+    Store                   *st    = &ctx.store();
     _ctx.backend().deleteAttachment(
-        conv, ts, id, [this, alive, &ctx, ts, conv, key](bool ok, const std::string &err) {
+        conv, ts, id,
+        [this, alive, &ctx, ts, conv, key, be, st](bool ok, const std::string &err) {
             if (!ok) {
+                if (&ctx.backend() != be || &ctx.store() != st)
+                    return; // the deletion belongs to a workspace that was left
                 if (ctx.backend.onError)
                     ctx.backend.onError(arg(tr("Couldn't remove the preview (%1)."), err));
                 if (alive.expired() || conv != _conv)
@@ -3870,7 +3875,8 @@ void MessageList::dismissAttachment(Ts ts, size_t index) {
                 }
                 return;
             }
-            if (alive.expired() || conv != _conv)
+            if (alive.expired() || conv != _conv || &ctx.backend() != be ||
+                &ctx.store() != st)
                 return;
             std::erase_if(_dismissed, [ts](const Key &k) { return k.ts == ts; });
             rowChanged(ts);

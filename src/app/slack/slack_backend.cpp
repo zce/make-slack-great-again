@@ -340,8 +340,12 @@ struct SlackBackend::Read {
     std::unordered_set<std::string>          serverStars;
     bool                                     savedUnavailable = false, savedPrimed = false;
     std::unordered_map<std::string, int64_t> serverSaved; // "conv:ts" → due (0 = none)
+    // Locally cancelled saved items not yet seen absent from saved.list:
+    // keep them removed instead of resurrecting from a stale answer.
+    std::unordered_set<std::string>          localUnsaved;
     void                                     refreshStarred();
     void                                     refreshSaved();
+    void                                     noteLocalSaved(ConvRef c, Ts ts, bool saved);
 
     // ── Sidebar sections (users.channelSections.*, session tokens only) ─────
     bool                                         sectionsUnavailable = false;
@@ -2521,20 +2525,39 @@ void SlackBackend::Read::refreshSaved() {
                 s.setSaved(c, ts, saved, due, savedAt); // + the Saved messages page
             };
             for (const auto &[c, ts, created] : refs) {
-                const std::string k  = threadKey(c, ts);
-                const auto        it = serverSaved.find(k);
-                if (!savedPrimed || it == serverSaved.end() || it->second != fresh[k])
+                const std::string k     = threadKey(c, ts);
+                const auto        it    = serverSaved.find(k);
+                const bool        known = it != serverSaved.end();
+                const auto       *item  = s.findSaved(c, ts);
+                const bool        have  = item != nullptr;
+                if (localUnsaved.count(k))
+                    continue; // cancelled here: a stale server answer must not resurrect it
+                if (known && !have)
+                    continue; // locally removed a confirmed item: keep it removed
+                if (known && have && item->due != it->second && fresh[k] == it->second)
+                    continue; // local reminder change waits until the server catches up
+                if (!savedPrimed || !known || it->second != fresh[k] || !have)
                     apply(c, ts, true, fresh[k], created);
             }
             for (const auto &[k, due] : serverSaved)
-                if (!fresh.count(k))
+                if (!fresh.count(k)) {
                     apply(keyConv(k), keyTs(k), false, 0, 0);
+                    localUnsaved.erase(k);
+                }
             serverSaved = std::move(fresh);
             savedPrimed = true;
             extrasChanged();
             armReminders();
         }
     );
+}
+
+void SlackBackend::Read::noteLocalSaved(ConvRef c, Ts ts, bool saved) {
+    const std::string k = threadKey(c, ts);
+    if (saved)
+        localUnsaved.erase(k);
+    else
+        localUnsaved.insert(k);
 }
 
 // The messages still waiting to be posted. A session lists the web client's
@@ -2830,7 +2853,7 @@ SlackBackend::Read::mapPage(ConvRef c, const json::Value &arr, bool topLevel) {
             m.saved = old->saved;
             m.preserveBroadcastContext(*old);
         } else
-            m.saved = serverSaved.count(threadKey(c, m.ts)) > 0;
+            m.saved = s.findSaved(c, m.ts) != nullptr;
         page.push_back(std::move(m));
     }
     model::sortByTs(page);
@@ -3158,6 +3181,18 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
         }
         w.endArray();
     }
+    // The server-confirmed baseline and local cancellations are separate from
+    // the Store's (possibly optimistic) saved items, so a warm restart's
+    // first saved.list removes only what the server had confirmed and keeps
+    // local-only saves/reminders until they are confirmed or cancelled.
+    w.endArray().key("savedServer").beginArray();
+    for (const auto &[k, due] : serverSaved)
+        if (!conv(k).empty())
+            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).value(due).endArray();
+    w.endArray().key("savedCancelled").beginArray();
+    for (const std::string &k : localUnsaved)
+        if (!conv(k).empty())
+            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).endArray();
     w.endArray().key("followed").beginArray();
     for (const std::string &k : followed)
         if (!conv(k).empty())
@@ -3199,7 +3234,8 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
 void SlackBackend::Read::loadExtras(const json::Value &x) {
     for (const json::Value v : x["saved"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer()) {
-            serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
+            // Legacy caches without savedServer carry no confirmation mark:
+            // treat their items as local (retained) until saved.list confirms.
             // Saved messages lists it before the first saved.list answers.
             s.setSavedItem(c, v[1].integer(), true, v[2].integer(), v[3].integer());
             if (v[4].boolean())
@@ -3219,6 +3255,14 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
                 s.setSavedPreview(c, m.ts, &m);
             }
         }
+    if (x["savedServer"].isArray())
+        for (const json::Value v : x["savedServer"])
+            if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
+                serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
+    if (x["savedCancelled"].isArray())
+        for (const json::Value v : x["savedCancelled"])
+            if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
+                localUnsaved.insert(threadKey(c, v[1].integer()));
     for (const json::Value v : x["followed"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
             followed.insert(threadKey(c, v[1].integer()));
@@ -5120,6 +5164,11 @@ void SlackBackend::savedChanged() {
         return;
     _read->extrasChanged();
     rearmReminders();
+}
+
+void SlackBackend::savedChangedLocal(ConvRef conv, Ts ts, bool saved) {
+    if (_read)
+        _read->noteLocalSaved(conv, ts, saved);
 }
 
 void SlackBackend::noteRateLimited(const std::string &method, int64_t secs) {

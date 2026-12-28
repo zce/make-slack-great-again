@@ -678,9 +678,11 @@ private:
     // (a bookmark keeps the title it was made with).
     std::unordered_map<std::string, model::WorkflowLink> _workflowInfo;
     bool                                                 _workflowStarting = false;
-    void                  lookUpWorkflowTitles(const std::vector<model::Bookmark> &items);
+    void                  lookUpWorkflowTitles(
+        const std::string &ws, model::Store *st, model::Backend *be, model::ConvRef conv,
+        const std::vector<model::Bookmark> &items
+    );
     std::string           bookmarkKey(model::ConvRef conv) const;
-    bool                  workspaceCached(const std::string &workspaceId) const;
     void                  pruneAlertedUnread(int64_t now);
 
     model::ConvRef              _current = model::kNoConv;

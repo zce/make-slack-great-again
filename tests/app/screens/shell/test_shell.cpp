@@ -10255,6 +10255,170 @@ TEST("workspaces: detaching drops cached bookmarks and workflow titles") {
     }));
 }
 
+TEST("workspaces: a bookmark answer from a background workspace uses only its own backend") {
+    TwoWorkspaces w;
+    int           loadsA = 0, lookA = 0, lookB = 0;
+    std::optional<fake::FakeBackend::BookmarksDone> pendingA, pendingB;
+    const auto bookmarks = [] {
+        std::vector<Bookmark> items;
+        Bookmark              link;
+        link.id    = "l1";
+        link.title = "A link";
+        link.link  = "https://example.test";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b1";
+        wf.title    = "Bookmarked workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+        return items;
+    };
+    w.fa.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loadsA;
+        if (loadsA == 1) {
+            pendingA.emplace(std::move(done));
+            return;
+        }
+        auto items = bookmarks();
+        app().platform().post([done = std::move(done), items = std::move(items)]() mutable {
+            done(true, std::move(items));
+        });
+    };
+    w.fb.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        pendingB.emplace(std::move(done));
+    };
+    w.fa.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++lookA;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "A workflow", {}});
+        });
+    };
+    w.fb.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++lookB;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "B workflow", {}});
+        });
+    };
+    // Force A's bookmark request to stay pending while we switch to B.
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, w.a, w.fa);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return loadsA >= 1 && pendingA.has_value(); }));
+
+    // Switch to B and open its conversation; its bookmark answer waits too.
+    w.show(kKeyB);
+    w.sh->open(w.b.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return pendingB.has_value(); }));
+
+    // Release A's late answer: it must not query or cache into B.
+    (*pendingA)(true, bookmarks());
+    pendingA.reset();
+    pump(10);
+    CHECK(lookB == 0);
+    CHECK(lookA == 0);
+    CHECK(w.sh->workflowItems().empty());
+
+    // B's own answer then queries B's backend and shows B's title, proving
+    // A's late answer left nothing in B's workflow cache.
+    (*pendingB)(true, bookmarks());
+    pendingB.reset();
+    REQUIRE(until([&] {
+        return lookB == 1 && w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "B workflow";
+    }));
+    CHECK(lookA == 0);
+
+    // Back to A: the discarded answer left it retryable and its title shows.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] {
+        return loadsA >= 2 && lookA == 1 && w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "A workflow";
+    }));
+    REQUIRE(w.sh->bookmarkItems().size() == 1);
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "A link");
+}
+
+TEST("workspaces: a bookmark answer for a replaced Store is dropped") {
+    TwoWorkspaces w;
+    int           loadsA = 0, looksReplacement = 0;
+    std::optional<fake::FakeBackend::BookmarksDone> pendingA, pendingNew;
+    const auto withWorkflow = [] {
+        std::vector<Bookmark> items;
+        Bookmark              link;
+        link.id    = "l1";
+        link.title = "Old link";
+        link.link  = "https://old.example";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b1";
+        wf.title    = "Old workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+        return items;
+    };
+    w.fa.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loadsA;
+        pendingA.emplace(std::move(done));
+    };
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, w.a, w.fa);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return loadsA >= 1 && pendingA.has_value(); }));
+
+    auto a2  = std::make_unique<Store>();
+    auto fa2 = std::make_unique<LiveFake>(*a2, app().platform());
+    fa2->setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
+    bool connected = false;
+    fa2->connect([&](bool ok, const std::string &) { connected = ok; });
+    for (int i = 0; i < 200 && !connected; ++i)
+        app().pump(5);
+    REQUIRE(connected);
+    a2->workspaceId = "T0LUMEN";
+    fa2->onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        pendingNew.emplace(std::move(done));
+    };
+    fa2->onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++looksReplacement;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "Replacement workflow", {}});
+        });
+    };
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, *a2, *fa2);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->leaveWorkspace();
+    w.ctx.backend.setTarget(*fa2);
+    w.ctx.store.setTarget(*a2);
+    w.sh->setWorkspaces(
+        {{kKeyA, "T0LUMEN", "Lumen Studio", "", false},
+         {kKeyB, "T0SECOND", "Second Co", "", false}},
+        kKeyA
+    );
+    w.sh->setSignedIn(true);
+    w.sh->setLive(true);
+    w.sh->workspaceChanged();
+    w.sh->open(a2->findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return pendingNew.has_value(); }));
+
+    // The old Store is gone; a same-workspace-id replacement must not get
+    // its backend queried or its bookmark/workflow caches filled.
+    (*pendingA)(true, withWorkflow());
+    pendingA.reset();
+    pump(10);
+    CHECK(looksReplacement == 0);
+    CHECK(w.sh->bookmarkItems().empty());
+    CHECK(w.sh->workflowItems().empty());
+
+    w.sh->detachWorkspace(kKeyA);
+    w.ctx.backend.setTarget(w.fa);
+    w.ctx.store.setTarget(w.a);
+    fa2.reset();
+    a2.reset();
+}
+
 TEST("notifications: reading a channel releases its once-until-read claim") {
     TwoWorkspaces w;
     plat::Event   e;

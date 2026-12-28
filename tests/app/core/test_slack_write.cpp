@@ -440,6 +440,59 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     CHECK(e.store.findMessage(e.general, e.old)->latestReply == replyTs);
 }
 
+TEST("slack write: a refused delete restores server-known root reply state") {
+    if (!haveServer())
+        return;
+    Env e;
+    // The root knows a newer reply the Store never loaded; only an older
+    // broadcast reply is loaded here.
+    const Ts earlier = model::parseTs("1700000000.000050");
+    const Ts newer   = model::parseTs("1800000000.000099");
+    model::Message broadcast;
+    broadcast.ts               = earlier;
+    broadcast.threadTs         = e.old;
+    broadcast.user             = e.mira;
+    broadcast.text             = "hi <@UME>";
+    broadcast.extras().subtype = "thread_broadcast";
+    e.store.addMessage(e.general, std::move(broadcast));
+    e.store.updateMessage(e.general, e.old, [&](model::Message &r) {
+        r.replyCount  = 5;
+        r.latestReply = newer;
+        r.replyUsers  = {e.mira, e.me};
+    });
+    REQUIRE(e.store.conversation(e.general).unread == 1);
+    REQUIRE(e.store.conversation(e.general).mentions == 1);
+
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, earlier);
+    CHECK(e.store.findMessage(e.general, earlier) == nullptr);
+    // Optimistically removing an earlier reply must not move latestReply back
+    // from the newer reply the server already reported.
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == newer);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 4);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, earlier) != nullptr; }));
+    const model::Message *root = e.store.findMessage(e.general, e.old);
+    REQUIRE(root != nullptr);
+    CHECK(root->replyCount == 5);
+    CHECK(root->latestReply == newer);
+    REQUIRE(root->replyUsers.size() == 2);
+    CHECK(root->replyUsers[0] == e.mira);
+    CHECK(root->replyUsers[1] == e.me);
+    CHECK(e.store.conversation(e.general).unread == 1);
+    CHECK(e.store.conversation(e.general).mentions == 1);
+
+    // A successful delete keeps the newer server-known latestReply and drops
+    // only the deleted reply.
+    e.be->remove(e.general, earlier);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, earlier) == nullptr; }));
+    pumpFor(80);
+    root = e.store.findMessage(e.general, e.old);
+    REQUIRE(root != nullptr);
+    CHECK(root->replyCount == 4);
+    CHECK(root->latestReply == newer);
+    CHECK(e.store.conversation(e.general).unread == 0);
+}
+
 TEST("slack write: replying in a thread follows it") {
     if (!haveServer())
         return;
