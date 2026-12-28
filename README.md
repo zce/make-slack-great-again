@@ -1,6 +1,6 @@
 # Make Slack Great Again (zce fork)
 
-> **Slack-focused fork.** Claude Code workspaces and agent sessions are not included in this build. This fork follows [upstream](https://github.com/punarinta/make-slack-great-again), with changes isolated for easier synchronization. This README is the canonical guide to the fork's behavior, setup, build, maintenance and releases.
+> **Slack-focused fork.** Claude Code workspaces and agent sessions are not included in this build. This fork follows [upstream](https://github.com/punarinta/make-slack-great-again), with changes isolated for easier synchronization. This README is the canonical guide to setup, build, maintenance and releases; long-term product decisions and divergence boundaries are recorded in [docs/FORK_DECISIONS.md](docs/FORK_DECISIONS.md).
 
 A fast native Slack client built in C++, on its own platform, network and graphics layers: no Electron, no web view, no GUI toolkit.
 
@@ -20,7 +20,7 @@ This fork keeps the upstream native C++ Slack client and concentrates its change
 - Kept Slack-native messaging features and the independent **Summarize down** capability; removing the agent integration does not remove ordinary Slack bot messages.
 - Kept upstream changes reviewable: upstream updates are pulled on a branch and reviewed through a PR, never applied automatically to `dev`.
 
-Implementation: [#3](https://github.com/zce/make-slack-great-again/pull/3), [#8](https://github.com/zce/make-slack-great-again/pull/8), [#1](https://github.com/zce/make-slack-great-again/pull/1).
+Implementation: [#1](https://github.com/zce/make-slack-great-again/pull/1), [#3](https://github.com/zce/make-slack-great-again/pull/3), [#8](https://github.com/zce/make-slack-great-again/pull/8), [#50](https://github.com/zce/make-slack-great-again/pull/50).
 
 ### Navigation and conversation workflow
 
@@ -53,7 +53,7 @@ Implementation: [#6](https://github.com/zce/make-slack-great-again/pull/6), [#14
 - Distinguished genuine live arrivals from history, cache and backfill updates so loading older content or opening an old link does not replay desktop notifications.
 - Added RTM typing indicators and richer presence/DND status. In session-sign-in mode, message delivery continues to use polling; the RTM connection is used for presence/typing behavior, not as a replacement message-delivery transport.
 
-Implementation: [#15](https://github.com/zce/make-slack-great-again/pull/15), [#16](https://github.com/zce/make-slack-great-again/pull/16), [#19](https://github.com/zce/make-slack-great-again/pull/19), [#21](https://github.com/zce/make-slack-great-again/pull/21).
+Implementation: [#15](https://github.com/zce/make-slack-great-again/pull/15), [#16](https://github.com/zce/make-slack-great-again/pull/16), [#19](https://github.com/zce/make-slack-great-again/pull/19), [#21](https://github.com/zce/make-slack-great-again/pull/21), [#40](https://github.com/zce/make-slack-great-again/pull/40), [#65](https://github.com/zce/make-slack-great-again/pull/65), [#67](https://github.com/zce/make-slack-great-again/pull/67), [#72](https://github.com/zce/make-slack-great-again/pull/72), [#97](https://github.com/zce/make-slack-great-again/pull/97).
 
 ### Slack links and message navigation
 
@@ -61,7 +61,7 @@ Implementation: [#15](https://github.com/zce/make-slack-great-again/pull/15), [#
 - Improved permalink parsing and navigation for older messages, thread roots and exact replies, including workspace/channel context, ordered history loading and cancellation of stale navigation requests.
 - The command line can open an unmodified Slack HTTPS permalink. MSGA does not take over every HTTPS link in the browser by default.
 
-Implementation: [#2](https://github.com/zce/make-slack-great-again/pull/2), [#9](https://github.com/zce/make-slack-great-again/pull/9), [#33](https://github.com/zce/make-slack-great-again/pull/33).
+Implementation: [#2](https://github.com/zce/make-slack-great-again/pull/2), [#9](https://github.com/zce/make-slack-great-again/pull/9), [#33](https://github.com/zce/make-slack-great-again/pull/33), [#76](https://github.com/zce/make-slack-great-again/pull/76), [#98](https://github.com/zce/make-slack-great-again/pull/98).
 
 ### Linux desktop integration
 
@@ -78,7 +78,7 @@ Implementation: [#5](https://github.com/zce/make-slack-great-again/pull/5), [#7]
 ### Independent CI and releases
 
 - Maintains a fork-specific SemVer release sequence independently of upstream's application version.
-- CI builds Linux with GCC and Clang and builds the Windows x86_64 production executable with MSYS2/MinGW. The Linux jobs run the test suite; the Windows job validates the portable release build and checks that it has no MinGW runtime DLL dependency.
+- CI builds Linux with GCC and Clang, builds the optional Multibackend variant on Linux and Windows, and builds the Windows x86_64 production executable with MSYS2/MinGW. The Linux GCC/Clang jobs run the test suite; the Windows job validates the portable release build and checks that it has no MinGW runtime DLL dependency.
 - Public releases are manually triggered and publish the Linux and Windows production artifacts from a successful CI run for the exact selected `dev` commit; checksums are verified before publishing.
 - The upstream in-app updater is disabled so it cannot replace the fork build.
 
@@ -125,7 +125,7 @@ MSGA accepts Slack message permalinks and the native Slack URI routes for openin
 - **Slack HTTPS permalink:** `https://<workspace>.slack.com/archives/<channel>/p<timestamp>?thread_ts=<root-ts>&cid=<channel>`
 - **MSGA message permalink:** the same path under `msga://`, for example `msga://<workspace>.slack.com/archives/<channel>/p<timestamp>?thread_ts=<root-ts>&cid=<channel>`.
 - **MSGA thread link:** `msga://thread/<channel>/<root-ts>`.
-- **Slack native routes:** `slack://open?team=<team-id>`, `slack://channel?team=<team-id>&id=<channel-id>`, and `slack://user?team=<team-id>&id=<user-id>`. A channel route may also include `message=<timestamp>` and `thread_ts=<root-ts>` to open a specific reply. The same `open`, `channel` and `user` routes are accepted under `msga://`.
+- **Slack native routes:** `slack://open?team=<team-id>`, `slack://channel?team=<team-id>&id=<channel-id>`, `slack://user?team=<team-id>&id=<user-id>`, `slack://app?team=<team-id>&id=<app-id>&tab=<tab>`, `slack://file?team=<team-id>&id=<file-id>` and `slack://share-file?team=<team-id>&id=<file-id>`. A channel route may also include `message=<timestamp>` and `thread_ts=<root-ts>` to open a specific reply. The same `open`, `channel`, `user`, `app`, `file` and `share-file` routes are accepted under `msga://`.
 
 A reply's timestamp follows `p` in the path. `thread_ts` identifies its parent, and `cid` is optional. MSGA waits for the workspace named in the link during startup, loads the thread or pages back through channel history, then highlights the requested row. A refreshed cache can move that row, so MSGA checks its position again after loading. If the initial load fails, **Retry** keeps the original destination. Opening another conversation or message link supersedes the pending jump.
 
@@ -145,7 +145,7 @@ xdg-mime default msga.desktop x-scheme-handler/slack
 xdg-mime query default x-scheme-handler/slack
 ```
 
-Use the original value from the first command to restore the previous handler. Slack's `slack://app`, `slack://file` and `slack://share-file` routes are not implemented.
+Use the original value from the first command to restore the previous handler.
 
 ## Network proxy on Linux
 
@@ -276,7 +276,12 @@ For the source layout and the size rules, see [src/README.md](src/README.md).
 
 ## Maintaining this fork
 
-This section is the source of truth for fork-specific development, upstream updates, CI and release operations. Keep these instructions here rather than maintaining a second fork guide.
+This section documents fork-specific development, upstream update mechanics, CI and release operations. It does not replace the product decision record:
+
+- **[docs/FORK_DECISIONS.md](docs/FORK_DECISIONS.md)** owns long-term fork product behavior, removed scope and divergence boundaries.
+- **[.opencode/skills/msga-upstream-sync.md](.opencode/skills/msga-upstream-sync.md)** owns the `/upstream-sync` and `/upstream-sync-integrate` method, decision hierarchy and verification workflow.
+
+Update the decisions document when MSGA makes a new long-term product decision, re-evaluate an entry when upstream provides an equivalent capability, and leave it alone for implementation-only changes that preserve behavior.
 
 ### Branches and upstream updates
 
@@ -288,8 +293,8 @@ This section is the source of truth for fork-specific development, upstream upda
 
 The `.github/workflows/ci.yml` workflow runs on pull requests, pushes to `dev` and manual dispatches:
 
-- **Pull requests:** Ubuntu 24.04/GCC builds and runs the full test suite; Ubuntu 24.04/Clang performs a compile check. The GCC job uploads a test-enabled Linux executable. The Windows x86_64/MinGW job builds the portable executable, verifies that it has no MinGW runtime DLL dependencies, and uploads it with its checksum for manual testing. Both PR artifacts have 14-day retention; Windows CTest is not run.
-- **Dev pushes and manual runs:** both Linux compiler jobs run the full test suite. CTest starts with four workers; tests sharing global resources must declare `RESOURCE_LOCK` or `RUN_SERIAL`. The Windows job also builds and validates the portable executable.
+- **Pull requests:** Ubuntu 24.04/GCC builds and runs the full test suite; Ubuntu 24.04/Clang compiles the same target set without running tests on PRs. The GCC job uploads a test-enabled Linux executable. The Ubuntu 24.04/GCC Multibackend job builds `msga` and the app tests and runs the Mattermost/shared-text test subset. The Windows x86_64/MinGW job builds the portable executable, verifies that it has no MinGW runtime DLL dependencies, compiles the optional Multibackend variant, and uploads the standard executable with its checksum for manual testing. Both PR artifacts have 14-day retention; Windows CTest is not run.
+- **Dev pushes and manual runs:** both Linux compiler jobs run the full test suite; the Multibackend job runs its filtered test subset. CTest starts with four workers; tests sharing global resources must declare `RESOURCE_LOCK` or `RUN_SERIAL`. The Windows job also builds and validates the portable executable and Multibackend variant.
 - **Successful dev pushes:** the GCC job makes a separate production build with tests, demo and upstream self-update disabled, then uploads the dynamically linked Linux x86_64 executable, SHA256 checksum and `DEPENDENCIES.txt`. The Windows job uploads `msga-windows-x86_64.exe` with its SHA256 checksum. Both production artifacts have 30-day retention.
 - Actions are pinned to reviewed commit SHAs. Keep PR test artifacts and production release artifacts distinct.
 
@@ -332,6 +337,7 @@ The upstream in-app updater must remain disabled: it downloads from `msga.app` a
 ### Contribution notes
 
 - Keep fork-specific changes focused and preserve Slack messaging, credentials, notifications and message routing.
+- Read [docs/FORK_DECISIONS.md](docs/FORK_DECISIONS.md) before changing fork-specific behavior; update it when a long-term product decision changes or becomes obsolete.
 - Remove unwanted integrations end-to-end after tracing their contracts, UI, background work, tests and assets; hiding an entry point alone does not remove the integration from the binary.
 - The optional **Summarize down** feature is independent of Claude Code agent sessions and voice dictation, and remains supported.
 

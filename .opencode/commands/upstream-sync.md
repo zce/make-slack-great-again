@@ -7,6 +7,8 @@ Read and follow the exact Skill file:
 
 .opencode/skills/msga-upstream-sync.md
 
+Also read the authoritative product decisions and divergence boundaries in `docs/FORK_DECISIONS.md`; the Skill defines the sync method, while that document defines the MSGA behavior and scope to preserve.
+
 Do not look for a directory-based SKILL.md path.
 
 Run the workflow in REVIEW mode.
@@ -32,13 +34,13 @@ Account for every commit SHA. Group the review by logical upstream change/PR, av
 
 ## 3. Apply the decision policy
 
-For every logical change group, apply the Skill's decision hierarchy:
+For every logical change group, apply the Skill's decision hierarchy and `docs/FORK_DECISIONS.md`:
 
-- Preserve established MSGA product/UI behavior.
+- Preserve established MSGA product/UI behavior recorded in the decisions document.
 - Adopt compatible upstream behavior and implementation.
-- Adapt upstream code where it conflicts with MSGA contracts.
+- Adapt upstream code where it conflicts with a documented MSGA decision.
 - Prefer upstream implementations over duplicate fork implementations.
-- Preserve fork behavior only when it is an explicit contract or demonstrably stronger.
+- Preserve fork behavior only when it is a documented decision or demonstrably stronger.
 - Do not reintroduce deliberately removed product scope.
 - Adopt compatible new upstream capabilities by default.
 
