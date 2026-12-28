@@ -1038,6 +1038,138 @@ TEST("slack realtime: a message reopening a closed DM counts its unread badge") 
     CHECK(e.store.conversation(d).mentions == 1);
 }
 
+TEST("slack realtime: a closed DM's unloaded thread reply reopens and counts it") {
+    if (!haveServer())
+        return;
+    Env e(false, true, {}, R"({"conversations.close": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef d = e.conv("D1");
+    REQUIRE(d != kNoConv);
+    REQUIRE(pumpUntil([&] { return e.store.conversation(d).unread >= 4; }, 3000));
+    const model::UserRef mira = e.store.findUser("UMIRA");
+    const Ts      root = model::parseTs("1800000000.000100");
+    model::Message rootMsg;
+    rootMsg.ts       = root;
+    rootMsg.threadTs = root;
+    rootMsg.user     = mira;
+    rootMsg.text     = "dm root";
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    e.store.addPage(d, std::move(page));
+    e.store.updateConversation(d, [root](model::Conversation &c) {
+        c.unread   = 0;
+        c.mentions = 0;
+        c.lastRead = root;
+    });
+    e.be->leave(d);
+    REQUIRE(pumpUntil([&] { return count("conversations.close") == 1; }));
+    pumpFor(100);
+    REQUIRE(!e.store.conversation(d).member);
+    REQUIRE(e.store.replies(d, root) == nullptr);
+    const Ts        replyTs = model::parseTs("1800000000.000700");
+    int             arrived = 0;
+    bool            memberAtArrival = false;
+    const auto      obs = e.store.observe(d, [&](const model::Change &ch) {
+        if (ch.kind == model::ChangeKind::Arrived && ch.ts == replyTs) {
+            ++arrived;
+            memberAtArrival = e.store.conversation(d).member;
+        }
+    });
+    const std::string event =
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"dm thread reply",)"
+        R"("ts":"1800000000.000700","thread_ts":"1800000000.000100"})";
+    REQUIRE(push(envelope("env-dm-thread-unloaded", event)));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(d, root)->replyCount == 1; }));
+    CHECK(arrived == 1);
+    CHECK(memberAtArrival);
+    CHECK(e.store.conversation(d).member);
+    CHECK(e.store.conversation(d).latest >= replyTs);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+    // A redelivery does not count again.
+    REQUIRE(push(envelope("env-dm-thread-unloaded-dup", event)));
+    pumpFor(150);
+    CHECK(e.store.findMessage(d, root)->replyCount == 1);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+    e.store.unobserve(obs);
+}
+
+TEST("slack realtime: a closed DM's loaded thread reply reopens and counts it") {
+    if (!haveServer())
+        return;
+    Env e(false, true, {}, R"({"conversations.close": {"ok": true}})");
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef d = e.conv("D1");
+    REQUIRE(d != kNoConv);
+    REQUIRE(pumpUntil([&] { return e.store.conversation(d).unread >= 4; }, 3000));
+    const model::UserRef mira = e.store.findUser("UMIRA");
+    const Ts      root = model::parseTs("1800000000.000100");
+    const Ts      prev = model::parseTs("1800000000.000300");
+    model::Message rootMsg;
+    rootMsg.ts          = root;
+    rootMsg.threadTs    = root;
+    rootMsg.user        = mira;
+    rootMsg.text        = "dm root";
+    rootMsg.replyCount  = 1;
+    rootMsg.latestReply = prev;
+    model::Message prevMsg;
+    prevMsg.ts       = prev;
+    prevMsg.threadTs = root;
+    prevMsg.user     = mira;
+    prevMsg.text     = "earlier reply";
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    page.push_back(std::move(prevMsg));
+    e.store.addPage(d, std::move(page));
+    REQUIRE(e.store.replies(d, root) && e.store.replies(d, root)->size() == 1);
+    e.store.updateConversation(d, [root](model::Conversation &c) {
+        c.unread   = 0;
+        c.mentions = 0;
+        c.lastRead = root;
+    });
+    e.be->leave(d);
+    REQUIRE(pumpUntil([&] { return count("conversations.close") == 1; }));
+    pumpFor(100);
+    REQUIRE(!e.store.conversation(d).member);
+    const Ts   replyTs = model::parseTs("1800000000.000700");
+    int        arrived = 0;
+    bool       memberAtArrival = false;
+    const auto obs = e.store.observe(d, [&](const model::Change &ch) {
+        if (ch.kind == model::ChangeKind::Append && ch.live && ch.thread == root) {
+            ++arrived;
+            memberAtArrival = e.store.conversation(d).member;
+        }
+    });
+    REQUIRE(push(envelope(
+        "env-dm-thread-loaded",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"dm thread reply",)"
+        R"("ts":"1800000000.000700","thread_ts":"1800000000.000100"})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(d, replyTs) != nullptr; }));
+    CHECK(arrived == 1);
+    CHECK(memberAtArrival);
+    CHECK(e.store.conversation(d).member);
+    CHECK(e.store.conversation(d).latest >= replyTs);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+    CHECK(e.store.replies(d, root)->size() == 2);
+    CHECK(e.store.findMessage(d, root)->replyCount == 2);
+    CHECK(e.store.findMessage(d, root)->latestReply == replyTs);
+    // The redelivered event finds the loaded reply and counts nothing more.
+    REQUIRE(push(envelope(
+        "env-dm-thread-loaded-dup",
+        R"({"type":"message","channel":"D1","user":"UMIRA","text":"dm thread reply",)"
+        R"("ts":"1800000000.000700","thread_ts":"1800000000.000100"})"
+    )));
+    pumpFor(150);
+    CHECK(e.store.conversation(d).unread == 1);
+    CHECK(e.store.conversation(d).mentions == 1);
+    e.store.unobserve(obs);
+}
+
 TEST("slack realtime: a roster reload without activity fields keeps cached and swept badges") {
     if (!haveServer())
         return;

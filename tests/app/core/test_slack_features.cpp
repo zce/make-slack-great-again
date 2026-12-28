@@ -495,6 +495,50 @@ TEST("slack features: the Threads entry — unread from the feed, read by markTh
     CHECK(e.store.unreadThreads() == 0);
 }
 
+TEST("slack features: a lower feed read cursor relights an unread thread") {
+    if (!haveServer())
+        return;
+    Env e;
+    const Ts root = model::parseTs("1800000000.000100");
+    const Ts high = model::parseTs("1800000002.000100");
+    ctl("POST",
+        "/_ctl/script",
+        R"({"method": "subscriptions.thread.getView", "responses": [
+          {"ok": true, "total_unread_replies": 0, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME",
+                          "text": "root", "last_read": "1800000002.000100"},
+             "latest_replies": []}]},
+          {"ok": true, "total_unread_replies": 1, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME",
+                          "text": "root", "last_read": "1800000000.000200"},
+             "unread_replies": [{"ts": "1800000002.000100", "user": "UMIRA",
+                                 "text": "late reply <@UME>",
+                                 "thread_ts": "1800000000.000100"}]}]}]})");
+    bool sawHigh = false, lateArrived = false;
+    const auto obs = e.store.observe(model::Store::kAnyConv, [&](const model::Change &ch) {
+        if (ch.kind == model::ChangeKind::ThreadRead && ch.thread == root && ch.ts == high)
+            sawHigh = true;
+        if (ch.kind == model::ChangeKind::Arrived && ch.ts == high)
+            lateArrived = true;
+    });
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(pumpUntil([&] { return sawHigh; }, 3000));
+    CHECK(e.store.unreadThreads() == 0);
+    const uint32_t unread0   = e.store.conversation(c).unread;
+    const uint32_t mentions0 = e.store.conversation(c).mentions;
+    // The other client's Mark unread: the feed returns a lower last_read and
+    // the reply again as unread. The late reply past the rolled-back floor is
+    // delivered as news, not treated as already read.
+    REQUIRE(pumpUntil([&] { return e.store.unreadThreads() == 1; }, 4000));
+    CHECK(e.store.unreadThreads(c) == 1);
+    CHECK(lateArrived);
+    CHECK(e.store.conversation(c).unread == unread0 + 1);
+    CHECK(e.store.conversation(c).mentions == mentions0 + 1);
+    e.store.unobserve(obs);
+}
+
 TEST("slack features: an old thread feed cannot clear a pending Mark unread") {
     if (!haveServer())
         return;

@@ -1219,7 +1219,20 @@ void Store::addMessage(ConvRef ref, Message m) {
              atEnd ? 1u : 0u}
         );
     };
+    bool openedDirect = false;
     if (thread) {
+        // A thread reply in a closed DM/group DM reopens it like a top-level
+        // message: visible in the list, with the newer activity.
+        if (c.isDirect()) {
+            if (!c.member) {
+                c.member     = true;
+                openedDirect = true;
+            }
+            if (c.latest < ts) {
+                c.latest     = ts;
+                openedDirect = true;
+            }
+        }
         Message   *root       = findMessage(ref, thread);
         auto      &list       = *listFor(c, thread, true);
         const bool atEnd      = list.empty() || ts > list.back().ts;
@@ -1253,6 +1266,8 @@ void Store::addMessage(ConvRef ref, Message m) {
         if (removed.channel) {
             recountUnread(c);
             emit({ChangeKind::Remove, ref, 0, ts});
+            emit({ChangeKind::Meta, ref});
+        } else if (openedDirect) {
             emit({ChangeKind::Meta, ref});
         }
     } else {

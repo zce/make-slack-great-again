@@ -441,11 +441,11 @@ void Shell::maybeNotify(
                                 hasEntry ? it->second.at : 0,
                                 now,
                                 c.lastRead,
-                                root != 0
+                                !channelVisible
                             ))
                 return;
             if (!sameMsg) {
-                _alertedUnread[tag] = {m.ts, now};
+                _alertedUnread[tag] = {m.ts, now, channelVisible};
                 if (_alertedUnread.size() > kMaxAlertedUnread)
                     pruneAlertedUnread(now);
             }
@@ -532,7 +532,9 @@ void Shell::noteThreadRead(
     if (!root || !upTo)
         return;
     ThreadReadFloor &f = _threadReadFloors[threadReadKey(key, convId, root)];
-    f.ts               = std::max(f.ts, upTo);
+    // The cursor can move back when another client marks the thread unread;
+    // a late reply past the new cursor is news again.
+    f.ts               = upTo;
     f.at               = base::nowSecs();
     if (_threadReadFloors.size() <= kMaxThreadReadFloors)
         return;
@@ -573,17 +575,36 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
         return;
     // Remember the thread cursor even when there is no notification to take
     // back yet: a delayed live event or a deferred name resolution may arrive
-    // after the gate check that preceded this read.
-    if (thread)
+    // after the gate check that preceded this read. A lower ThreadRead is a
+    // remote Mark unread: move the floor back but do not treat it as a new
+    // read to withdraw notifications.
+    bool threadRollback = false;
+    if (thread) {
+        threadRollback = upTo < threadReadFloor(key, c.id, root);
         noteThreadRead(key, c.id, root, upTo);
+        if (threadRollback)
+            return;
+    }
     // A thread's read lifts its "once until read" hold; a channel read drops
-    // its root=0 claim (another client's read must not leave stale holds).
+    // its channel-visible claims (top-level and broadcast replies), never a
+    // thread-only reply's claim.
     if (!_alertedUnread.empty()) {
-        const auto it = _alertedUnread.find(
-            str::concat({key, "\x1F", c.id, "\x1F", thread ? std::to_string(root) : "0"})
-        );
-        if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
-            _alertedUnread.erase(it);
+        if (thread) {
+            const auto it = _alertedUnread.find(
+                str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)})
+            );
+            if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
+                _alertedUnread.erase(it);
+        } else {
+            const std::string prefix = str::concat({key, "\x1F", c.id, "\x1F"});
+            for (auto it = _alertedUnread.begin(); it != _alertedUnread.end();) {
+                if (it->first.starts_with(prefix) && it->second.onChannel &&
+                    isAlertCoveredByRead(it->second.ts, upTo))
+                    it = _alertedUnread.erase(it);
+                else
+                    ++it;
+            }
+        }
     }
     if (_notified.empty())
         return;

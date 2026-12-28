@@ -2389,4 +2389,75 @@ TEST("slack read: an open loaded thread's live refresh does not double its reply
     e.store.unobserve(obs);
 }
 
+TEST("slack read: a live refresh does not inject an unloaded thread's history") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, /*session=*/false);
+    const Ts root   = model::parseTs("1700000200.000200");
+    const Ts first  = model::parseTs("1700000250.000250");
+    const Ts second = model::parseTs("1700000300.000300");
+    set(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 2,
+         "latest_reply": "1700000300.000300"}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(e.history(c, 0));
+    REQUIRE(e.store.replies(c, root) == nullptr);
+    const model::Message *heldRoot = e.store.findMessage(c, root);
+    REQUIRE(heldRoot);
+    REQUIRE(heldRoot->replyCount == 2);
+    REQUIRE(heldRoot->latestReply == second);
+    const uint32_t unread0   = e.store.conversation(c).unread;
+    const uint32_t mentions0 = e.store.conversation(c).mentions;
+    // The non-live load is still in flight when the open thread's poll sees
+    // the root tip and triggers a live refresh.
+    script("conversations.replies", R"([
+      {"ok": true, "__delay": 0.6, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 2,
+         "latest_reply": "1700000300.000300"},
+        {"type": "message", "ts": "1700000250.000250", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "first reply"},
+        {"type": "message", "ts": "1700000300.000300", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "second reply <@UME>"}]},
+      {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1700000200.000200", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "root", "reply_count": 2,
+         "latest_reply": "1700000300.000300"},
+        {"type": "message", "ts": "1700000250.000250", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "first reply"},
+        {"type": "message", "ts": "1700000300.000300", "thread_ts": "1700000200.000200",
+         "user": "UMIRA", "text": "second reply <@UME>"}]}
+    ])");
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.conv == c)
+            ++arrivals;
+    });
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+    e.be->setActiveConversation(c, root);
+    REQUIRE(pumpUntil([&] {
+        const auto *replies = e.store.replies(c, root);
+        return replies && replies->size() == 2;
+    }, 3000));
+    REQUIRE(pumpUntil([&] { return loaded; }, 5000));
+    pumpFor(200);
+    CHECK(Log().count("conversations.replies") >= 2); // the live refresh ran too
+    CHECK(arrivals == 0);
+    CHECK(e.store.conversation(c).unread == unread0);
+    CHECK(e.store.conversation(c).mentions == mentions0);
+    const auto *replies = e.store.replies(c, root);
+    REQUIRE(replies && replies->size() == 2);
+    CHECK((*replies)[0].ts == first);
+    CHECK((*replies)[1].ts == second);
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    CHECK(e.store.findMessage(c, root)->latestReply == second);
+    e.store.unobserve(obs);
+}
+
 #endif // !_WIN32

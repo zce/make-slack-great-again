@@ -2917,8 +2917,31 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
         model::Message              rootMsg;
         bool                        haveRoot = false;
         std::vector<char>           parentIsMe; // per reply
+        // A live refresh's pre-refresh baseline: what was already known
+        // before the thread load's own response can update the Store root.
+        Ts                          liveBase     = 0;
+        bool                        liveBaseline = false;
     };
     auto acc = std::make_shared<Acc>();
+    if (live) {
+        const std::vector<const model::Message *> have = s.threadTimeline(c, root);
+        for (size_t i = have.size(); i-- > 0;)
+            if (!have[i]->pending) {
+                acc->liveBase     = have[i]->ts;
+                acc->liveBaseline = true;
+                break;
+            }
+        if (!acc->liveBaseline)
+            if (const model::Message *rm = s.findMessage(c, root)) {
+                if (rm->latestReply) {
+                    acc->liveBase     = rm->latestReply;
+                    acc->liveBaseline = true;
+                } else if (rm->replyCount == 0) {
+                    acc->liveBase     = rm->ts;
+                    acc->liveBaseline = true;
+                }
+            }
+    }
     paginate(
         "conversations.replies",
         net::formEncode({{"channel", id}, {"ts", model::formatTs(root)}, {"limit", kHistoryLimit}}),
@@ -2975,11 +2998,22 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                     s.removeMessage(c, ts);
             }
             // A refresh of the open thread delivers replies past what we held
-            // before (even when the thread was root-only and held none).
-            if (live)
-                for (size_t i = 0; i < acc->replies.size(); ++i)
-                    if (acc->replies[i].ts > newest)
-                        inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
+            // before (even when the thread was root-only and held none). An
+            // unloaded thread with existing replies uses the pre-refresh root
+            // tip as its baseline; with no baseline at all the first response
+            // is an authoritative load, never a wave of arrivals.
+            if (live) {
+                Ts   floor    = newest;
+                bool injectOk = floor != 0;
+                if (!injectOk && acc->liveBaseline) {
+                    floor    = acc->liveBase;
+                    injectOk = true;
+                }
+                if (injectOk)
+                    for (size_t i = 0; i < acc->replies.size(); ++i)
+                        if (acc->replies[i].ts > floor)
+                            inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
+            }
             if (!acc->replies.empty())
                 s.addPage(c, std::move(acc->replies), true);
             // A root in the loaded history gets its thread fields refreshed;
@@ -4190,18 +4224,32 @@ bool SlackBackend::Read::feedThread(
         }
     }
     const bool protectedUnread = staleRead || threadUnreadPending.count(key) != 0;
-    // Read further on some client (here or elsewhere): its notifications go.
-    // An answer older than a local Mark unread is not such a read.
-    if (!protectedUnread)
-        if (Ts &seen = threadReadSeen[key]; lastRead > seen) {
-            seen = lastRead;
+    // Read on some client (here or elsewhere): its notifications go. The
+    // feed's cursor is authoritative both ways when no local Mark unread is
+    // pending: another client's Mark unread moves seen and the late-event
+    // floor back with it. An answer older than a local Mark unread is not
+    // such a read.
+    if (!protectedUnread) {
+        Ts &seen  = threadReadSeen[key];
+        Ts &floor = threadReadFloor[key];
+        if (lastRead > seen) {
+            seen      = lastRead;
             // Remember the read floor here too: a delayed live/reply event
             // delivered outside the feed (an open thread's catch-up, a
             // redelivered event) must not badge/count a reply already read.
-            Ts &floor = threadReadFloor[key];
             floor     = std::max(floor, lastRead);
             s.threadRead(c, root, lastRead);
+        } else if (lastRead < seen) {
+            // A remote Mark unread: roll both the cursor and the floor back
+            // so late replies past the new cursor count as unread again.
+            // Shell treats a lower ThreadRead as a rollback, not a new read.
+            seen  = lastRead;
+            floor = lastRead;
+            s.threadRead(c, root, lastRead);
+        } else if (floor < lastRead) {
+            floor = lastRead;
         }
+    }
     // The Threads entry: the feed's own read cursor or mine, whichever is
     // further; a pending local Mark unread keeps its lower floor.
     const Ts floor = protectedUnread ? threadReadFloor[key]
@@ -4768,6 +4816,21 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe, bo
         countUnread && !own && !threadRead && (cv.member || cv.isDirect()) && ts > lastRead;
     const bool                 isDm  = cv.isDirect();
     const bool                 muted = cv.muted || cv.notify == model::NotifyLevel::Nothing;
+    // A new live reply in a closed DM (loaded or not) brings it back before
+    // the arrival observers and the notification gate see it.
+    const auto reopenDirect = [&] {
+        if (own || !root || !cv.isDirect())
+            return;
+        const auto closedIt = closed.find(cv.id);
+        if (closedIt != closed.end()) {
+            closed.erase(closedIt);
+            extrasChanged();
+        }
+        s.updateConversation(c, [&](model::Conversation &x) {
+            x.member = true;
+            x.latest = std::max(x.latest, ts);
+        });
+    };
 
     if (root && !channelVisible && !s.replies(c, root)) {
         // The Store keeps no copy of a reply in an unloaded thread, so the
@@ -4781,6 +4844,7 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe, bo
             announcedReplies.erase(announcedOrder.front());
             announcedOrder.pop_front();
         }
+        reopenDirect();
         // The thread isn't loaded: count the reply on its root only (the
         // panel reads the whole thread when it opens).
         s.updateMessage(c, root, [&](model::Message &r) {
@@ -4793,6 +4857,7 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe, bo
         // Still news: what notifies.
         s.announceReply(c, m);
     } else {
+        reopenDirect();
         s.addMessage(c, std::move(m));
         // The open, focused chat marks it read as it
         // lands (the shell's observer, inside addMessage). The Store has

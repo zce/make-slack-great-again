@@ -10145,6 +10145,144 @@ TEST("notifications: reading a channel releases its once-until-read claim") {
     REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
 }
 
+TEST("notifications: a remote thread mark-unread lowers the late-reply floor") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      t1      = root + 1000;
+    const Ts      t2      = root + 2000;
+    w.fb.followedRoot     = root;
+    b.threadRead(general, root, t2);
+    pump();
+    b.threadRead(general, root, t1); // the other client's Mark unread
+    pump();
+    const uint64_t before = lastNotification(nullptr);
+    Message        reply;
+    reply.ts       = t2;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "late after unread";
+    b.announceReply(general, reply);
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a closed DM's thread reply reopens it and notifies") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    const Ts      root = b.conversation(dm).latest;
+    const Ts      ts   = root + 1000;
+    b.updateConversation(dm, [](Conversation &c) {
+        c.member   = false;
+        c.unread   = 0;
+        c.mentions = 0;
+    });
+    pump();
+    REQUIRE(!b.conversation(dm).member);
+    const uint64_t before = lastNotification(nullptr);
+    Message        reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "dm thread reply";
+    b.addMessage(dm, std::move(reply));
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    CHECK(b.conversation(dm).member);
+    CHECK(b.conversation(dm).latest >= ts);
+}
+
+TEST("notifications: once until read lifts a broadcast claim on channel read") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const Ts      root = b.conversation(general).latest;
+    const UserRef mira = b.findUser("U0MIRA");
+    w.fb.followedRoot  = root;
+    auto send          = [&](Ts ts) {
+        Message m;
+        m.ts               = ts;
+        m.threadTs         = root;
+        m.user             = mira;
+        m.text             = "broadcast news";
+        m.extras().subtype = "thread_broadcast";
+        b.addMessage(general, std::move(m));
+    };
+    const uint64_t before   = lastNotification(nullptr);
+    const Ts       firstTs  = root + 5000;
+    const Ts       secondTs = root + 6000;
+    const Ts       thirdTs  = root + 7000;
+    send(firstTs);
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first = lastNotification(nullptr);
+    w.settings.requestAttention = true;
+    bool asked                 = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked); // the first alert was with attention off
+    send(secondTs);
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Reading the channel clears a broadcast's channel-visible claim.
+    b.markRead(general, firstTs);
+    pump();
+    send(thirdTs);
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
+}
+
+TEST("notifications: once until read keeps a thread claim after channel read") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const Ts      root = b.conversation(general).latest;
+    const Ts      t1   = root + 1000;
+    const Ts      t2   = root + 2000;
+    const UserRef mira = b.findUser("U0MIRA");
+    w.fb.followedRoot  = root;
+    auto send          = [&](Ts ts) {
+        Message m;
+        m.ts       = ts;
+        m.threadTs = root;
+        m.user     = mira;
+        m.text     = "thread reply";
+        b.announceReply(general, m);
+    };
+    const uint64_t before = lastNotification(nullptr);
+    send(t1);
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first = lastNotification(nullptr);
+    // A channel read past the reply does not lift the thread-only hold.
+    b.markRead(general, t1 + 5000);
+    pump();
+    w.settings.requestAttention = true;
+    send(t2);
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    bool asked = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+}
+
 TEST("notifications: once-until-read claims are bounded") {
     TwoWorkspaces w;
     w.settings.notifyOnceUntilRead = true;

@@ -744,6 +744,7 @@ private:
     struct Alerted {
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs()
+        bool      onChannel = false; // a broadcast/top-level channel row
     };
     std::unordered_map<std::string, Alerted> _alertedUnread;
     plat::TimerId                            _notifySaveTimer = 0; // saveNotifiedSoon's
