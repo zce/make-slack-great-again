@@ -374,6 +374,9 @@ struct Conversation {
     bool                 hasMoreBefore = true; // older history exists on the server
     bool                 refreshingHead = false; // the cached history can still be replaced
 
+    bool canPageTo(Ts ts) const {
+        return hasMoreBefore && (messages.empty() || ts < messages.front().ts);
+    }
     bool        isDirect() const { return kind == ConvKind::Dm || kind == ConvKind::Group; }
     // Its last activity: the later of the newest message and my read mark.
     Ts          activity() const { return latest > lastRead ? latest : lastRead; }

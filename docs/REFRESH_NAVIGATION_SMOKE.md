@@ -53,13 +53,16 @@ relevant automated suite or manual check. Desktop checks require the actual laun
 With `MSGA_BUILD_TESTS=ON` and Python 3 available, run from the build directory:
 
 ```sh
-ctest --output-on-failure -R '^(core_mrkdwn|core_slack_read|core_slack_cache|messages_loading|messages_anchoring|shell_tests|shortcut_tests|mobile_tests|workspace_loading_tests|expired_workspace_tests)$'
+ctest --output-on-failure -R '^(core_mrkdwn|core_slack_read|core_slack_cache|core_slack_features|core_slack_write|messages_loading|messages_anchoring|shell_tests|shortcut_tests|mobile_tests|workspace_loading_tests|expired_workspace_tests)$'
 ```
 
 The startup tests pass the URL to the shell before the first frame, load a
 second page of replies and check both the exact row and its highlight. Another
 case opens a cached post, holds the latest history page until the first jump,
-then verifies the same post after cache replacement.
+then verifies the same post after cache replacement. Repeat the older broadcast
+check after opening Threads and after a refused delete. If a new mention appears
+in the thread count before the reply is available, expect one notification when
+the reply arrives and none for earlier mentions.
 
 ### Desktop acceptance
 

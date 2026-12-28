@@ -741,8 +741,7 @@ static Ts messageThread(const Conversation &c, const Message &m, bool allowDetac
         return 0;
     if (!m.isBroadcast())
         return m.threadTs;
-    const bool before = c.messages.empty() || m.ts < c.messages.front().ts;
-    return allowDetachedBroadcast && c.hasMoreBefore && before ? m.threadTs : 0;
+    return allowDetachedBroadcast && c.canPageTo(m.ts) ? m.threadTs : 0;
 }
 
 // Enforce one logical copy of a reply. Removing a stale copy does not
@@ -845,7 +844,7 @@ size_t Store::indexOf(ConvRef ref, Ts ts, Ts thread) const {
     return (it != list->end() && it->ts == ts) ? size_t(it - list->begin()) : SIZE_MAX;
 }
 
-void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) {
+void Store::addPage(ConvRef ref, std::vector<Message> page, PageSource source) {
     if (ref >= _convs.size() || page.empty())
         return;
     // A page after restart may confirm a previously unacknowledged local
@@ -877,7 +876,7 @@ void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) 
     for (Message &m : page) {
         if (const Message *old = findMessage(ref, m.ts)) {
             m.saved = old->saved;
-            if (threadReplies)
+            if (source == PageSource::ThreadReplies)
                 continue;
             if (m.isBroadcast())
                 m.mergeBroadcastReference(*old);
@@ -893,7 +892,7 @@ void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) 
     };
     std::vector<Group> groups;
     for (Message &m : page) {
-        const Ts thread = messageThread(c, m, threadReplies);
+        const Ts thread = messageThread(c, m, source != PageSource::History);
         auto     it     = std::find_if(groups.begin(), groups.end(), [thread](const Group &g) {
             return g.thread == thread;
         });
@@ -1208,9 +1207,9 @@ void Store::addMessage(ConvRef ref, Message m) {
     }
     const Ts   replyThread = m.isReply() ? m.threadTs : 0;
     const bool broadcast   = m.isBroadcast();
-    // Live broadcasts can start an empty channel. A late event must still
-    // respect an existing page boundary.
-    const Ts   thread      = messageThread(c, m, !c.messages.empty());
+    // A broadcast is a reply, but its row (and unread state) belongs to the
+    // channel list as Slack returns it in conversations.history.
+    const Ts   thread      = replyThread && !broadcast ? replyThread : 0;
 
     // The author's typing indicator ends with their message, as in Slack.
     auto        &typers       = _typing[ref];
@@ -1477,7 +1476,7 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
     if (!m)
         return false;
     Conversation &c = _convs[ref];
-    if (m->isBroadcast()) {
+    if (m->isBroadcast() && indexOf(ref, ts) != SIZE_MAX) {
         const Ts replyThread = m->threadTs;
         bool     removed     = eraseByTs(c.messages, ts);
         for (Thread &t : c.threads)

@@ -1170,7 +1170,7 @@ TEST("store: a partial broadcast reference keeps the thread reply's content") {
     Message complete = msg(replyTs, f.mira, "thread v4", root);
     std::vector<Message> completeThread;
     completeThread.push_back(std::move(complete));
-    f.s.addPage(f.c, std::move(completeThread), true);
+    f.s.addPage(f.c, std::move(completeThread), Store::PageSource::ThreadReplies);
     m = f.s.findMessage(f.c, replyTs);
     REQUIRE(m != nullptr);
     CHECK(!m->isBroadcast());
@@ -1206,7 +1206,7 @@ TEST("store: a thread page unbroadcasts without deleting the reply") {
     // reply without the broadcast subtype.
     std::vector<Message> unbroadcast;
     unbroadcast.push_back(msg(replyTs, f.mira, "reply v2", root));
-    f.s.addPage(f.c, std::move(unbroadcast), true);
+    f.s.addPage(f.c, std::move(unbroadcast), Store::PageSource::ThreadReplies);
     const Message *m = f.s.findMessage(f.c, replyTs);
     REQUIRE(m != nullptr);
     CHECK(!m->isBroadcast());
@@ -1224,7 +1224,7 @@ TEST("store: a thread page unbroadcasts without deleting the reply") {
     rebroadcast.extras().subtype = "thread_broadcast";
     std::vector<Message> broadcastPage;
     broadcastPage.push_back(std::move(rebroadcast));
-    f.s.addPage(f.c, std::move(broadcastPage), true);
+    f.s.addPage(f.c, std::move(broadcastPage), Store::PageSource::ThreadReplies);
     m = f.s.findMessage(f.c, replyTs);
     REQUIRE(m != nullptr);
     CHECK(m->isBroadcast());

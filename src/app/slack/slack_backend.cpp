@@ -438,6 +438,8 @@ struct SlackBackend::Read {
     // ── Polling (the realtime health check) ─────────────────────────────────
     ConvRef         openConv   = kNoConv;
     Ts              openThread = 0;
+    Ts              openThreadHistory = 0;
+    void            rememberThreadHistory();
     int64_t         lastRoster = 0, lastCounts = 0, lastThreads = 0, lastFg = 0, lastBg = 0;
     int64_t         lastPresence = 0, lastSelf = 0, lastDnd = 0, lastStarred = 0;
     int64_t         lastSaved = 0, lastUsers = 0;
@@ -3079,12 +3081,8 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
     ++loads.pending;
     auto acc = std::make_shared<Acc>();
     if (live) {
-        // A cached broadcast may be just one of many known replies.
-        acc->liveBase = newestHeldReply(c, root);
-        if (const model::Message *rm = s.findMessage(c, root)) {
-            const Ts tip = rm->latestReply ? rm->latestReply : rm->replyCount ? 0 : rm->ts;
-            acc->liveBase = std::max(acc->liveBase, tip);
-        }
+        rememberThreadHistory();
+        acc->liveBase = std::max(newestHeldReply(c, root), openThreadHistory);
     }
     paginate(
         "conversations.replies",
@@ -3157,11 +3155,17 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
             // With no baseline the first response is history, not arrivals.
             const Ts floor = std::max(newest, acc->liveBase);
             if (live && floor)
-                for (size_t i = 0; i < acc->replies.size(); ++i)
-                    if (acc->replies[i].ts > floor)
-                        inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
+                for (size_t i = 0; i < acc->replies.size(); ++i) {
+                    const auto &reply = acc->replies[i];
+                    // A broadcast older than the channel page is history
+                    // even when the thread's last known reply is older still.
+                    if (reply.ts <= floor ||
+                        (reply.isBroadcast() && s.conversation(c).canPageTo(reply.ts)))
+                        continue;
+                    inject(c, reply.clone(), acc->parentIsMe[i]);
+                }
             if (!acc->replies.empty())
-                s.addPage(c, std::move(acc->replies), true);
+                s.addPage(c, std::move(acc->replies), model::Store::PageSource::ThreadReplies);
             // A root in the loaded history gets its thread fields refreshed;
             // an older one is kept beside the replies for the thread view.
             // Applied after the arrivals so its authoritative reply_count is
@@ -3197,6 +3201,16 @@ void SlackBackend::Read::reconcileMissingBroadcasts(ConvRef c, const std::vector
     }
 }
 
+// A cached broadcast may be just one of many replies known at open. Freeze
+// the first available root tip: later polls can announce a new latest_reply
+// several polls before conversations.replies actually returns its body.
+void SlackBackend::Read::rememberThreadHistory() {
+    if (!openThread || openThreadHistory)
+        return;
+    if (const model::Message *root = s.findMessage(openConv, openThread))
+        openThreadHistory = root->latestReply ? root->latestReply : root->replyCount ? 0 : root->ts;
+}
+
 void SlackBackend::setActiveConversation(ConvRef conv, Ts thread) {
     Read &r = *_read;
     if (r.openConv != conv) {
@@ -3204,8 +3218,11 @@ void SlackBackend::setActiveConversation(ConvRef conv, Ts thread) {
         // cooldown resets, so hopping between chats can't starve one).
         r.lastFg = 0;
     }
+    if (r.openConv != conv || r.openThread != thread)
+        r.openThreadHistory = 0;
     r.openConv   = conv;
     r.openThread = thread;
+    r.rememberThreadHistory();
     if (!r.cache || conv == kNoConv || conv >= _store.conversationCount())
         return;
     // Opening a conversation: the cached messages show at once, the network
@@ -4679,7 +4696,7 @@ void SlackBackend::Read::cacheThreadSnapshot(const FollowedThread &thread) {
     }
     // addPage routes replies by threadTs; it does not advance channel latest,
     // recount channel unreads, or announce these snapshots as live arrivals.
-    s.addPage(thread.conv, std::move(replies));
+    s.addPage(thread.conv, std::move(replies), model::Store::PageSource::ThreadSnapshot);
 }
 
 // One page of the

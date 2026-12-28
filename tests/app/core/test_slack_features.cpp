@@ -828,6 +828,43 @@ TEST("slack features: the Threads feed caches thread-only messages for message a
     CHECK(e.store.reactedByMe(cached->reactions.front()));
 }
 
+TEST("permalinks: a Threads snapshot keeps old broadcasts behind the channel boundary") {
+    if (!haveServer())
+        return;
+    Env e(R"({
+        "conversations.history?channel=C1":{"ok":true,"has_more":true,"messages":[
+            {"ts":"1700000200.000000","user":"UME","text":"Head"}]},
+        "subscriptions.thread.getView":{"ok":true,"threads":[{
+            "root_msg":{"channel":"C1","ts":"1700000002.000000","user":"UME",
+                        "text":"Parent","last_read":"1700000101.000000"},
+            "latest_replies":[
+                {"ts":"1700000100.000000","user":"UMIRA","text":"Partial reference",
+                 "thread_ts":"1700000002.000000"},
+                {"ts":"1700000101.000000","user":"UMIRA","text":"Explicit reference",
+                 "thread_ts":"1700000002.000000","subtype":"thread_broadcast"}]}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c));
+    const Ts root = model::parseTs("1700000002.000000");
+    model::Message known;
+    known.ts               = model::parseTs("1700000100.000000");
+    known.threadTs         = root;
+    known.extras().subtype = "thread_broadcast";
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(known));
+    e.store.addPage(c, std::move(replies), model::Store::PageSource::ThreadReplies);
+    bool loaded = false;
+    e.be->loadThreadsView({}, [&](bool ok, model::Backend::ThreadsView page) {
+        loaded = ok && page.threads.size() == 1;
+    });
+    REQUIRE(pumpUntil([&] { return loaded; }));
+    const auto timeline = e.store.threadTimeline(c, root);
+    REQUIRE(timeline.size() == 2);
+    CHECK(timeline.front()->isBroadcast() && timeline.back()->isBroadcast());
+    CHECK(e.store.conversation(c).messages.front().ts == model::parseTs("1700000200.000000"));
+}
+
 TEST("slack features: Mark all as read reads every thread the Threads entry counts") {
     if (!haveServer())
         return;

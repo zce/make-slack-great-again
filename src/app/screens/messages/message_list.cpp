@@ -3285,7 +3285,7 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
     // Only an older page can still bring it in: the target is kept across each
     // contiguous page, and onMissing runs once the walk completes, fails or makes
     // no progress.
-    if (c.hasMoreBefore && (c.messages.empty() || ts < c.messages.front().ts)) {
+    if (c.canPageTo(ts)) {
         _historyFailed = false; // an explicit jump retries a failed history page
         scheduleEdgeCheck();
     } else
@@ -3317,7 +3317,7 @@ void MessageList::finishJumpPage(bool canContinue) {
     // asks for it while the target is missing).
     if (canContinue && !threadMode() && _conv != model::kNoConv && --_jumpPages > 0) {
         const model::Conversation &c = _ctx.store().conversation(_conv);
-        if (c.hasMoreBefore && !c.messages.empty() && _jumpTs < c.messages.front().ts) {
+        if (!c.messages.empty() && c.canPageTo(_jumpTs)) {
             scheduleEdgeCheck();
             return;
         }
