@@ -1,5 +1,5 @@
-// plat audio: playing a local file (inline audio clips), recording the
-// microphone (voice input) and short notification sounds. No toolkit audio
+// plat audio: playing a local file (inline audio clips), recording from the
+// microphone (standalone platform API) and short notification sounds. No toolkit audio
 // stack and no new shared libraries; each OS uses its own:
 //
 //   playback   Linux   in-process decode (vendored miniaudio: MP3/WAV/

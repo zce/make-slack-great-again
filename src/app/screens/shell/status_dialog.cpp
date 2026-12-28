@@ -265,7 +265,7 @@ ProfileDialog::ProfileDialog(screens::Context &ctx, Avatars &avatars)
     _email            = field(tr("Email"), tr("name@example.com"));
     Label *emailLabel = lastLabel;
     _phone            = field(tr("Phone"), tr("Optional"));
-    // A profile that is only a name and a picture (Claude Code) has no contacts.
+    // A profile without contact information has no contacts.
     if (!_ctx.backend().capabilities().profileContact)
         for (View *v : {(View *)emailLabel, (View *)_email, (View *)lastLabel, (View *)_phone})
             v->setVisible(false);

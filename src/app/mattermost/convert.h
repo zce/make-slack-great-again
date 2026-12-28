@@ -2,7 +2,7 @@
 //
 // Mattermost posts are Markdown with "@username" mentions, "@here",
 // "@channel", "@all" and "~channel-name" links. The Store keeps Slack's
-// mrkdwn, so a post comes in through Claude Code's Markdown renderer
+// mrkdwn, so a post comes in through the app's Markdown renderer
 // (escaping, headings, tables, links) and its mentions become <@id>,
 // <!here>/<!channel>/<!everyone> and <#id|name> tokens; the composer's
 // mrkdwn goes out the other way.

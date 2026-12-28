@@ -3,7 +3,7 @@
 //
 //   fetchFile(ctx, file.source(), path, [](bool ok, const std::string &err) {…});
 //
-// A local path (a pending upload, the demo, a Claude Code file) is copied on
+// A local path (a pending upload, the demo, a cached file) is copied on
 // a worker thread; an http(s) URL goes to the backend, which downloads it
 // with the service's credentials and writes it off the UI thread too. done
 // runs on the UI thread, never inside the call. Register the wait with

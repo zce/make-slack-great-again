@@ -251,7 +251,7 @@ ConvRef Tour::conv(const std::string &id) const {
     const model::Store &st = _ctx.store();
     if (const ConvRef c = st.findConversation(id); c != kNoConv)
         return c;
-    // A Claude Code session started during the tour has an id nobody knows
+    // A conversation created during the tour has an id nobody knows
     // beforehand: it goes by its name instead.
     for (ConvRef c = 0; c < st.conversationCount(); ++c)
         if (st.conversation(c).member && utf8::containsFolded(st.displayName(c), id))
