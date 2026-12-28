@@ -283,6 +283,9 @@ same routes, `msga://thread/<channel>/<ts>`, and Slack native
   history and thread replies in order, opens the exact root/reply, highlights
   the target, rechecks after cache refresh and keeps the destination through
   Retry/focus/recovery until a newer link or manual navigation supersedes it.
+- Direct message jumps (links, search hits) page back without a confirmation
+  dialog and fall back to `loadMessage` for an isolated old message; jumps to
+  a thread root retain the bounded look-back confirmation.
 - Do not register MSGA as the default handler for every HTTPS link.
 
 **Evidence:** `src/app/screens/shell/slack_deep_link.cpp`,
@@ -367,10 +370,10 @@ MSGA's notification/unread audit:
   instead of blocking later authoritative reads.
 - Upload progress, partial failures and retry/failure state remain available;
   MSGA presents upload progress in the sidebar footer task list
-  (`model::jobs`) while running and failure details on the failed message,
-  rather than restoring upstream's agent-coupled header job UI. The Backend
-  upload-stop API may remain for backend parity, but no separate header job
-  popover is required.
+  (`model::jobs`) while running and failed/uncertain state on the message in
+  the timeline, rather than restoring upstream's agent-coupled header job UI.
+  The Backend upload-stop API may remain for backend parity, but no separate
+  header job popover is required.
 
 **Follow upstream freely:** transport retries, upload protocol, cancellation
 plumbing and failure messages, provided failed/uncertain semantics stay.
@@ -443,7 +446,10 @@ Saved/reminder optimistic state. Adopt upstream's cache identity
 (`workspace.json`) and compatible new cache fields. Cache records keep the
 upstream-compatible prefix with MSGA fields appended; the reader also accepts
 old upstream and earlier fork positional layouts (including `broadcastRoot`
-conversion) without a version-bump data loss. Keep the stricter Linux
+conversion) without a version-bump data loss. A legacy cache without
+`savedServer` uses its saved list as the server baseline so the first
+`saved.list` clears items removed elsewhere; newer caches keep optimistic
+local entries separate from that baseline. Keep the stricter Linux
 `isOurDir` check (no symlinks, owner-only mode, writable/accessible).
 
 **Evidence:** `src/app/cache/workspace_cache.cpp`,
@@ -544,7 +550,8 @@ These are technical/historical differences, not permanent product decisions:
 - The retained summary/LLM client carries no removed agent or voice code;
   custom server URL normalization stays in upstream's `llm/wire` module.
 - Upload background-job rings/header popovers are not restored; progress
-  lives in the footer task list and failure details in message state (§4.3).
+  lives in the footer task list and failed/uncertain state in the message
+  timeline (§4.3).
 - FlatPark/upstream release scripts and packaging were intentionally not
   imported (§6.2).
 - Internal font API names follow upstream while MSGA keeps its broader two-font
