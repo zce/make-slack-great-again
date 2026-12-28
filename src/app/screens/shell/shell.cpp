@@ -2440,9 +2440,6 @@ void Shell::applyThreadAccess() {
 void Shell::open(ConvRef conv) {
     if (!_signedIn || conv == kNoConv || conv >= _ctx.store().conversationCount())
         return;
-    // An explicit destination supersedes a Slack link still waiting for its
-    // workspace to connect.
-    _pendingSlackLink.clear();
     // Opened again: one marked unread is read like any other now.
     _ctx.releaseUnread(conv, 0);
     leavePages();
@@ -2932,7 +2929,6 @@ void Shell::focusPane(bool back) {
 
 void Shell::openThread(ConvRef conv, Ts root, Ts jumpTarget) {
     cancelMessageJump();
-    _pendingSlackLink.clear();
     if (conv != _current)
         open(conv);
     _ctx.releaseUnread(conv, root); // opened again (see open)
@@ -2963,7 +2959,6 @@ void Shell::closeThread() {
     if (!threadOpen())
         return;
     cancelMessageJump();
-    _pendingSlackLink.clear();
     _thread->composer->stashNow();
     static_cast<ThreadBody *>(_thread->parent())->setFull(false);
     _thread->setReading(false);
@@ -2972,6 +2967,8 @@ void Shell::closeThread() {
         syncThreadChrome();
     updateReading();
 #ifdef MSGA_HAVE_MESSAGES
+    // Stop observing the old thread and invalidate any late load completion.
+    _thread->panel->list().clear();
     static_cast<screens::MessageList *>(_messages)->setOpenThreadRoot(0);
 #endif
     _splitter->setVisible(false);
@@ -3088,7 +3085,6 @@ void Shell::showPage(Page p) {
     OverviewPage *page = pageView(p);
     if (!page || !_signedIn || !pageAvailable(p))
         return;
-    _pendingSlackLink.clear();
     for (Page o : {Page::Activity, Page::Threads, Page::Saved, Page::Scheduled})
         if (o != p)
             leavePage(o);
@@ -3247,17 +3243,23 @@ bool Shell::openLink(const std::string &url) {
 bool Shell::openSlackLink(const std::string &url) {
     using Kind            = SlackDeepLink::Kind;
     // msga:// spells Slack's links too (MSGA's own scheme).
-    const std::string  slack = shell::slackUrlOfAlias(url);
-    const SlackDeepLink link = parseSlackDeepLink(slack);
+    const std::string   slack  = shell::slackUrlOfAlias(url);
+    const SlackDeepLink link   = parseSlackDeepLink(slack);
     const bool          native = isSlackUrl(slack);
-    const auto          unavailable = [this, native] {
-        if (native)
+    // Never send a registered URI back to the launcher, even after waiting.
+    const auto unavailable = [this, owned = native || slack != url] {
+        if (owned)
             showError(tr("This Slack link needs an available workspace or conversation."));
-        return native;
+        return owned;
     };
     if (link.kind == Kind::None)
         return unavailable();
-    _pendingSlackLink.clear();
+    // A newer destination wins even if it must wait for a workspace. A
+    // previous lookup must never get to cancel the new link in the meantime.
+    if (link.kind == Kind::Conversation || link.kind == Kind::User || link.kind == Kind::Workspace)
+        cancelMessageJump();
+    else
+        _pendingSlackLink.clear();
     if (link.kind == Kind::Workspace && link.team.empty()) {
         if (_signedIn && _activeKey.starts_with("slack:"))
             return true;
@@ -3293,15 +3295,17 @@ bool Shell::openSlackLink(const std::string &url) {
         if ((useCurrent && r->key != _activeKey) ||
             (!link.team.empty() && !store.workspaceId.empty() && link.team != store.workspaceId))
             continue;
+        if (!r->live) {
+            // auth.test supplies the authoritative host, which can differ
+            // from the cached one. An expired, read-only session won't connect.
+            if (r->backend->capabilities().send)
+                connecting = true;
+            continue;
+        }
         if (!link.host.empty()) {
             net::Url workspace;
-            if ((!store.workspaceUrl.empty() || r->live) &&
-                (!workspace.parse(store.workspaceUrl) || workspace.host != link.host))
+            if (!workspace.parse(store.workspaceUrl) || workspace.host != link.host)
                 continue;
-        }
-        if (!r->live) {
-            connecting = true;
-            continue;
         }
         ConvRef found = kNoConv;
         if (link.kind == Kind::Conversation) {
@@ -3326,6 +3330,15 @@ bool Shell::openSlackLink(const std::string &url) {
         target = r.get();
         conv   = found;
     }
+    // Accounts starts background workspaces on a stagger. They are listed
+    // before they have a Store; a host cannot be ruled out until they connect.
+    if (!connecting && !useCurrent)
+        for (const auto &w : _workspaces)
+            if (w.key.starts_with("slack:") && (link.team.empty() || w.id == link.team) &&
+                !findRunning(w.key)) {
+                connecting = true;
+                break;
+            }
     if (connecting && (!target || (link.team.empty() && link.host.empty() && !useCurrent))) {
         _pendingSlackLink = url;
         return true;
@@ -3341,12 +3354,14 @@ bool Shell::openSlackLink(const std::string &url) {
             open(conv);
         break;
     case Kind::User: {
-        const std::string    key   = _activeKey;
-        const model::Store   *store = &_ctx.store();
-        std::weak_ptr<int>   alive = _alive;
-        const model::UserRef user  = _ctx.store().internUser(link.id);
-        _ctx.backend().openDm(user, [this, alive, key, store](ConvRef dest) {
-            if (alive.expired() || key != _activeKey || store != &_ctx.store() || !_signedIn)
+        const uint64_t       request = _messageJump;
+        const std::string    key     = _activeKey;
+        const model::Store  *store   = &_ctx.store();
+        std::weak_ptr<int>   alive   = _alive;
+        const model::UserRef user    = _ctx.store().internUser(link.id);
+        _ctx.backend().openDm(user, [this, alive, request, key, store](ConvRef dest) {
+            if (alive.expired() || request != _messageJump || key != _activeKey ||
+                store != &_ctx.store() || !_signedIn)
                 return;
             if (dest == kNoConv)
                 showError(tr("Couldn't open the chat."));
@@ -3430,6 +3445,7 @@ void Shell::trackForward(ui::Popup *p) {
 }
 
 void Shell::cancelMessageJump() {
+    _pendingSlackLink.clear();
     ++_messageJump;
 #ifdef MSGA_HAVE_MESSAGES
     static_cast<screens::MessageList *>(_messages)->cancelJump();
@@ -3526,7 +3542,6 @@ void Shell::jumpToThreadRoot(ConvRef conv, Ts root, bool quietMissing) {
 void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
     if (conv == kNoConv || !ts)
         return;
-    _pendingSlackLink.clear();
     if (conv != _current)
         open(conv);
     if (conv != _current)
@@ -3535,6 +3550,13 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
     // the target row lives behind the message list, not the other page.
 #ifdef MSGA_HAVE_MESSAGES
     showTab(ConvTabs::kMessages);
+    // A reply held by the Threads feed may predate every loaded channel
+    // page. Only broadcasts also have a channel row.
+    if (!thread) {
+        const auto *m = _ctx.store().findMessage(conv, ts);
+        if (m && m->isReply() && !m->isBroadcast())
+            thread = m->threadTs;
+    }
     if (thread) {
         revealThreadMessage(conv, ts, thread);
         return;
@@ -5113,6 +5135,8 @@ void Shell::attachWorkspace(const std::string &key, model::Store &store, model::
     _running.push_back(std::move(r));
     attentionSoon();
     trimHistoryBudget();
+    if (!backend.capabilities().send) // expired: no live transition will follow
+        applyPendingSlackLink();
     applyPendingNotifications();
 }
 
@@ -5209,13 +5233,18 @@ bool Shell::storeAlive(const model::Store *st) const {
 void Shell::setWorkspaceLive(const std::string &key, bool live) {
     if (Running *r = findRunning(key))
         r->live = live;
-    if (live && !_pendingSlackLink.empty()) {
-        const std::string url = std::exchange(_pendingSlackLink, {});
-        if (!openSlackLink(url) && _ctx.openUrl)
-            _ctx.openUrl(url);
-    }
-    if (live)
+    if (live) {
+        applyPendingSlackLink();
         applyPendingNotifications();
+    }
+}
+
+void Shell::applyPendingSlackLink() {
+    if (_pendingSlackLink.empty())
+        return;
+    const std::string url = std::exchange(_pendingSlackLink, {});
+    if (!openSlackLink(url) && _ctx.openUrl)
+        _ctx.openUrl(url);
 }
 
 std::vector<Shell::LiveWorkspace> Shell::liveWorkspaces() const {

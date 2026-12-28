@@ -827,7 +827,7 @@ void Accounts::connect(uint64_t serial) {
             if (r == _active) {
                 _shell.workspaceChanged();
                 _shell.setLive(true);
-                if (first && _shell.current() == model::kNoConv)
+                if (first && _shell.current() == model::kNoConv && _shell.pendingSlackLink().empty())
                     restoreLast(*r);
             }
             resolveSignin();
@@ -869,9 +869,10 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
         resolveSignin();
         return;
     }
-    // The open one leaves the screens and comes back on its cache: they wait
-    // for answers of the old backend that never come now.
-    const bool open = r == _active;
+    // Reopen the expired workspace on its cache to retire views waiting on
+    // the old backend. A launch link may still need a different workspace.
+    const bool        open = r == _active;
+    const std::string link = open ? _shell.pendingSlackLink() : std::string();
     if (open)
         showSignedOut();
     if (r->lastOpen == model::kNoConv)
@@ -890,8 +891,11 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     // its backend cannot send.
     _shell.attachWorkspace(r->key, r->store, *r->backend);
     imageAuth();
-    if (open)
+    if (open) {
         activate(r->key);
+        if (!link.empty())
+            _shell.openSlackLink(link);
+    }
     _shell.notifySessionExpired(workspaceName, key);
     resolveSignin();
 }

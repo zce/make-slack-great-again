@@ -219,6 +219,7 @@ struct SlackBackend::Read {
         prim::Fn<void(const json::Value &)> onPage;
         prim::Fn<void(const std::string &)> onDone;
         int                                 maxPages = 0, pages = 0; // 0: no cap
+        Ts                                  oldestReply = 0;
         Lane                                lane  = Lane::Normal;
         bool                                quiet = false;
     };
@@ -832,6 +833,8 @@ void SlackBackend::Read::pageFrom(std::shared_ptr<Pager> p, std::string cursor) 
         return;
     }
     std::string form = p->form;
+    if (p->oldestReply)
+        addParam(form, "oldest", model::formatTs(p->oldestReply));
     if (!cursor.empty())
         addParam(form, "cursor", cursor);
     call(
@@ -845,9 +848,23 @@ void SlackBackend::Read::pageFrom(std::shared_ptr<Pager> p, std::string cursor) 
             const json::Value root = doc.root();
             p->onPage(root[p->key]);
             const std::string_view next = root["response_metadata"]["next_cursor"].str();
-            if (next.empty())
-                p->onDone({});
-            else if (p->lane == Lane::Normal && !paced.empty())
+            if (next.empty()) {
+                if (p->method != "conversations.replies" || !root["has_more"].boolean()) {
+                    p->onDone({});
+                    return;
+                }
+                // Time-paged replies arrive oldest first. Never reconcile a
+                // partial result as a complete thread if the boundary stalls.
+                Ts newest = 0;
+                for (const json::Value m : root[p->key])
+                    newest = std::max(newest, model::parseTs(m["ts"].str()));
+                if (newest <= p->oldestReply) {
+                    p->onDone("incomplete_thread");
+                    return;
+                }
+                p->oldestReply = newest;
+            }
+            if (p->lane == Lane::Normal && !paced.empty())
                 // A long listing lets the paced lane in between its pages
                 // (it only moves while no Normal call is outstanding).
                 later(0, [this, p, next = std::string(next)] { pageFrom(p, next); });
@@ -3414,12 +3431,15 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
 // goes and paging starts from the head. Only messages that came from the cache are judged (ts at
 // most cachedNewest); anything that arrived live since is left alone.
 void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
+    s.updateConversation(c, [](model::Conversation &x) { x.refreshingHead = true; });
     call(
         "conversations.history",
         net::formEncode({{"channel", b.convId(c)}, {"limit", kHistoryLimit}}),
         [this, c, cachedNewest](const json::Document &doc, const std::string &err) {
-            if (!err.empty() || c >= s.conversationCount())
+            if (!err.empty() || c >= s.conversationCount()) {
+                s.updateConversation(c, [](model::Conversation &x) { x.refreshingHead = false; });
                 return;
+            }
             std::vector<model::Message> page = mapPage(c, doc.root()["messages"], true);
             const bool                  more = doc.root()["has_more"].boolean();
             applyHuddleRoom(c, doc.root()["messages"]);
@@ -3436,13 +3456,20 @@ void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
             for (const model::Message &m : s.conversation(c).messages)
                 overlap = overlap || (!m.pending && m.ts <= cachedNewest && inPage(m.ts));
             const bool      cut = more && !page.empty() && !overlap;
+            Ts              detach = 0;
             std::vector<Ts> gone;
             for (const model::Message &m : s.conversation(c).messages) {
                 if (m.pending || m.ts > cachedNewest || inPage(m.ts))
                     continue;
-                if (m.ts >= lo || !more || cut)
+                // The open thread may have finished loading before this
+                // request. A disjoint page says nothing about its parent.
+                if (cut && m.ts < lo && c == openConv && m.ts == openThread)
+                    detach = m.ts;
+                else if (m.ts >= lo || !more || cut)
                     gone.push_back(m.ts);
             }
+            if (detach)
+                s.detachThreadRoot(c, detach);
             if (!gone.empty())
                 reconcileMissingBroadcasts(c, gone);
             resolveAuthors(page);
@@ -3451,8 +3478,11 @@ void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
                 base     = std::max(base, page.back().ts);
             }
             s.addPage(c, std::move(page));
-            if ((cut || !more) && s.conversation(c).hasMoreBefore != more)
-                s.updateConversation(c, [more](model::Conversation &x) { x.hasMoreBefore = more; });
+            s.updateConversation(c, [cut, more](model::Conversation &x) {
+                if (cut || !more)
+                    x.hasMoreBefore = more;
+                x.refreshingHead = false;
+            });
         }
     );
 }

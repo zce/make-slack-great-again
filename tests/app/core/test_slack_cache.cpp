@@ -559,6 +559,41 @@ TEST("slack cache: a cached run the head page doesn't reach is replaced, not lef
     CHECK(general.hasMoreBefore); // paging continues from the head page down
 }
 
+TEST("permalinks: a late channel head cannot delete a loaded thread outside the page") {
+    if (!haveServer())
+        return;
+    coldStart();
+    Env e;
+    REQUIRE(e.warm);
+    fakeslack::Hold head("head");
+    set(R"({
+        "conversations.history":{"__hold":"head","ok":true,"has_more":true,"messages":[
+            {"ts":"1700000200.000000","user":"UME","text":"New head"}]},
+        "conversations.replies":{"ok":true,"messages":[
+            {"ts":"1700000002.000000","user":"UME","text":"second","reply_count":1},
+            {"ts":"1700000199.000001","user":"UMIRA","thread_ts":"1700000002.000000","text":"Linked"}]}
+    })");
+    const ConvRef c     = e.conv("C1");
+    const Ts      root  = model::parseTs("1700000002.000000");
+    const Ts      reply = model::parseTs("1700000199.000001");
+    e.be->setActiveConversation(c, 0);
+    REQUIRE(e.store.indexOf(c, root) != SIZE_MAX);
+    e.be->setActiveConversation(c, root);
+    bool loaded = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+    REQUIRE(pumpUntil([&] {
+        return loaded && fakeslack::Log().count("conversations.history") > 0;
+    }));
+    REQUIRE(e.store.findMessage(c, reply));
+    head.releaseNow();
+    REQUIRE(pumpUntil([&] { return e.c("C1").messages.size() == 1; }));
+    CHECK_STR(e.c("C1").messages.front().text, "New head");
+    CHECK(e.c("C1").hasMoreBefore);
+    CHECK(e.store.indexOf(c, root) == SIZE_MAX);
+    CHECK(e.store.findMessage(c, root));
+    CHECK(e.store.findMessage(c, reply));
+}
+
 TEST("slack cache: reminder previews persist, so a restart doesn't fetch them again") {
     if (!haveServer())
         return;

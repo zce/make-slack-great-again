@@ -518,6 +518,43 @@ TEST("slack read: a deep-linked old parent loads without changing channel pagina
     CHECK_STR(Log().get("conversations.replies")["form"]["ts"].str(), "1792674458.384049");
 }
 
+TEST("permalinks: time-paged replies continue past has_more without a cursor") {
+    if (!haveServer())
+        return;
+    Env           e(nullptr);
+    const ConvRef c      = e.addChannel("C1");
+    const Ts      root   = model::parseTs("1797400000.123456");
+    const Ts      target = model::parseTs("1797900000.654321");
+    script("conversations.replies", R"([
+        {"ok":true,"has_more":true,"messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":2},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"First"}]},
+        {"ok":true,"has_more":false,"messages":[
+            {"ts":"1797900000.654321","user":"UMIRA","text":"Target"}]}
+    ])");
+    bool done = false, ok = false;
+    const auto load = [&] {
+        done = false;
+        e.be->loadThread(c, root, [&](bool success, const std::string &) {
+            done = true;
+            ok   = success;
+        });
+        return pumpUntil([&] { return done; });
+    };
+    REQUIRE(load() && ok);
+    REQUIRE(e.store.findMessage(c, target));
+    CHECK_STR(Log().get("conversations.replies", 1)["form"]["oldest"].str(), "1797900000.654320");
+
+    // A server ignoring the boundary must not cause a loop or reconcile a
+    // partial answer as a deletion of the cached target.
+    set(R"({"conversations.replies":{"ok":true,"has_more":true,"messages":[
+        {"ts":"1797900000.654320","user":"UMIRA","text":"First"}]}})");
+    REQUIRE(load());
+    CHECK_FALSE(ok);
+    CHECK(Log().count("conversations.replies") == 4);
+    CHECK(e.store.findMessage(c, target));
+}
+
 // The thread download relies on it: one failed page fails the whole load
 // (no partial thread reported as complete), and a looping cursor ends.
 TEST("slack read: a failed replies page fails the thread load; a looping cursor stops") {

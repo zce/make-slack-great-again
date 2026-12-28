@@ -1343,9 +1343,11 @@ TEST("anchoring: changing conversations clears the previous message flash") {
 namespace {
 // A jump's target on screen, flashed.
 bool showsJump(MessageList &list, Ts ts) {
-    for (int i = std::max(0, list.list().firstVisible()); i <= list.list().lastVisible(); ++i)
-        if (list.items()[size_t(i)].ts == ts)
+    for (int i = std::max(0, list.list().firstVisible()); i <= list.list().lastVisible(); ++i) {
+        const auto &item = list.items()[size_t(i)];
+        if (item.kind == MessageList::ItemKind::Message && item.ts == ts)
             return list.flashing(ts);
+    }
     return false;
 }
 } // namespace
@@ -5080,6 +5082,41 @@ TEST("loading: a missing channel permalink target is dropped once history passes
     CHECK_FALSE(e.list->flashing(target));
 }
 
+TEST("loading: Retry on the first history page keeps the requested permalink") {
+    HoldEnv       e;
+    const ConvRef c      = e.conv("C1");
+    const Ts      target = 1797900000654321;
+    int           missing = 0;
+    e.list->showConversation(c);
+    e.list->jumpTo(target, [&] { ++missing; });
+    REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+    e.backend.history.front()(false, "network_error");
+    REQUIRE(e.list->state() == MessageList::State::Error);
+    CHECK(missing == 0);
+    e.list->retry();
+    REQUIRE(until([&] { return e.backend.history.size() == 2; }));
+    e.store.addMessage(c, msgAt(e.mira, target, "Linked post"));
+    e.store.updateConversation(c, [](model::Conversation &x) { x.hasMoreBefore = false; });
+    e.backend.history.back()(true, {});
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+    CHECK(missing == 0);
+}
+
+TEST("loading: a stationary history boundary stops the permalink and automatic paging") {
+    HoldEnv       e;
+    const ConvRef c      = e.conv("C1");
+    const Ts      target = 1797900000654321;
+    int           missing = 0;
+    e.store.addMessage(c, msgAt(e.mira, target + 1, "Only row"));
+    e.list->showConversation(c);
+    e.list->jumpTo(target, [&] { ++missing; });
+    REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+    e.backend.history.front()(true, {}); // hasMoreBefore is still true
+    pump(100);
+    CHECK(missing == 1);
+    CHECK(e.backend.history.size() == 1);
+}
+
 TEST("loading: a failed channel permalink request cannot flash a later message") {
     HoldEnv       e;
     const ConvRef c = e.conv("C5");
@@ -5102,7 +5139,7 @@ TEST("loading: a failed channel permalink request cannot flash a later message")
     CHECK_FALSE(e.list->flashing(target));
 }
 
-TEST("loading: a thread jump is discarded after a failed refresh") {
+TEST("loading: a failed thread load waits for explicit retry before jumping") {
     HoldEnv       e;
     const ConvRef c = e.conv("C6");
     const Ts root = model::parseTs("1792674458.384049");
@@ -5123,6 +5160,88 @@ TEST("loading: a thread jump is discarded after a failed refresh") {
     pump(8);
     CHECK_FALSE(e.list->flashing(target));
     CHECK_FALSE(missing);
+}
+
+TEST("loading: explicit retry of an uncached thread returns to the linked reply") {
+    HoldEnv       e;
+    const ConvRef conv   = e.conv("C1");
+    const Ts      root   = 1797400000123456;
+    const Ts      target = 1797900000654321;
+    e.list->showThread(conv, root);
+    e.list->jumpTo(target);
+    REQUIRE(e.backend.threads.size() == 1);
+    e.backend.threads.front()(false, "network_error");
+    REQUIRE(e.list->state() == MessageList::State::Error);
+    e.list->retry();
+    REQUIRE(e.backend.threads.size() == 2);
+    e.store.setThreadRoot(conv, msgAt(e.mira, root, "Old parent"));
+    std::vector<model::Message> replies;
+    for (int i = -70; i <= 30; ++i) {
+        auto reply = msgAt(e.mira, target + i, i == 0 ? "Linked reply" : "Other reply");
+        reply.threadTs = root;
+        replies.push_back(std::move(reply));
+    }
+    e.store.addPage(conv, std::move(replies));
+    e.backend.threads.back()(true, {});
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+}
+
+TEST("loading: filling holes around a cached permalink keeps the target on screen") {
+    HoldEnv       e;
+    const ConvRef c      = e.conv("C1");
+    const Ts      root   = 1797400000123456;
+    const Ts      target = 1797900000654321;
+    e.store.setThreadRoot(c, msgAt(e.mira, root, "Parent"));
+    auto add = [&](int first, int last) {
+        std::vector<model::Message> replies;
+        for (int i = first; i <= last; ++i) {
+            auto reply = msgAt(e.mira, target + i, i == 0 ? "Linked reply" : "Other reply");
+            reply.threadTs = root;
+            replies.push_back(std::move(reply));
+        }
+        e.store.addPage(c, std::move(replies));
+    };
+    add(0, 0);
+    e.list->showThread(c, root, target);
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+    add(-70, 30);
+    REQUIRE(e.backend.threads.size() == 1);
+    e.backend.threads.front()(true, {});
+    pump(8);
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+
+    // A second activation can be superseded by the reader scrolling away.
+    e.list->showThread(c, root, target);
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+    app().platform().testHooks()->injectPointerMove(e.win->native(), {300, 300});
+    app().platform().testHooks()->injectScroll(e.win->native(), 0, 15);
+    pump(8);
+    REQUIRE(!e.list->flashing(target));
+    REQUIRE(e.backend.threads.size() == 2);
+    e.backend.threads.back()(true, {});
+    pump(8);
+    CHECK_FALSE(e.list->flashing(target));
+}
+
+TEST("loading: a cached reply removed by refresh reports a missing permalink once") {
+    HoldEnv       e;
+    const ConvRef c      = e.conv("C1");
+    const Ts      root   = 1797400000123456;
+    const Ts      target = 1797900000654321;
+    e.store.setThreadRoot(c, msgAt(e.mira, root, "Parent"));
+    auto reply     = msgAt(e.mira, target, "Cached reply");
+    reply.threadTs = root;
+    e.store.addMessage(c, std::move(reply));
+    int missing = 0;
+    e.list->showThread(c, root);
+    e.list->jumpTo(target, [&] { ++missing; });
+    REQUIRE(until([&] { return showsJump(*e.list, target); }));
+    e.store.removeMessage(c, target);
+    REQUIRE(e.backend.threads.size() == 1);
+    e.backend.threads.front()(true, {});
+    pump(8);
+    CHECK(missing == 1);
+    CHECK_FALSE(e.list->flashing(target));
 }
 
 TEST("loading: an older same-thread callback cannot finish a newer request") {

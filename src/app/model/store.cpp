@@ -555,7 +555,8 @@ auto metaOf(const Conversation &c) {
         c.huddleActive,
         c.huddleLink,
         c.huddleParticipants,
-        c.hasMoreBefore
+        c.hasMoreBefore,
+        c.refreshingHead
     );
 }
 
@@ -597,9 +598,10 @@ ConvRef Store::mergeConversation(Conversation c, bool *added) {
         // Keep the loaded messages: a roster refresh only brings metadata.
         const bool    metaOnly = c.messages.empty() && c.threads.empty();
         if (metaOnly) {
-            c.messages      = std::move(old.messages);
-            c.threads       = std::move(old.threads);
-            c.hasMoreBefore = old.hasMoreBefore;
+            c.messages       = std::move(old.messages);
+            c.threads        = std::move(old.threads);
+            c.hasMoreBefore  = old.hasMoreBefore;
+            c.refreshingHead = old.refreshingHead;
         }
         // A roster reload re-adds every conversation: only a real change is
         // news (N no-op Meta emits cost the sidebar and the shell N passes).
@@ -1354,6 +1356,19 @@ void Store::setThreadRoot(ConvRef ref, Message root) {
     }
     // Only thread views should rebuild: the channel history has not changed.
     emit({ChangeKind::Update, ref, t->root, t->root});
+}
+
+void Store::detachThreadRoot(ConvRef ref, Ts root) {
+    const size_t i = indexOf(ref, root);
+    if (!root || i == SIZE_MAX || _convs[ref].messages[i].isReply())
+        return;
+    Conversation &c = _convs[ref];
+    listFor(c, root, true);
+    findThread(c, root)->detachedRoot = std::make_unique<Message>(std::move(c.messages[i]));
+    c.messages.erase(c.messages.begin() + ptrdiff_t(i));
+    recountUnread(c);
+    emit({ChangeKind::Remove, ref, 0, root});
+    emit({ChangeKind::Meta, ref});
 }
 
 bool Store::updateMessage(ConvRef ref, Ts ts, prim::FnRef<void(Message &)> fn) {

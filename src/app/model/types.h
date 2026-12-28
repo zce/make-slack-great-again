@@ -372,6 +372,7 @@ struct Conversation {
     std::vector<Message> messages;             // top-level, oldest first, unique ts
     std::vector<Thread>  threads;              // loaded threads, any order
     bool                 hasMoreBefore = true; // older history exists on the server
+    bool                 refreshingHead = false; // the cached history can still be replaced
 
     bool        isDirect() const { return kind == ConvKind::Dm || kind == ConvKind::Group; }
     // Its last activity: the later of the newest message and my read mark.
