@@ -365,11 +365,12 @@ MSGA's notification/unread audit:
   missing-message sweeps never treat local failed/uncertain copies as
   server-deleted, and a refused Mark-unread write releases its local guard
   instead of blocking later authoritative reads.
-- Upload progress, partial failures and failure details remain available;
+- Upload progress, partial failures and retry/failure state remain available;
   MSGA presents upload progress in the sidebar footer task list
-  (`model::jobs`) rather than restoring upstream's agent-coupled header job
-  UI. The Backend upload-stop API may remain for backend parity, but no
-  separate header job popover is required.
+  (`model::jobs`) while running and failure details on the failed message,
+  rather than restoring upstream's agent-coupled header job UI. The Backend
+  upload-stop API may remain for backend parity, but no separate header job
+  popover is required.
 
 **Follow upstream freely:** transport retries, upload protocol, cancellation
 plumbing and failure messages, provided failed/uncertain semantics stay.
@@ -540,10 +541,10 @@ These are technical/historical differences, not permanent product decisions:
   favor of QuickSwitcher search (§3.1); upstream files stay deleted.
 - `BrowseList` was extracted from upstream's agent-coupled session dialogs so
   Slack channel/people pickers build without Claude code.
-- `llm/server_url` and parts of `llm/wire` were separated from removed voice
-  code while retaining summary provider behavior.
-- Upload background-job rings/header popovers are not restored; progress and
-  failure details live in the footer task list and message state (§4.3).
+- The retained summary/LLM client carries no removed agent or voice code;
+  custom server URL normalization stays in upstream's `llm/wire` module.
+- Upload background-job rings/header popovers are not restored; progress
+  lives in the footer task list and failure details in message state (§4.3).
 - FlatPark/upstream release scripts and packaging were intentionally not
   imported (§6.2).
 - Internal font API names follow upstream while MSGA keeps its broader two-font

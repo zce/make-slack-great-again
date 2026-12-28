@@ -177,9 +177,9 @@ Regression coverage lives in `tests/app/core/test_slack*`,
 - `shell_notify.cpp` owns notification policy, deduplication, click routes and
   their persistence. Its numbered writes are serialized so older background
   work cannot overwrite a newer notification snapshot.
-- `llm/wire.{h,cpp}` shapes protocol requests and parses provider responses;
-  `llm/server_url.{h,cpp}` owns custom-server URL normalization and the
-  cleartext-key warning policy. Neither changes summary instructions.
+- `llm/wire.{h,cpp}` shapes protocol requests, parses provider responses
+  and owns custom-server URL normalization and the cleartext-key warning
+  policy. It does not change summary instructions.
 - `llm/discussion_summary.cpp` bounds and formats the transcript separately
   from prompt assembly. Prompt wording and transcript truncation are part of
   the existing behavior, not cleanup opportunities to change implicitly.
