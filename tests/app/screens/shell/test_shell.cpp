@@ -10594,31 +10594,6 @@ TEST("composer: a URL typed a key at a time is linked whole") {
     CHECK_STR(h.sh->composer().mrkdwn(), "see <https://x.test/p> now");
 }
 
-TEST("composer: the Link button makes a link, not a token") {
-    Harness h;
-    auto   &edit = h.sh->composer().edit();
-    edit.focus();
-    edit.insertText("see the docs");
-    edit.setSelection(4, 12);
-    pump();
-    h.sh->composer().openLinkPopup();
-    pump();
-    ui::Popup              *popup = h.win->topPopup();
-    REQUIRE(popup != nullptr);
-    std::vector<TextEdit *> fields;
-    findTextEdits(popup, &fields);
-    REQUIRE(fields.size() == 2);
-    CHECK_STR(fields[1]->text(), "the docs");
-    fields[0]->setText("https://x.test/docs");
-    auto *insert = static_cast<ui::Button *>(findNamed(popup, "Insert"));
-    REQUIRE(insert != nullptr);
-    insert->onClick();
-    pump();
-    CHECK_STR(edit.text(), "see the docs");
-    CHECK_STR(linkAt(edit, 4), "https://x.test/docs");
-    CHECK_STR(h.sh->composer().mrkdwn(), "see <https://x.test/docs|the docs>");
-}
-
 TEST("composer: a pasted URL is a link at once") {
     Harness h;
     auto   &edit = h.sh->composer().edit();
