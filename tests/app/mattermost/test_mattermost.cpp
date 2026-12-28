@@ -22,6 +22,8 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -97,6 +99,94 @@ TEST("toMrkdwn: headings, tables and bare links") {
     CHECK_STR(blocks[0].rows[0][1], "b");
     CHECK_STR(blocks[0].rows[1][0], "1");
     CHECK_STR(blocks[0].rows[1][1], "2");
+}
+
+TEST("render: bare URLs, code fences, tables and headings") {
+    const auto contains = [](std::string_view a, std::string_view b) {
+        return a.find(b) != std::string_view::npos;
+    };
+    const std::string out = mattermost::renderMarkdown(
+        "see https://a.b/c and `https://x.y/z`\n"
+        "```\nhttps://in.fence/x\n```\n"
+        "| a |\n| https://t.b/l |\n## On https://h.d/e\n~4 MB & <tag>"
+    );
+    CHECK(contains(out, "see <https://a.b/c> and `https://x.y/z`\n"));
+    CHECK(contains(out, "```\nhttps://in.fence/x\n```\n"));
+    CHECK(contains(out, "```\n| a |\n| https://t.b/l |\n```\n"));
+    CHECK(contains(out, "<https://h.d/e>"));
+    CHECK(contains(out, "&#126;4 MB &amp; &lt;tag&gt;"));
+
+    const mrkdwn::Rich approx = mrkdwn::parse(
+        mattermost::renderMarkdown("It covers ~4 MB on Linux, ~3 MB on Windows and ~2 MB.")
+    );
+    CHECK_STR(approx.text, "It covers ~4 MB on Linux, ~3 MB on Windows and ~2 MB.");
+    for (const auto &e : approx.entities)
+        CHECK(e.kind != mrkdwn::Kind::Strike);
+    const mrkdwn::Rich struck =
+        mrkdwn::parse(mattermost::renderMarkdown("was ~~4 MB~~ now ~3 MB"));
+    CHECK_STR(struck.text, "was 4 MB now ~3 MB");
+    bool strike = false;
+    for (const auto &e : struck.entities)
+        strike = strike || (e.kind == mrkdwn::Kind::Strike && e.start == 4 && e.length == 4);
+    CHECK(strike);
+
+    const mrkdwn::Rich heading =
+        mrkdwn::parse(mattermost::renderMarkdown("## Result\nuse a < b && c > d"));
+    CHECK(str::startsWith(heading.text, "Result\n"));
+    CHECK(contains(heading.text, "use a < b && c > d"));
+    bool bold = false;
+    for (const auto &e : heading.entities)
+        bold = bold || (e.kind == mrkdwn::Kind::Bold && e.start == 0 && e.length == 6);
+    CHECK(bold);
+}
+
+TEST("render: a table becomes a table block between the text around it") {
+    const auto blocks = mattermost::markdownBlocks(
+        "Here:\n\n| Name | `a|b` |\n|:---|---:|\n| *x* | 2 \\| 3 |\n\nDone."
+    );
+    REQUIRE(blocks.size() == 3);
+    CHECK(blocks[0].kind == model::Block::Kind::Text);
+    CHECK_STR(mrkdwn::parse(blocks[0].text).text, "Here:");
+    REQUIRE(blocks[1].kind == model::Block::Kind::Table);
+    REQUIRE(blocks[1].rows.size() == 2);
+    REQUIRE(blocks[1].rows[0].size() == 2);
+    CHECK_STR(blocks[1].rows[0][0], "Name");
+    CHECK_STR(mrkdwn::parse(blocks[1].rows[0][1]).text, "a|b");
+    CHECK_STR(mrkdwn::parse(blocks[1].rows[1][0]).text, "x");
+    CHECK_STR(mrkdwn::parse(blocks[1].rows[1][1]).text, "2 | 3");
+    CHECK_STR(mrkdwn::parse(blocks[2].text).text, "Done.");
+    CHECK(mattermost::markdownBlocks("| a | b |\n| 1 | 2 |").empty());
+    CHECK(mattermost::markdownBlocks("just text").empty());
+    CHECK(mattermost::markdownBlocks("```\n| a |\n|---|\n```").empty());
+}
+
+TEST("render: bare URLs become links but code stays literal") {
+    const auto links = [](std::string_view md) {
+        std::vector<std::string> out;
+        for (const auto &e : mrkdwn::parse(mattermost::renderMarkdown(md)).entities)
+            if (e.kind == mrkdwn::Kind::Link)
+                out.push_back(e.data);
+        return out;
+    };
+    using V = std::vector<std::string>;
+    CHECK(
+        links("Here: https://ex.example.com/iA09a_HA?x=1&y=2.") ==
+        (V{"https://ex.example.com/iA09a_HA?x=1&y=2"})
+    );
+    CHECK(links("(see https://a.example/b)") == V{"https://a.example/b"});
+    CHECK(
+        links("https://en.wikipedia.org/wiki/Foo_(bar)") ==
+        (V{"https://en.wikipedia.org/wiki/Foo_(bar)"})
+    );
+    CHECK(links("[the docs](https://docs.example/p)") == V{"https://docs.example/p"});
+    CHECK_STR(
+        mattermost::renderMarkdown("run `curl https://code.example/`"),
+        "run `curl https://code.example/`"
+    );
+    CHECK_STR(
+        mattermost::renderMarkdown("```\nhttps://fenced.example/\n```"),
+        "```\nhttps://fenced.example/\n```"
+    );
 }
 
 TEST("emoji: Mattermost's skin tones both ways") {
