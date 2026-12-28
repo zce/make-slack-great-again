@@ -90,7 +90,7 @@ constexpr float kTitleBarH = 46; // compact integrated title and toolbar (48 px 
 constexpr float kRailW = 64;
 constexpr float kListW = 248, kListMinW = 180, kListMaxW = 400;
 constexpr float kResizeEdge          = 6;
-constexpr int64_t kPendingNotificationMaxAgeSecs = 30;
+
 
 } // namespace
 
@@ -1490,6 +1490,9 @@ Shell::~Shell() {
         _ctx.app.cancelTimer(id);
     _ctx.app.cancelTimer(_attentionTimer);
     _ctx.app.cancelTimer(_trayWaitTimer);
+    _ctx.app.cancelTimer(_pendingNotificationTimer);
+    _pendingNotificationTimer = 0;
+    _pendingNotifications.clear();
     for (const auto &r : _running)
         r->store->unobserve(r->observer);
     _ctx.app.cancelTimer(_visitedTimer);
@@ -2351,7 +2354,7 @@ void Shell::sampleNotificationReady(const plat::Notification &n) {
 #endif
 }
 
-void Shell::notifySessionExpired(const std::string &workspace) {
+void Shell::notifySessionExpired(const std::string &workspace, const std::string &key) {
     plat::App &pa = _ctx.app.platform();
     if (!_hidden) {
         showError(
@@ -2370,10 +2373,27 @@ void Shell::notifySessionExpired(const std::string &workspace) {
                  : i18n::arg(tr("Your %1 session has expired. Click to sign in again."), workspace);
     n.timeoutMs = 10000;
     n.silent    = sounds::kSilentNotifications;
-    notificationImage({workspaceIconPath()}, [this, n = std::move(n)](plat::Image img) mutable {
-        n.image = std::move(img);
-        post(n);
-    });
+    Notified where;
+    where.key            = key;
+    where.sessionExpired = true;
+    where.postedAt       = base::nowSecs();
+    const uint64_t id    = nextNotifyId();
+    where.pending        = true;
+    _notified[id]        = std::move(where);
+    notificationImage(
+        {workspaceIconPath()}, [this, id, n = std::move(n)](plat::Image img) mutable {
+            n.image = std::move(img);
+            const auto it = _notified.find(id);
+            if (it == _notified.end())
+                return;
+            if (_ctx.app.platform().notify(id, n)) {
+                it->second.pending = false;
+                saveNotifiedSoon();
+            } else {
+                _notified.erase(it);
+            }
+        }
+    );
 }
 
 // Schedule-send is Slack's (chat.scheduleMessage): both composers' chevrons
@@ -3564,6 +3584,47 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
 #endif
 }
 
+void Shell::setPendingNotificationMaxAgeSecsForTest(int64_t secs) {
+    _pendingNotificationMaxAgeSecs = std::max<int64_t>(secs, 0);
+    schedulePendingNotificationTimer();
+}
+
+void Shell::dropPendingNotification(uint64_t id, bool restoreWindow) {
+    const auto it = _pendingNotifications.find(id);
+    if (it == _pendingNotifications.end())
+        return;
+    const bool        shouldRestore = restoreWindow && !it->second.restored;
+    const std::string token         = it->second.token;
+    _pendingNotifications.erase(it);
+    if (shouldRestore)
+        restore(token, _settings.notifyKeepInPlace);
+    if (!_resolvingNotification)
+        schedulePendingNotificationTimer();
+}
+
+void Shell::schedulePendingNotificationTimer() {
+    if (_pendingNotificationTimer) {
+        _ctx.app.cancelTimer(_pendingNotificationTimer);
+        _pendingNotificationTimer = 0;
+    }
+    if (_pendingNotifications.empty())
+        return;
+    const int64_t now = base::nowSecs();
+    int64_t       deadline = 0;
+    for (const auto &[id, p] : _pendingNotifications) {
+        const int64_t at = p.at + _pendingNotificationMaxAgeSecs;
+        if (!deadline || at < deadline)
+            deadline = at;
+    }
+    const int64_t waitMs = std::max<int64_t>(deadline - now, 0) * 1000;
+    _pendingNotificationTimer = _ctx.app.addTimer(
+        int(std::clamp<int64_t>(waitMs, 0, INT32_MAX)), false, [this] {
+            _pendingNotificationTimer = 0;
+            applyPendingNotifications();
+        }
+    );
+}
+
 void Shell::activateNotification(uint64_t id, const std::string &action, const std::string &token) {
     if (id && id == _sampleNotification && action == "join") {
         // The sample huddle's "Join": the open conversation's huddle link.
@@ -3575,14 +3636,14 @@ void Shell::activateNotification(uint64_t id, const std::string &action, const s
     }
     const auto it = _notified.find(id);
     if (it == _notified.end()) {
-        _pendingNotifications.erase(id);
+        dropPendingNotification(id, false);
         restore(token, _settings.notifyKeepInPlace);
         return;
     }
     const Notified to = it->second;
     // A huddle's "Join": the browser, the window left where it is.
     if (action == "join" && !to.join.empty()) {
-        _pendingNotifications.erase(id);
+        dropPendingNotification(id, false);
         _notified.erase(it);
         saveNotifiedSoon();
         if (_ctx.openUrl)
@@ -3603,8 +3664,12 @@ void Shell::activateNotification(uint64_t id, const std::string &action, const s
 // the target workspace/conversation resolves, the route is read/detached, or
 // the target is confirmed stale. Re-entrant Store/window events only set flags.
 void Shell::applyPendingNotifications() {
-    if (_resolvingNotification || _pendingNotifications.empty())
+    if (_resolvingNotification)
         return;
+    if (_pendingNotifications.empty()) {
+        schedulePendingNotificationTimer();
+        return;
+    }
     _resolvingNotification = true;
     std::vector<uint64_t> ids;
     ids.reserve(_pendingNotifications.size());
@@ -3613,6 +3678,7 @@ void Shell::applyPendingNotifications() {
     for (const uint64_t id : ids)
         resolvePendingNotification(id);
     _resolvingNotification = false;
+    schedulePendingNotificationTimer();
 }
 
 void Shell::resolvePendingNotification(uint64_t id) {
@@ -3621,7 +3687,7 @@ void Shell::resolvePendingNotification(uint64_t id) {
         return;
     auto nit = _notified.find(id);
     if (nit == _notified.end()) { // read/detached/pruned meanwhile
-        _pendingNotifications.erase(pit);
+        dropPendingNotification(id);
         return;
     }
     const Notified to = nit->second;
@@ -3638,6 +3704,23 @@ void Shell::resolvePendingNotification(uint64_t id) {
         if (_notified.erase(id))
             saveNotifiedSoon();
     };
+    const auto promptSignIn = [&] {
+        if (onReconnectWorkspace) {
+            std::weak_ptr<int> alive = _alive;
+            _ctx.app.platform().post([this, alive] {
+                if (!alive.expired() && onReconnectWorkspace)
+                    onReconnectWorkspace();
+            });
+        } else {
+            showError(tr("Your session has expired. Sign in again."));
+        }
+    };
+    const auto finishStale = [&] {
+        restoreOnce();
+        finishRoute();
+        if (to.sessionExpired)
+            promptSignIn();
+    };
 
     if (pit->second.action == "join" && !to.join.empty()) {
         const std::string join = to.join;
@@ -3648,10 +3731,12 @@ void Shell::resolvePendingNotification(uint64_t id) {
             _ctx.app.platform().openUrl(join);
         return;
     }
-    if (base::nowSecs() - pit->second.at > kPendingNotificationMaxAgeSecs) {
+    if (base::nowSecs() - pit->second.at >= _pendingNotificationMaxAgeSecs) {
         // A pending click cannot wait forever (e.g. an empty dead workspace).
         restoreOnce();
         finishRoute();
+        if (to.sessionExpired)
+            promptSignIn();
         return;
     }
 
@@ -3673,7 +3758,7 @@ void Shell::resolvePendingNotification(uint64_t id) {
                 if (p == _pendingNotifications.end())
                     return;
                 if (_notified.find(pendingId) == _notified.end()) {
-                    _pendingNotifications.erase(p);
+                    dropPendingNotification(pendingId);
                     return;
                 }
                 p->second.switchQueued = false;
@@ -3702,8 +3787,7 @@ void Shell::resolvePendingNotification(uint64_t id) {
             // A workspace that cannot be opened (gone/unsupported) must not
             // hang the pending click; a not-yet-attached listed one waits.
             if (!onSwitchWorkspace || (!listed && !_workspaces.empty())) {
-                restoreOnce();
-                finishRoute();
+                finishStale();
                 return;
             }
             restoreOnce();
@@ -3723,6 +3807,13 @@ void Shell::resolvePendingNotification(uint64_t id) {
         restoreOnce();
         return;
     }
+    if (to.sessionExpired) {
+        if (r && !r->backend->capabilities().send)
+            setWorkspaceNeedsSignIn(true);
+        restoreOnce();
+        finishRoute();
+        return;
+    }
     model::Store &st   = to.key.empty() ? _ctx.store() : *r->store;
     const ConvRef conv = to.convId.empty() ? kNoConv : st.findConversation(to.convId);
     if (conv == kNoConv) {
@@ -3732,8 +3823,7 @@ void Shell::resolvePendingNotification(uint64_t id) {
         // confirmed stale. An empty Store can be a cold start still waiting
         // for its roster, so keep that (and a non-live one) pending.
         if (live && st.conversationCount() > 0) {
-            restoreOnce();
-            finishRoute();
+            finishStale();
             return;
         }
         restoreOnce();
@@ -5037,11 +5127,13 @@ void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
         if (!gone.empty()) {
             plat::App &pa = _ctx.app.platform();
             for (const uint64_t id : gone) {
-                _pendingNotifications.erase(id);
+                dropPendingNotification(id);
                 const auto n = _notified.find(id);
-                if (n != _notified.end() && !n->second.pending)
+                if (n == _notified.end())
+                    continue;
+                if (!n->second.pending)
                     pa.withdrawNotification(id);
-                _notified.erase(id);
+                _notified.erase(n);
             }
             saveNotifiedSoon();
         }
@@ -5056,6 +5148,8 @@ void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
             } else
                 ++it;
         }
+        if (!_resolvingNotification)
+            schedulePendingNotificationTimer();
     }
     const auto it = std::find_if(_running.begin(), _running.end(), [&](const auto &r) {
         return r->key == key;

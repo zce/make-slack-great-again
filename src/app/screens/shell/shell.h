@@ -140,11 +140,13 @@ public:
     // The attached workspaces in the rail's order.
     std::vector<LiveWorkspace> liveWorkspaces() const;
     // A message reminder went off in workspace `key` (Backend::onReminderDue).
-    void                       notifyReminderDue(
+    // False when notifications are paused/disabled: the backend keeps it due.
+    bool                       notifyReminderDue(
         const std::string &key, model::Store &store, model::ConvRef conv, model::Ts ts
     );
     // "Session expired": the visible banner, or a notification when hidden.
-    void notifySessionExpired(const std::string &workspace);
+    // `key` gives the notification route back to the workspace and reconnect.
+    void notifySessionExpired(const std::string &workspace, const std::string &key = {});
     // Workspace `key`'s slash commands changed (Backend::onCommandsChanged):
     // a "/" list open in its composers follows.
     void commandsChanged(const std::string &key);
@@ -253,6 +255,8 @@ public:
     void           activateNotification(
         uint64_t id, const std::string &action = {}, const std::string &token = {}
     );
+    // Tests: shorten pending notification expiry so its timer can be checked.
+    void setPendingNotificationMaxAgeSecsForTest(int64_t secs);
 
     // The Settings dialog (the rail's gear, the tray menu); a second call
     // while it is open does nothing.
@@ -585,6 +589,10 @@ private:
     // resolution or confirmed staleness.
     void          applyPendingNotifications();
     void          resolvePendingNotification(uint64_t id);
+    // A pending click's route is going away (read/detached/pruned): bring
+    // the window forward once before forgetting it.
+    void dropPendingNotification(uint64_t id, bool restoreWindow = true);
+    void schedulePendingNotificationTimer();
     // The id for the next plat::App::notify() call: persisted (same file as
     // _notified) so it's never reused across a restart -- a backend only
     // knows about requests from its own run, so we own uniqueness instead.
@@ -717,6 +725,7 @@ private:
         int64_t     postedAt = 0;     // base::nowSecs(), set by postNotification -- pruning
         bool        onRead   = false; // a new message's: taken back once read (withdrawRead)
         bool        onChannel = false; // a broadcast reply: also a channel row for read withdrawal
+        bool        sessionExpired = false; // click opens the workspace's reconnect state
         bool        pending  = false; // waiting for its picture; not persisted
     };
     // Notification id -> where it opens. Persisted to _notifyPath: macOS
@@ -733,6 +742,10 @@ private:
     };
     std::unordered_map<uint64_t, PendingNotification> _pendingNotifications;
     bool                                              _resolvingNotification = false;
+    static constexpr int64_t                          kPendingNotificationMaxAgeSecs = 30;
+    int64_t                                           _pendingNotificationMaxAgeSecs =
+        kPendingNotificationMaxAgeSecs;
+    plat::TimerId _pendingNotificationTimer = 0;
     struct ThreadReadFloor {
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs(), for bounding the map
@@ -747,6 +760,7 @@ private:
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs()
         bool      onChannel = false; // a broadcast/top-level channel row
+        bool      delivered = false; // an alert/bounce actually went out
     };
     std::unordered_map<std::string, Alerted> _alertedUnread;
     plat::TimerId                            _notifySaveTimer = 0; // saveNotifiedSoon's

@@ -101,6 +101,10 @@ constexpr int64_t     kRateLimitNoticeGapMs    = 15'000;
 // notification; the alarm sleeps at most 6 h at a time.
 constexpr int64_t     kMaxReminderLatenessSecs = 7 * 24 * 3600;
 constexpr int64_t     kMaxReminderSleepSecs    = 6 * 3600;
+// A paused/unmuted/notifications-off reminder backs off (bounded) rather
+// than spinning on its past due time.
+constexpr int64_t     kReminderRetryMinMs      = 5'000;
+constexpr int64_t     kReminderRetryMaxMs      = 60'000;
 // The thread export's backstop: 400 pages × 50 replies is far beyond any
 // real thread; past it the cursor is looping.
 constexpr int         kMaxThreadPages          = 400;
@@ -305,7 +309,8 @@ struct SlackBackend::Read {
 
     // ── Users ───────────────────────────────────────────────────────────────
     std::unordered_set<std::string>          pendingUsers, presenceUnavailable, offRoster;
-    bool                                     dndUnavailable = false;
+    bool                                     dndUnavailable = false, dndInFlight = false;
+    uint64_t                                 dndEpoch = 0;
     std::unordered_map<std::string, int64_t> probedAt;
     // users.info/bots.info lookups that failed (user_not_found, a deleted or
     // invisible account) or answered no user: not asked again until the
@@ -375,9 +380,16 @@ struct SlackBackend::Read {
 
     // ── Message reminders ───────────────────────────────────────────────────
     plat::TimerId reminderTimer = 0;
-    void          armReminders();
-    void          fireDueReminders();
-    void          announceReminder(ConvRef c, Ts ts);
+    struct DeferredReminder {
+        int64_t due      = 0;
+        int     failures = 0;
+        int64_t retryAt  = 0; // now() units when the next attempt is due
+    };
+    std::unordered_map<std::string, DeferredReminder> reminderDeferred;
+    std::unordered_set<std::string>                   reminderAttempting;
+    void                                              armReminders();
+    void                                              fireDueReminders();
+    void announceReminder(ConvRef c, Ts ts, int64_t due);
 
     // ── Dead conversations: channel_not_found for us —
     // another workspace's over the shared socket, a dead DM. Persisted.
@@ -2128,7 +2140,7 @@ void SlackBackend::Read::pollDmPresence() {
 }
 
 void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
-    if (dndUnavailable)
+    if (dndUnavailable || dndInFlight)
         return;
     lastDnd = now();
     std::vector<std::string> ids;
@@ -2151,10 +2163,13 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
             joined += ',';
         joined += id;
     }
+    dndInFlight          = true;
+    const uint64_t epoch = dndEpoch;
     call(
         "dnd.teamInfo",
         net::formEncode({{"users", joined}}),
-        [this](const json::Document &doc, const std::string &err) {
+        [this, epoch](const json::Document &doc, const std::string &err) {
+            dndInFlight = false;
             if (!err.empty()) {
                 if (err == "missing_scope" || err == "not_allowed_token_type" ||
                     err == "method_deprecated" || err == "deprecated_endpoint" ||
@@ -2162,6 +2177,8 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
                     dndUnavailable = true;
                 return;
             }
+            if (epoch != dndEpoch)
+                return; // /dnd or a realtime update changed DND while this was out
             int changed = 0;
             for (const json::Value status : doc.root()["users"]) {
                 const UserRef ref = s.findUser(status.key());
@@ -2650,77 +2667,165 @@ void SlackBackend::refreshScheduled() {
 
 // ── Message reminders ───────────────────────────────────────────────────────
 
-// Wake at the nearest due reminder not fired yet
-// (at least 1 s out, so firing never runs inside a Store change; at most
-// 6 h, then look again).
+// Wake at the nearest due reminder (or deferred retry) not fired yet:
+// future due times sleep at most 6 h; deferred ones follow their bounded
+// backoff instead of spinning on a past due time.
 void SlackBackend::Read::armReminders() {
     if (reminderTimer)
         b._app.cancelTimer(reminderTimer);
-    reminderTimer   = 0;
-    int64_t nearest = 0;
-    for (const model::Store::SavedItem &it : s.savedList())
-        if (it.due > 0 && !it.fired && (!nearest || it.due < nearest))
-            nearest = it.due;
-    if (!nearest)
+    reminderTimer = 0;
+    // Forget deferred state for items that are gone, fired or rescheduled.
+    for (auto it = reminderDeferred.begin(); it != reminderDeferred.end();) {
+        const ConvRef c = keyConv(it->first);
+        const Ts      ts = keyTs(it->first);
+        const model::Store::SavedItem *saved =
+            c < s.conversationCount() ? s.findSaved(c, ts) : nullptr;
+        if (!saved || saved->fired || saved->due <= 0 || saved->due != it->second.due)
+            it = reminderDeferred.erase(it);
+        else
+            ++it;
+    }
+    const int64_t tWall = base::nowSecs();
+    const int64_t tNow  = now();
+    int64_t       wait  = 0;
+    auto          consider = [&](int64_t ms) {
+        if (ms < 1)
+            ms = 1;
+        if (!wait || ms < wait)
+            wait = ms;
+    };
+    for (const model::Store::SavedItem &it : s.savedList()) {
+        if (it.due <= 0 || it.fired)
+            continue;
+        const std::string key = threadKey(it.conv, it.ts);
+        if (reminderAttempting.count(key))
+            continue;
+        if (it.due > tWall) {
+            const int64_t secs = std::clamp<int64_t>(it.due - tWall, 1, kMaxReminderSleepSecs);
+            consider(secs * 1000);
+        } else if (const auto d = reminderDeferred.find(key); d != reminderDeferred.end()) {
+            consider(d->second.retryAt - tNow);
+        } else {
+            consider(1000); // due without an attempt pending: fire soon
+        }
+    }
+    if (!wait)
         return;
-    const int64_t secs = std::clamp<int64_t>(nearest - base::nowSecs(), 1, kMaxReminderSleepSecs);
-    reminderTimer      = b._app.addTimer(int(secs * 1000 / speed), false, [this] {
+    const int64_t realMs = std::clamp<int64_t>(wait / speed, 1, INT32_MAX);
+    reminderTimer = b._app.addTimer(int(realMs), false, [this] {
         reminderTimer = 0;
         fireDueReminders();
     });
 }
 
-// Each due reminder is marked fired (and saved)
-// first, then announced — unless it is over a week late (a machine that was
-// off), which goes quietly. The item stays listed.
+// Each due reminder is announced (unless it is over a week late — a machine
+// that was off — which goes quietly) and only marked fired once delivery
+// actually happened. A paused/disabled/muted delivery leaves it due for a
+// bounded retry, and a quiet late one is saved immediately. The item stays
+// listed either way.
 void SlackBackend::Read::fireDueReminders() {
-    const int64_t                              t = base::nowSecs();
-    std::vector<std::pair<ConvRef, Ts>>        due;
+    const int64_t                              t    = base::nowSecs();
+    const int64_t                              mono = now();
     // A copy: marking one fired reorders the Store's list.
     const std::vector<model::Store::SavedItem> items = s.savedList();
     bool                                       changed = false;
     for (const model::Store::SavedItem &it : items) {
         if (it.due <= 0 || it.fired || it.due > t)
             continue;
-        s.setReminderFired(it.conv, it.ts, true);
-        changed = true;
-        if (t - it.due <= kMaxReminderLatenessSecs)
-            due.emplace_back(it.conv, it.ts);
+        const std::string key = threadKey(it.conv, it.ts);
+        if (reminderAttempting.count(key))
+            continue;
+        if (t - it.due > kMaxReminderLatenessSecs) {
+            reminderDeferred.erase(key);
+            s.setReminderFired(it.conv, it.ts, true);
+            changed = true;
+            continue;
+        }
+        if (const auto d = reminderDeferred.find(key); d != reminderDeferred.end()) {
+            if (d->second.due != it.due) {
+                reminderDeferred.erase(d);
+            } else if (d->second.retryAt > mono) {
+                continue;
+            }
+        }
+        reminderAttempting.insert(key);
+        announceReminder(it.conv, it.ts, it.due);
     }
     // Even a week-late reminder fired quietly must persist its fired state.
     if (changed)
         extrasChanged();
     armReminders();
-    for (const auto &[c, ts] : due)
-        announceReminder(c, ts);
 }
 
-// The notification wants the message's text; a
-// reminder whose preview isn't known looks it up first (once).
-void SlackBackend::Read::announceReminder(ConvRef c, Ts ts) {
-    const model::Store::SavedItem *it = s.findSaved(c, ts);
-    if (!it)
-        return; // removed meanwhile
-    auto emit = [this, c, ts] {
-        if (s.findSaved(c, ts) && b.onReminderDue) {
-            auto fn = b.onReminderDue;
-            fn(c, ts);
+// The notification wants the message's text; a reminder whose preview isn't
+// known looks it up first (once), then reports the delivery result back.
+void SlackBackend::Read::announceReminder(ConvRef c, Ts ts, int64_t due) {
+    const std::string key = threadKey(c, ts);
+    const auto        finish = [this, c, ts, key, due](bool delivered) {
+        reminderAttempting.erase(key);
+        if (c < s.conversationCount()) {
+            const model::Store::SavedItem *saved = s.findSaved(c, ts);
+            if (saved && !saved->fired && saved->due == due) {
+                if (delivered) {
+                    reminderDeferred.erase(key);
+                    s.setReminderFired(c, ts, true);
+                    extrasChanged();
+                } else {
+                    DeferredReminder &d = reminderDeferred[key];
+                    if (d.due != due) {
+                        d          = DeferredReminder{};
+                        d.due      = due;
+                    }
+                    if (d.failures < 6)
+                        ++d.failures;
+                    const int64_t delay = std::min<int64_t>(
+                        kReminderRetryMaxMs,
+                        kReminderRetryMinMs << std::min(d.failures - 1, 4)
+                    );
+                    d.retryAt = now() + delay;
+                }
+            } else {
+                reminderDeferred.erase(key);
+            }
+        } else {
+            reminderDeferred.erase(key);
         }
+        armReminders();
     };
+    auto deliver = [this, c, ts, key, due, finish]() {
+        if (c >= s.conversationCount() || !s.findSaved(c, ts)) {
+            finish(true);
+            return;
+        }
+        bool delivered = true;
+        if (b.onReminderDue) {
+            auto fn   = b.onReminderDue;
+            delivered = fn(c, ts);
+        }
+        finish(delivered);
+    };
+    const model::Store::SavedItem *it = s.findSaved(c, ts);
+    if (!it) {
+        reminderAttempting.erase(key);
+        armReminders();
+        return;
+    }
     if (it->previewed) {
-        emit();
+        deliver();
         return;
     }
     if (const model::Message *m = s.findMessage(c, ts)) {
         s.setSavedPreview(c, ts, m);
         extrasChanged();
-        emit();
+        deliver();
         return;
     }
-    b.loadMessage(c, ts, [this, c, ts, emit](bool ok, model::Message m) {
-        s.setSavedPreview(c, ts, ok ? &m : nullptr);
-        extrasChanged();
-        emit();
+    b.loadMessage(c, ts, [this, c, ts, deliver](bool ok, model::Message m) mutable {
+        if (c < s.conversationCount() && s.findSaved(c, ts)) {
+            s.setSavedPreview(c, ts, ok ? &m : nullptr);
+            extrasChanged();
+        }
+        deliver();
     });
 }
 
@@ -3470,10 +3575,8 @@ void SlackBackend::Read::tick() {
     // Self DND is a notification gate while hidden too. Poll only me on the
     // normal cadence: do not drag the DM presence round (or every partner)
     // along just to notice a pause changed in another client.
-    if (!push && !visible && t - lastDnd >= kPresencePollGapMs) {
-        lastDnd = t;
+    if (!visible && t - lastDnd >= kPresencePollGapMs)
         pollDnd({});
-    }
     if (selfPresenceInFlight == 0 && t - lastSelf >= kSelfPresenceGapMs) {
         lastSelf = t;
         refreshSelfPresence();
@@ -5294,6 +5397,20 @@ model::Backend::SelfPresence SlackBackend::selfPresence() const {
 
 int64_t SlackBackend::nowSecs() const {
     return _nowSecsForTest ? _nowSecsForTest : base::nowSecs();
+}
+
+void SlackBackend::noteDndChanged() {
+    if (_read)
+        ++_read->dndEpoch;
+}
+
+void SlackBackend::pollDndForTest() {
+    if (_read)
+        _read->pollDnd({});
+}
+
+bool SlackBackend::dndInFlightForTest() const {
+    return _read && _read->dndInFlight;
 }
 
 } // namespace slack

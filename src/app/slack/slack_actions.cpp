@@ -3051,6 +3051,7 @@ void SlackBackend::setDndSnooze(int minutes, Done done) {
         [this, minutes](const json::Document &) {
             if (_store.me != model::kNoUser) {
                 _store.user(_store.me).dnd = minutes > 0;
+                noteDndChanged();
                 _store.usersChanged(_store.me);
             }
         },

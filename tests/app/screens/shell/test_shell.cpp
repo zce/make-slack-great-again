@@ -8,6 +8,8 @@
 #include "support/fake_llm_server.h"
 #include "app/model/backend_slot.h"
 #include "app/model/jobs.h"
+#include "app/slack/slack_backend.h"
+#include "support/fake_slack_server.h"
 #ifdef MSGA_SELF_UPDATE
 #include "app/update/updater.h"
 #endif
@@ -9168,6 +9170,64 @@ TEST("notifications: once until read is not claimed without a delivery path") {
     REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
 }
 
+TEST("notifications: once until read is not claimed for silent popup-off messages") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = true;
+    w.settings.notifyPopups        = false;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "silent config");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // Enabling popups must alert this still-unread DM: the silent message
+    // did not consume the once-until-read claim.
+    w.settings.notifyPopups = true;
+    w.post(w.b, "D0MIRA", "first with popups");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a deferred alert that pauses does not keep its claim") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = true;
+    w.settings.notifyPopups        = true;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = false;
+    const UserRef who = b.internUser("U0LATEDEAD");
+    Message       first;
+    first.ts   = b.conversation(general).latest + 1000;
+    first.user = who;
+    first.text = "deferred while names resolve";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(general, std::move(first));
+    // Pause before the deferred name lookup ends: the alert is not delivered.
+    b.user(b.me).dnd = true;
+    b.usersChanged(b.me);
+    User known;
+    known.id       = "U0LATEDEAD";
+    known.name     = "late";
+    known.realName = "Late Person";
+    b.addUser(std::move(known));
+    b.usersChanged(who);
+    for (int i = 0; i < 50; ++i)
+        app().pump(10);
+    CHECK(lastNotification(nullptr) == before);
+    // Resuming DND: the paused message is not replayed, but the failed
+    // deferred attempt must not suppress a fresh message in the same spot.
+    b.user(b.me).dnd = false;
+    b.usersChanged(b.me);
+    w.post(b, "C0GENERAL", "fresh after resume");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
 TEST("notifications: once until read is not claimed when attention cannot fire") {
     TwoWorkspaces w;
     auto         *hooks = app().platform().testHooks();
@@ -9710,6 +9770,98 @@ TEST("notifications: a click for a vanished conversation is cleaned up") {
     CHECK(&w.ctx.store() == &w.a);
 }
 
+TEST("notifications: a stuck pending click expires on its own timer") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_expire_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    const int64_t     now  = base::nowSecs();
+    const std::string route =
+        std::string(R"({"nextId":50,"entries":[{"id":49,"key":")") + kKeyB +
+        R"(","convId":"C0GONE","postedAt":)" + str::number(now) + R"(}]})";
+    REQUIRE(file::writeAtomic(path, route, 0600));
+    TwoWorkspaces w(path);
+    w.show(kKeyB);
+    w.sh->setWorkspaceLive(kKeyB, false);
+    w.sh->setLive(false);
+    w.sh->setPendingNotificationMaxAgeSecsForTest(1);
+    w.sh->activateNotification(49);
+    pump();
+    w.sh->saveState(true);
+    std::string saved;
+    REQUIRE(file::readAll(path, &saved));
+    CHECK(saved.find(R"("id":49)") != std::string::npos);
+    // No Store, roster or window event follows: only the expiry timer can
+    // clear the pending route.
+    const double end = app().nowMs() + 1800;
+    while (app().nowMs() < end)
+        app().pump(10);
+    w.sh->saveState(true);
+    REQUIRE(file::readAll(path, &saved));
+    CHECK(saved.find(R"("id":49)") == std::string::npos);
+}
+
+TEST("notifications: reading a pending click restores the window and clears its route") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_read_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b       = w.b;
+    const ConvRef     general = b.findConversation("C0GENERAL");
+    REQUIRE(w.sh->hideToTray());
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "pending then read");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(app().platform().testHooks()->notificationProbe(id, &n));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    // Click while B is another workspace: the switch is posted, not run yet.
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    // Reading it before the switch callback runs removes the route.
+    b.markRead(general, b.conversation(general).latest);
+    pump();
+    CHECK(w.sh->windowVisible());
+    CHECK(!app().platform().testHooks()->notificationProbe(id, &n));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+    CHECK(&w.ctx.store() == &w.a);
+}
+
+TEST("notifications: detaching a pending click restores the window and clears its route") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_detach_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b = w.b;
+    REQUIRE(w.sh->hideToTray());
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "pending then detached");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(app().platform().testHooks()->notificationProbe(id, &n));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(w.sh->windowVisible());
+    CHECK(!app().platform().testHooks()->notificationProbe(id, &n));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+}
+
 TEST("notifications: reading a message leaves huddles and reminders alone") {
     TwoWorkspaces                      w;
     Store                             &b       = w.b;
@@ -9879,6 +10031,188 @@ TEST("reminders: the due notification names the place; its click opens the messa
     lastNotification(&n);
     CHECK_STR(n.body, "You asked to be reminded about a message.");
 }
+
+#ifndef _WIN32
+namespace {
+
+struct ReminderSlack {
+    model::Store                         store;
+    net::Client                          client{app().platform()};
+    std::unique_ptr<slack::SlackBackend> be;
+#ifdef MSGA_HAVE_MESSAGES
+    screens::ImageCache images{app().platform()};
+#else
+    alignas(16) char noImages[16]{};
+#endif
+    std::unique_ptr<screens::Context> ctx;
+    shell::Settings                   settings;
+    std::unique_ptr<ui::Window>       win;
+    std::unique_ptr<shell::Shell>     sh;
+    const std::string                 key = "slack:TREMIND";
+
+    ReminderSlack() {
+        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
+        fakeslack::ctl("POST", "/_ctl/reset");
+        const std::string answers = str::concat(
+            {R"({"auth.test": {"ok": true, "user_id": "UME", "team_id": "T1", "team": "Lumen",
+                 "url": "https://lumen.slack.com/"},
+                "users.list": {"ok": true, "members": [
+                    {"id": "UME", "name": "me", "profile": {"real_name": "Me Myself"}},
+                    {"id": "UMIRA", "name": "mira", "profile": {"real_name": "Mira Okafor"}}],
+                  "response_metadata": {"next_cursor": ""}},
+                "users.conversations": {"ok": true, "channels": [
+                    {"id": "C1", "name": "general", "is_channel": true, "is_member": true}],
+                  "response_metadata": {"next_cursor": ""}},
+                "users.getPresence": {"ok": true, "presence": "active"},
+                "dnd.teamInfo": {"ok": true, "users": {}},
+                "stars.list": {"ok": true, "items": []},
+                "emoji.list": {"ok": true, "emoji": {}},
+                "usergroups.list": {"ok": true, "usergroups": []},
+                "conversations.history": {"ok": true, "messages": [], "has_more": false},
+                "saved.list": {"ok": true, "saved_items": [
+                    {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                     "date_due": )",
+             str::number(base::nowSecs() - 1),
+             R"(, "date_created": 1}]},
+                "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+                    {"type": "message", "ts": "1800000000.000100", "user": "UMIRA",
+                     "text": "the report"}]}})"}
+        );
+        fakeslack::set(answers);
+        slack::Credentials cr;
+        cr.token  = "xoxc-test";
+        cr.cookie = "xoxd-test";
+        cr.teamId = "T1";
+        be        = std::make_unique<slack::SlackBackend>(store, app().platform(), client, cr);
+#ifdef MSGA_HAVE_MESSAGES
+        ctx.reset(new screens::Context{app(), store, *be, images, {}, {}, {}, {}, {}});
+#else
+        ctx.reset(new screens::Context{
+            app(), store, *be, *reinterpret_cast<screens::ImageCache *>(noImages), {}, {}, {}, {}, {}
+        });
+#endif
+        plat::WindowDesc d;
+        d.size        = {1200, 800};
+        d.decorations = plat::Decorations::Custom;
+        win           = std::make_unique<ui::Window>(d);
+        sh            = std::make_unique<shell::Shell>(*ctx, *win, settings, std::string());
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            return sh->notifyReminderDue(key, store, c, ts);
+        };
+    }
+    ~ReminderSlack() {
+        sh.reset();
+        ctx.reset();
+        be.reset();
+        base::test::unsetEnv("MSGA_SLACK_TEST_SPEEDUP");
+    }
+    bool connect() {
+        bool called = false, ok = false;
+        be->connect([&](bool o, const std::string &) {
+            called = true;
+            ok     = o;
+        });
+        return until([&] { return called && !be->connecting(); }, 5000) && ok;
+    }
+    uint64_t lastNotification(plat::TestHooks::NotificationProbe *out = nullptr) {
+#ifdef MSGA_HAVE_MESSAGES
+        until([&] { return images.pending() == 0; });
+#endif
+        plat::TestHooks *hooks = app().platform().testHooks();
+        const uint64_t   last  = hooks->maxNotificationId();
+        if (last && out)
+            hooks->notificationProbe(last, out);
+        return last;
+    }
+};
+
+} // namespace
+
+TEST("reminders: disabled notifications leave a reminder unfired until enabled, then deliver once") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    h.settings.notifications = false;
+    const uint64_t before    = h.lastNotification();
+    REQUIRE(h.connect());
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.settings.notifications = true;
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+
+TEST("reminders: DND leaves a reminder unfired and delivers once after resume") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    model::User   me;
+    me.id  = "UME";
+    me.name = "me";
+    const model::UserRef meRef = h.store.addUser(std::move(me));
+    h.store.user(meRef).dnd    = true;
+    const uint64_t before      = h.lastNotification();
+    REQUIRE(h.connect());
+    REQUIRE(h.store.me != model::kNoUser);
+    REQUIRE(h.store.user(h.store.me).dnd);
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.store.user(h.store.me).dnd = false;
+    h.store.usersChanged(h.store.me);
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+
+TEST("reminders: a muted workspace does not deliver until unmuted, then delivers once") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    h.store.workspaceMuted = true;
+    const uint64_t before  = h.lastNotification();
+    REQUIRE(h.connect());
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.store.workspaceMuted = false;
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+#endif
 
 TEST("notifications: a click survives a restart (persisted, resolved by stable conv id)") {
     const std::string dir = base::test::makeTempDir("msga_notify_");
@@ -10587,11 +10921,15 @@ TEST("notifications: once until read keeps a thread claim after channel read") {
 
 TEST("notifications: once-until-read claims are bounded") {
     TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
     w.settings.notifyOnceUntilRead = true;
-    w.settings.notifications       = true;
+    w.settings.notifications       = false; // attention is the real delivery path
     w.settings.notifyPopups        = false;
     w.settings.notifySound         = false;
-    w.settings.requestAttention    = false;
+    w.settings.requestAttention    = true;
     const ConvRef dm = w.b.findConversation("D0MIRA");
     w.post(w.b, "D0MIRA", "first"); // root=0 claim for this DM
     const UserRef mira = w.b.findUser("U0MIRA");
@@ -10607,12 +10945,6 @@ TEST("notifications: once-until-read claims are bounded") {
     }
     // The oldest claim (the DM's root=0 one) must have been dropped: a fresh
     // unread message alerts and bounces again.
-    w.settings.notifications    = false;
-    w.settings.requestAttention = true;
-    plat::Event e;
-    e.type   = plat::EventType::FocusOut;
-    e.window = &w.win->native();
-    w.win->handle(e);
     w.post(w.b, "D0MIRA", "after the cap");
     pump();
     bool asked = false;

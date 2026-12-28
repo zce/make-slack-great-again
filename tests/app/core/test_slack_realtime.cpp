@@ -2977,4 +2977,53 @@ TEST("slack realtime: a slow periodic sections list does not stack") {
     REQUIRE(pumpUntil([&] { return count("users.channelSections.list") > held; }, 2000));
 }
 
+TEST("slack realtime: hidden Socket Mode workspace still polls self DND") {
+    if (!haveServer())
+        return;
+    Env e(
+        false, true, {},
+        R"({"dnd.teamInfo": {"ok": true, "users": {"UME": {"dnd_enabled": true}}}})", "100"
+    );
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    REQUIRE(e.be->hasRealtimePush());
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 3000));
+    // Another client resumed while this window is hidden: a hidden push
+    // workspace must still poll my DND on its own.
+    e.store.user(me).dnd = false;
+    e.store.usersChanged(me);
+    e.be->setWindowVisible(false);
+    const int before = Log().count("dnd.teamInfo");
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 4000));
+    REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 1000));
+}
+
+TEST("slack realtime: an old DND poll does not overwrite a realtime dnd_updated") {
+    if (!haveServer())
+        return;
+    Env e(
+        false, true, {},
+        R"({"dnd.teamInfo": {"ok": true, "users": {"UME": {"dnd_enabled": false}}}})", "10"
+    );
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    pumpFor(50);
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    const int before = Log().count("dnd.teamInfo");
+    script("dnd.teamInfo", R"([
+        {"__delay":0.25,"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    REQUIRE(push(envelope(
+        "dnd-new",
+        R"({"type":"dnd_updated","user":"UME","dnd_status":{"dnd_enabled":true}})"
+    )));
+    REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 1000));
+    pumpFor(400);
+    CHECK(e.store.user(me).dnd);
+}
+
 #endif

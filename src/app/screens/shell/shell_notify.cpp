@@ -144,6 +144,7 @@ void Shell::loadNotified() {
         n.postedAt                             = e["postedAt"].integer();
         n.onRead                               = e["onRead"].boolean();
         n.onChannel                            = e["onChannel"].boolean();
+        n.sessionExpired                       = e["sessionExpired"].boolean();
         _notified[uint64_t(e["id"].integer())] = std::move(n);
     }
     pruneNotified();
@@ -165,9 +166,12 @@ void Shell::pruneNotified() {
             _notified.erase(*it);
     }
     // A pending click needs its route; pruning one invalidates it.
-    std::erase_if(_pendingNotifications, [this](const auto &e) {
-        return !_notified.count(e.first);
-    });
+    std::vector<uint64_t> orphaned;
+    for (const auto &[id, p] : _pendingNotifications)
+        if (!_notified.count(id))
+            orphaned.push_back(id);
+    for (const uint64_t id : orphaned)
+        dropPendingNotification(id);
 }
 
 void Shell::saveNotifiedSoon() {
@@ -218,6 +222,8 @@ std::string Shell::notifiedFileText() {
             w.key("onRead").value(true);
         if (n.onChannel)
             w.key("onChannel").value(true);
+        if (n.sessionExpired)
+            w.key("sessionExpired").value(true);
         w.endObject();
     }
     w.endArray();
@@ -420,21 +426,28 @@ void Shell::maybeNotify(
     // read. Claimed before the names resolve and before requestAttention, so
     // a suppressed repeat neither bounces the window nor notifies. Only when
     // this message has a delivery or attention path: a silent message must
-    // not consume the hold. Huddles own their notification path and keep
-    // their behavior.
-    if (!m.isHuddle() && (_settings.notifications || bounce)) {
+    // not consume the hold. A deferred claim stays provisional until its
+    // delivery path really runs; a paused re-entry rolls it back.
+    // Huddles own their notification path and keep their behavior.
+    const bool canPost = _settings.notifications &&
+                         ((_settings.notifyPopups &&
+                           _ctx.app.platform().notificationsAvailable()) ||
+                          _settings.notifySound);
+    const bool claimPath = !m.isHuddle() && (bounce || canPost);
+    std::string alertTag;
+    if (!m.isHuddle()) {
         if (!_settings.notifyOnceUntilRead) {
-            _alertedUnread.clear();
-        } else {
-            const std::string tag =
-                str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
-            const int64_t     now = base::nowSecs();
+            if (_settings.notifications || bounce)
+                _alertedUnread.clear();
+        } else if (claimPath) {
+            alertTag = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
+            const int64_t now = base::nowSecs();
             pruneAlertedUnread(now);
-            const auto        it       = _alertedUnread.find(tag);
-            const bool        hasEntry = it != _alertedUnread.end();
+            const auto it       = _alertedUnread.find(alertTag);
+            const bool hasEntry = it != _alertedUnread.end();
             // Same claim re-entering (e.g. a deferred re-notify): neither a
             // repeat to suppress nor a new claim to record.
-            const bool        sameMsg  = hasEntry && it->second.ts == m.ts;
+            const bool sameMsg  = hasEntry && it->second.ts == m.ts;
             if (!sameMsg && shouldSuppressRepeatAlert(
                                 hasEntry,
                                 hasEntry ? it->second.ts : 0,
@@ -445,15 +458,31 @@ void Shell::maybeNotify(
                             ))
                 return;
             if (!sameMsg) {
-                _alertedUnread[tag] = {m.ts, now, channelVisible};
+                _alertedUnread[alertTag] = {m.ts, now, channelVisible, false};
                 if (_alertedUnread.size() > kMaxAlertedUnread)
                     pruneAlertedUnread(now);
             }
         }
     }
+    const auto commitAlert = [&] {
+        if (alertTag.empty() || !_settings.notifyOnceUntilRead)
+            return;
+        const auto it = _alertedUnread.find(alertTag);
+        if (it != _alertedUnread.end() && it->second.ts == m.ts)
+            it->second.delivered = true;
+    };
+    const auto dropUndeliveredAlert = [&] {
+        if (alertTag.empty() || !_settings.notifyOnceUntilRead)
+            return;
+        const auto it = _alertedUnread.find(alertTag);
+        if (it != _alertedUnread.end() && it->second.ts == m.ts && !it->second.delivered)
+            _alertedUnread.erase(it);
+    };
 
-    if (bounce)
+    if (bounce) {
         _win.native().requestAttention();
+        commitAlert();
+    }
     // Huddles notify on their own.
     if (!_settings.notifications || m.isHuddle())
         return;
@@ -484,6 +513,13 @@ void Shell::maybeNotify(
         }
     }
 
+    // Settings may have changed while the names were resolving: still no
+    // real popup or sound means no delivery and no consumed claim.
+    if (!((_settings.notifyPopups && _ctx.app.platform().notificationsAvailable()) ||
+          _settings.notifySound)) {
+        dropUndeliveredAlert();
+        return;
+    }
     const std::string  sender = senderName(st, m);
     plat::Notification n;
     std::string        body = preview(st, m);
@@ -505,6 +541,7 @@ void Shell::maybeNotify(
     postNotification(
         std::move(n), std::move(pics), {key, c.id, root, m.ts, {}, 0, true, channelVisible}
     );
+    commitAlert();
 }
 
 void Shell::pruneAlertedUnread(int64_t now) {
@@ -618,11 +655,13 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
         return;
     plat::App &pa = _ctx.app.platform();
     for (const uint64_t id : gone) {
-        _pendingNotifications.erase(id);
+        dropPendingNotification(id);
         const auto it = _notified.find(id);
-        if (it != _notified.end() && !it->second.pending)
+        if (it == _notified.end())
+            continue;
+        if (!it->second.pending)
             pa.withdrawNotification(id);
-        _notified.erase(id);
+        _notified.erase(it);
     }
     saveNotifiedSoon();
 }
@@ -647,9 +686,22 @@ void Shell::notifyWhenUsersResolve(
             std::erase_if(pending, [st](model::UserRef u) {
                 return u >= st->userCount() || !st->user(u).placeholder;
             });
-            if (pending.empty() || tries + 1 >= kNotifyResolveTries)
+            if (pending.empty() || tries + 1 >= kNotifyResolveTries) {
                 maybeNotify(*st, key, conv, *m, false);
-            else
+                // The alert may have stopped at a gate (DND, mute, window
+                // focus, notifications off): a provisional claim must not
+                // silence a later message in the same spot.
+                if (!_alertedUnread.empty()) {
+                    const Ts          root = m->isReply() ? m->threadTs : 0;
+                    const std::string tag  = str::concat(
+                        {key, "\x1F", st->conversation(conv).id, "\x1F", std::to_string(root)}
+                    );
+                    const auto it = _alertedUnread.find(tag);
+                    if (it != _alertedUnread.end() && it->second.ts == m->ts &&
+                        !it->second.delivered)
+                        _alertedUnread.erase(it);
+                }
+            } else
                 notifyWhenUsersResolve(st, key, conv, std::move(m), std::move(pending), tries + 1);
         }
     );
@@ -706,14 +758,17 @@ void Shell::huddleChanged(model::Store &st, const std::string &key, ConvRef conv
     postNotification(std::move(n), {std::move(pic)}, {key, c.id, 0, 0, std::move(join)});
 }
 
-// Only the master switch gates it; the click opens
-// the message itself (its thread for a reply) and flashes it.
-void Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef conv, Ts ts) {
-    if (!_settings.notifications || notificationsPaused(st) || conv >= st.conversationCount())
-        return;
+// Only the master switch, DND and workspace mute gate it; the click opens
+// the message itself (its thread for a reply) and flashes it. False leaves
+// the reminder due in the backend until delivery is possible.
+bool Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef conv, Ts ts) {
+    if (!_settings.notifications || notificationsPaused(st) || st.workspaceMuted)
+        return false;
+    if (conv >= st.conversationCount())
+        return true;
     const model::Store::SavedItem *it = st.findSaved(conv, ts);
     if (!it)
-        return;
+        return true;
     const model::Conversation &c = st.conversation(conv);
     std::string                where;
     if (c.kind == model::ConvKind::Dm) {
@@ -756,6 +811,7 @@ void Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef 
         pics.push_back(st.user(c.dmUser).avatar);
     pics.push_back(workspaceIconFor(st));
     postNotification(std::move(n), std::move(pics), {key, c.id, it->thread, ts, {}});
+    return true;
 }
 
 } // namespace shell

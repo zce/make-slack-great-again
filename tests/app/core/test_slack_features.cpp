@@ -29,6 +29,7 @@ using fakeslack::count;
 using fakeslack::ctl;
 using fakeslack::Log;
 using fakeslack::pumpFor;
+using fakeslack::script;
 using fakeslack::pumpUntil;
 using fakeslack::set;
 using model::ConvRef;
@@ -68,8 +69,11 @@ struct Env {
     std::vector<std::string>             errors;
     std::vector<std::pair<ConvRef, Ts>>  due;
 
-    explicit Env(const std::string &extra = {}, bool session = true, bool reset = true) {
-        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
+    explicit Env(
+        const std::string &extra = {}, bool session = true, bool reset = true,
+        const char *speed = "100"
+    ) {
+        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", speed);
         if (reset) {
             ctl("POST", "/_ctl/reset");
             set(kWorkspace);
@@ -82,7 +86,10 @@ struct Env {
         cr.teamId         = "T1";
         be                = std::make_unique<slack::SlackBackend>(store, app(), client, cr);
         be->onError       = [this](const std::string &m) { errors.push_back(m); };
-        be->onReminderDue = [this](ConvRef c, Ts ts) { due.emplace_back(c, ts); };
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            due.emplace_back(c, ts);
+            return true;
+        };
     }
     ~Env() {
         be.reset();
@@ -434,6 +441,64 @@ TEST("slack features: the account's Slack theme from users.prefs.get") {
     // OAuth tokens can't read it.
     Env o({}, false);
     CHECK(!o.be->capabilities().sidebarTheme);
+}
+
+TEST("slack features: a slow DND poll is single-flight and resets afterwards") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    pumpFor(50);
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    const int before = Log().count("dnd.teamInfo");
+    script("dnd.teamInfo", R"([
+        {"__delay":0.3,"ok":true,"users":{"UME":{"dnd_enabled":true}}},
+        {"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    CHECK(e.be->dndInFlightForTest());
+    pumpFor(50);
+    e.be->pollDndForTest();
+    pumpFor(50);
+    CHECK(Log().count("dnd.teamInfo") == before + 1);
+    REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 2000));
+    CHECK(!e.be->dndInFlightForTest());
+    // The in-flight slot is free again after the answer.
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before + 1; }, 2000));
+    REQUIRE(pumpUntil([&] { return !e.store.user(me).dnd; }, 2000));
+}
+
+TEST("slack features: an old dnd.teamInfo answer does not overwrite a local /dnd change") {
+    if (!haveServer())
+        return;
+    Env e(
+        R"({"dnd.teamInfo": {"ok": true, "users": {"UME": {"dnd_enabled": false}}},
+            "dnd.setSnooze": {"ok": true}})",
+        true, true, "10"
+    );
+    REQUIRE(e.connect());
+    pumpFor(50);
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    const int before = Log().count("dnd.teamInfo");
+    script("dnd.teamInfo", R"([
+        {"__delay":0.25,"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    bool        done = false, ok = false;
+    std::string err;
+    e.be->setDndSnooze(30, [&](bool o, const std::string &er) {
+        done = true;
+        ok   = o;
+        err  = er;
+    });
+    REQUIRE(pumpUntil([&] { return done; }, 1000));
+    CHECK(ok);
+    CHECK(e.store.user(me).dnd);
+    pumpFor(400);
+    CHECK(e.store.user(me).dnd);
 }
 
 TEST("slack features: a due reminder goes off once, with its preview; a week late is quiet") {

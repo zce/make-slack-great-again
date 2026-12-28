@@ -591,7 +591,8 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
         backend->onError       = onError;
         backend->onReminderDue = [this, serial](model::ConvRef conv, model::Ts ts) {
             if (Running *x = bySerial(serial))
-                _shell.notifyReminderDue(x->key, x->store, conv, ts);
+                return _shell.notifyReminderDue(x->key, x->store, conv, ts);
+            return true; // the workspace went away; nothing left to retry
         };
         // Every OAuth workspace on these app keys shares the one socket.
         if (!backend->credentials().sessionAuth())
@@ -860,9 +861,11 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     if (!r)
         return;
     LOG_WARN("accounts", "%s: signed out (%s)", r->key.c_str(), error.c_str());
-    _shell.notifySessionExpired(r->store.workspaceName);
+    const std::string workspaceName = r->store.workspaceName;
+    const std::string key           = r->key;
     if (!r->slack) {
         drop(r, true);
+        _shell.notifySessionExpired(workspaceName, key);
         resolveSignin();
         return;
     }
@@ -889,6 +892,7 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     imageAuth();
     if (open)
         activate(r->key);
+    _shell.notifySessionExpired(workspaceName, key);
     resolveSignin();
 }
 

@@ -29,6 +29,7 @@ namespace {
 using fakeslack::app;
 using fakeslack::count;
 using fakeslack::ctl;
+using fakeslack::pumpFor;
 using fakeslack::pumpUntil;
 using fakeslack::script;
 using fakeslack::set;
@@ -75,6 +76,8 @@ struct Env {
     std::unique_ptr<slack::SlackBackend> be;
     std::vector<std::pair<ConvRef, Ts>>  due;
     bool                                 warm = false;
+    bool                                 reminderPaused = false;
+    int                                  reminderAttempts = 0;
 
     explicit Env(bool reset = true) {
         base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
@@ -87,7 +90,13 @@ struct Env {
         cr.cookie = "xoxd-test";
         cr.teamId = "T1";
         be                = std::make_unique<slack::SlackBackend>(store, app(), client, cr);
-        be->onReminderDue = [this](ConvRef c, Ts ts) { due.emplace_back(c, ts); };
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            ++reminderAttempts;
+            if (reminderPaused)
+                return false;
+            due.emplace_back(c, ts);
+            return true;
+        };
         warm              = be->openCache(cacheDir());
     }
     ~Env() {
@@ -1546,6 +1555,70 @@ TEST("slack cache: a rejected save rolls back and persists no ghost") {
         REQUIRE(c != kNoConv);
         CHECK(again.store.findSaved(c, ts) == nullptr);
         CHECK(again.store.reminderAt(c, ts) == 0);
+    }
+    wipe();
+}
+
+TEST("slack cache: a paused reminder stays unfired across a restart and fires once after resume") {
+    if (!haveServer())
+        return;
+    wipe();
+    const int64_t now = base::nowSecs();
+    const std::string answers = str::concat(
+        {R"({"saved.list": {"ok": true, "saved_items": [
+            {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100", "date_due": )",
+         str::number(now - 1),
+         R"(, "date_created": 1}]},
+          "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+            {"type": "message", "ts": "1800000000.000100", "user": "UMIRA",
+             "text": "paused report"}]}})"}
+    );
+    const Ts ts = model::parseTs("1800000000.000100");
+    {
+        Env e;
+        set(answers);
+        e.reminderPaused = true;
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.reminderAttempts > 0; }, 3000));
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) != nullptr; }, 3000));
+        pumpFor(100);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(!it->fired);
+        CHECK(it->due == now - 1);
+        CHECK(e.due.empty());
+    }
+    {
+        Env e;
+        e.reminderPaused = true;
+        REQUIRE(e.warm);
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(!it->fired);
+        set(answers);
+        e.reminderPaused = false;
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return e.due.size() == 1; }, 3000));
+        CHECK(e.due[0].first == c);
+        CHECK(e.due[0].second == ts);
+        it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
+        pumpFor(150);
+        CHECK(e.due.size() == 1);
+    }
+    {
+        Env e(false);
+        REQUIRE(e.warm);
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
     }
     wipe();
 }

@@ -777,3 +777,131 @@ TEST("expired workspace: forwarding with only read-only workspaces says so") {
     CHECK(sh.errorBanner()->visible());
     CHECK_STR(sh.errorBanner()->text(), "You can't forward messages in a read-only workspace.");
 }
+
+TEST("expired workspace: a hidden session-expired notification routes to the workspace and reconnect state") {
+    REQUIRE(!fakeslack::server().empty());
+    REQUIRE(fakeslack::ctl("POST", "/_ctl/reset").ok());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({
+            "users.list":{"ok":true,"members":[{"id":"UME","name":"me"}],
+                          "response_metadata":{"next_cursor":""}},
+            "users.getPresence":{"ok":true,"presence":"active"},
+            "stars.list":{"ok":true,"items":[]},
+            "emoji.list":{"ok":true,"emoji":{}},
+            "usergroups.list":{"ok":true,"usergroups":[]},
+            "conversations.history":{"ok":true,"has_more":false,"messages":[]}
+        })")
+            .ok()
+    );
+    fakeslack::script(
+        "auth.test",
+        R"([
+            {"ok":true,"team_id":"TSEB","team":"Active B","user_id":"UME","url":"https://active-b.slack.com/"},
+            {"ok":true,"team_id":"TSEA","team":"Expired A","user_id":"UME","url":"https://expired-a.slack.com/"}
+        ])"
+    );
+    fakeslack::script(
+        "users.conversations",
+        R"([
+            {"ok":true,"channels":[{"id":"CB1","name":"bchan","is_channel":true,"is_member":true}],
+             "response_metadata":{"next_cursor":""}},
+            {"ok":true,"channels":[{"id":"CA1","name":"achan","is_channel":true,"is_member":true}],
+             "response_metadata":{"next_cursor":""}}
+        ])"
+    );
+    std::string err;
+    auto        app = ui::App::create(&err);
+    REQUIRE(app);
+    plat::TestHooks *hooks = app->platform().testHooks();
+    REQUIRE(hooks);
+    model::Store        blank;
+    model::NullBackend  none(blank);
+    screens::ImageCache images(app->platform());
+    screens::Context    ctx{*app, blank, none, images, {}, {}, {}, {}, {}};
+    shell::Settings     settings;
+    const std::string   dir = base::test::makeTempDir("msga_session_expired_route_");
+    REQUIRE(!dir.empty());
+    const std::string notifyPath = file::join(dir, "notifications.json");
+    ui::Window        win(plat::WindowDesc{});
+    shell::Shell      sh(ctx, win, settings, {}, notifyPath);
+    net::Client       client(app->platform());
+    shell::Accounts   accounts(ctx, sh, win, settings, {}, none, client, {});
+    sh.onSwitchWorkspace = [&accounts](const std::string &key) { accounts.switchTo(key); };
+    const auto        saveWorkspace = [&](const char *team, const char *name) {
+        slack::Credentials c;
+        c.teamId    = std::string(team) + std::to_string(base::monotonicMs());
+        c.teamName  = name;
+        c.token     = "xoxc-fixture";
+        c.cookie    = "xoxd-fixture";
+        const auto rec = slack::toRecord(c);
+        accounts.store().save(rec);
+        return rec.key();
+    };
+    const std::string keyB = saveWorkspace("TSEB", "Active B");
+    const std::string keyA = saveWorkspace("TSEA", "Expired A");
+    accounts.store().setActive(keyB);
+    accounts.start();
+    const auto waitFor = [&](auto condition, int ms = 5000) {
+        const double end = app->nowMs() + ms;
+        while (!condition() && app->nowMs() < end)
+            app->pump(2);
+        return condition();
+    };
+    const auto storeOf = [&](const std::string &key) -> model::Store * {
+        for (const auto &w : sh.liveWorkspaces())
+            if (w.key == key)
+                return w.store;
+        return nullptr;
+    };
+    const auto backendOf = [&](const std::string &key) -> model::Backend * {
+        for (const auto &w : sh.liveWorkspaces())
+            if (w.key == key)
+                return w.backend;
+        return nullptr;
+    };
+    REQUIRE(waitFor(
+        [&] {
+            model::Store *b = storeOf(keyB), *a = storeOf(keyA);
+            return b && a && b->findConversation("CB1") != model::kNoConv &&
+                   a->findConversation("CA1") != model::kNoConv && &ctx.store() == b;
+        },
+        7000
+    ));
+    model::Store   *storeA = storeOf(keyA);
+    model::Backend *beA    = backendOf(keyA);
+    REQUIRE(storeA != nullptr && beA != nullptr);
+    REQUIRE(sh.hideToTray());
+    REQUIRE(!sh.windowVisible());
+    REQUIRE(
+        fakeslack::ctl("POST", "/_ctl/set", R"({"users.setPresence":{"ok":false,"error":"invalid_auth"}})")
+            .ok()
+    );
+    const uint64_t before = hooks->maxNotificationId();
+    beA->setPresence(false, nullptr);
+    REQUIRE(waitFor([&] { return hooks->maxNotificationId() > before; }, 5000));
+    const uint64_t                     id = hooks->maxNotificationId();
+    plat::TestHooks::NotificationProbe probe;
+    REQUIRE(hooks->notificationProbe(id, &probe));
+    CHECK_STR(probe.title, "Session expired");
+    CHECK(probe.body.find("Expired A") != std::string::npos);
+    sh.saveState(true);
+    std::string savedRoute;
+    REQUIRE(file::readAll(notifyPath, &savedRoute));
+    CHECK(savedRoute.find("\"sessionExpired\":true") != std::string::npos);
+    plat::Event closed;
+    closed.type = plat::EventType::NotificationClosed;
+    closed.id   = id;
+    sh.handleAppEvent(closed);
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    sh.handleAppEvent(click);
+    REQUIRE(waitFor(
+        [&] { return sh.workspaceNeedsSignIn() && &ctx.store() == storeA; }, 5000
+    ));
+    CHECK(sh.windowVisible());
+    sh.saveState(true);
+    std::string saved;
+    REQUIRE(file::readAll(notifyPath, &saved));
+    CHECK(saved.find("\"id\":" + std::to_string(id)) == std::string::npos);
+}
