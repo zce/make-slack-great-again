@@ -8539,6 +8539,36 @@ TEST("workspaces: a labeled Slack permalink opens the original thread in its wor
     CHECK_STR(opened.back(), neutral);
 }
 
+TEST("workspaces: a labelled permalink to a channel we did not join falls back to the browser") {
+    TwoWorkspaces w;
+    w.a.workspaceUrl = "https://lumen.slack.com/";
+    Conversation outside;
+    outside.id     = "C0OUTSIDE";
+    outside.name   = "outside";
+    outside.kind   = ConvKind::Channel;
+    outside.member = false;
+    const ConvRef c = w.a.addConversation(std::move(outside));
+    const Ts      root = 1786008939071009;
+    Message       m;
+    m.ts   = root;
+    m.user = w.a.me;
+    m.text = "not loaded";
+    w.a.addMessage(c, std::move(m));
+    const std::string original = w.a.permalink(c, root);
+    std::vector<std::string> opened;
+    w.ctx.openUrl = [&](const std::string &url) { opened.push_back(url); };
+    std::vector<screens::LinkTarget> targets;
+    screens::richText(
+        w.ctx, "<" + original + "|View original message>", {}, nullptr, &targets
+    );
+    REQUIRE(targets.size() == 1);
+    screens::activateTarget(w.ctx, targets.front(), w.win.get(), {}, {});
+    REQUIRE(opened.size() == 1);
+    CHECK_STR(opened.front(), original);
+    CHECK(w.sh->current() != c);
+    CHECK_FALSE(w.a.conversation(c).member);
+}
+
 TEST("workspaces: Slack message permalinks open in channels and DMs") {
     TwoWorkspaces w;
     w.a.workspaceUrl = "https://lumen.slack.com/";
