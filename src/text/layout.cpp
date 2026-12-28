@@ -1370,22 +1370,6 @@ void AttributedText::append(std::string_view utf8, const Style &s) {
         spans.push_back({start, uint32_t(text.size()), s});
 }
 
-std::vector<std::string> uiFontFamilies() {
-    return fonts::uiFamilies();
-}
-
-std::string defaultUiFamily() {
-    return fonts::defaultUiFamily();
-}
-
-bool setUiFontFamily(std::string_view family) {
-    return fonts::setUiFamily(family);
-}
-
-bool setMonoFontFamily(std::string_view family) {
-    return fonts::setMonoFamily(family);
-}
-
 bool init(std::string *error) {
     return fonts::init(error);
 }

@@ -515,7 +515,7 @@ void SettingsDialog::buildAppearance() {
         // One editable value, no separate search/select step. The index keeps
         // each family as the font spells it; compare without case and never
         // rewrite the name the user typed.
-        const auto               families = text::uiFontFamilies();
+        const auto               families = text::uiFamilies();
         std::vector<std::string> keys;
         keys.reserve(families.size());
         for (const std::string &f : families)

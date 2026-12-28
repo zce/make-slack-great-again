@@ -971,7 +971,7 @@ TEST("settings: Appearance changes apply and are saved at once") {
     CHECK(fontInput->text().empty());
     // The family list keeps each name as the font spells it; availability
     // ignores case, and only an actually missing family warns.
-    const auto families = text::uiFontFamilies();
+    const auto families = text::uiFamilies();
     if (!families.empty()) {
         std::string cased = families.front();
         for (char &c : cased)

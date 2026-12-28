@@ -183,7 +183,7 @@ std::string lower(std::string s) {
 // The default UI family: any case in, the installed family out; empty or
 // unavailable means the default; the selection reports whether it changed.
 void uiFamily() {
-    const std::vector<std::string> fams = text::uiFontFamilies();
+    const std::vector<std::string> fams = text::uiFamilies();
     const std::string              def  = text::defaultUiFamily();
     const std::string              mono = fonts::familyName(fonts::primary(Style{.mono = true}));
     std::printf("  %zu ui families, default %s\n", fams.size(), def.c_str());
@@ -201,15 +201,15 @@ void uiFamily() {
     if (other.empty()) {
         std::printf("  (one family installed; switching skipped)\n");
     } else {
-        CHECK(text::setUiFontFamily(lower(other))); // any case
+        CHECK(text::setUiFamily(lower(other))); // any case
         CHECK(fonts::familyName(fonts::primary(Style{})) == lower(other));
         CHECK(fonts::familyName(fonts::primary(Style{.weight = Weight::Bold})) == lower(other));
         CHECK(fonts::familyName(fonts::primary(Style{.mono = true})) == mono);
-        CHECK(!text::setUiFontFamily(other)); // already set: nothing changed
-        CHECK(text::setUiFontFamily({}));     // back to the default
+        CHECK(!text::setUiFamily(other)); // already set: nothing changed
+        CHECK(text::setUiFamily({}));     // back to the default
     }
     CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
-    CHECK(!text::setUiFontFamily("No Such Font 259")); // already the default
+    CHECK(!text::setUiFamily("No Such Font 259")); // already the default
     CHECK(fonts::familyName(fonts::primary(Style{})) == lower(def));
 }
 
@@ -245,7 +245,7 @@ void cjkFallback() {
 }
 
 void uiFontFamily() {
-    const auto names = uiFontFamilies();
+    const auto names = uiFamilies();
     CHECK(!names.empty());
     CHECK(std::is_sorted(
         names.begin(), names.end(), [](const std::string &a, const std::string &b) {
@@ -273,21 +273,21 @@ void uiFontFamily() {
         for (char &c : cased)
             if (c >= 'a' && c <= 'z')
                 c = char(c - 'a' + 'A');
-        CHECK(setUiFontFamily(cased)); // UI keeps e.g. "Maple Mono NF CN"
+        CHECK(setUiFamily(cased)); // UI keeps e.g. "Maple Mono NF CN"
         CHECK(fonts::familyName(fonts::primary(Style{})) == lower(chosen));
-        CHECK(!setUiFontFamily("  " + cased + "  ")); // already selected
+        CHECK(!setUiFamily("  " + cased + "  ")); // already selected
         CHECK(fonts::familyName(fonts::primary(Style{})) == lower(chosen));
         CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
         CHECK(fonts::emoji() == originalEmoji);
-        CHECK(setUiFontFamily({})); // back to the default
+        CHECK(setUiFamily({})); // back to the default
         CHECK(fonts::familyName(fonts::primary(Style{})) == original);
     }
-    CHECK(!setUiFontFamily("__missing_msga_ui_font__"));
+    CHECK(!setUiFamily("__missing_msga_ui_font__"));
     CHECK(fonts::familyName(fonts::primary(Style{})) == original);
 }
 
 void monoFontFamily() {
-    const auto names = uiFontFamilies();
+    const auto names = uiFamilies();
     CHECK(!names.empty());
     const std::string originalUi = fonts::familyName(fonts::primary(Style{}));
     Style mono;
@@ -306,15 +306,15 @@ void monoFontFamily() {
         for (char &c : cased)
             if (c >= 'a' && c <= 'z')
                 c = char(c - 'a' + 'A');
-        CHECK(setMonoFontFamily(cased));
+        CHECK(setMonoFamily(cased));
         CHECK(fonts::familyName(fonts::primary(mono)) == lower(chosen));
         CHECK(fonts::familyName(fonts::primary(Style{})) == originalUi);
-        CHECK(!setMonoFontFamily("  " + cased + "  ")); // already selected
+        CHECK(!setMonoFamily("  " + cased + "  ")); // already selected
         CHECK(fonts::familyName(fonts::primary(mono)) == lower(chosen));
-        CHECK(setMonoFontFamily({})); // back to the default
+        CHECK(setMonoFamily({})); // back to the default
         CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
     }
-    CHECK(!setMonoFontFamily("__missing_msga_mono_font__"));
+    CHECK(!setMonoFamily("__missing_msga_mono_font__"));
     CHECK(fonts::familyName(fonts::primary(mono)) == originalMono);
 }
 

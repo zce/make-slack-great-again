@@ -520,29 +520,6 @@ void shutdown() {
     g = nullptr;
 }
 
-std::vector<std::string> uiFamilies() {
-    std::vector<std::string> names;
-    if (!g)
-        return names;
-    names.reserve(g->fams.size());
-    for (const Family &f : g->fams)
-        if (!(g->ix.faces[f.faces[0]].flags & kColor))
-            names.emplace_back(g->ix.str(f.name));
-    return names;
-}
-
-std::string defaultUiFamily() {
-    return g ? g->ix.str(g->fams[size_t(g->defaultUi)].name) : std::string();
-}
-
-bool setUiFamily(std::string_view family) {
-    return g && selectFamily(family, g->defaultUi, g->ui);
-}
-
-bool setMonoFamily(std::string_view family) {
-    return g && selectFamily(family, g->defaultMono, g->mono);
-}
-
 FontKey primary(const Style &s) {
     return sized(
         resolveIn(uint32_t(s.mono ? g->mono : g->ui), uint16_t(s.weight), s.italic), s.size
@@ -766,3 +743,35 @@ size_t faceCount() {
 }
 
 } // namespace text::fonts
+
+namespace text {
+
+using namespace fonts;
+
+// Installed non-colour families, as the fonts spell them, in stable
+// case-insensitive alphabetical order. MSGA keeps monospace and CJK faces
+// selectable for both its UI and code font settings.
+std::vector<std::string> uiFamilies() {
+    std::vector<std::string> names;
+    if (!g)
+        return names;
+    names.reserve(g->fams.size());
+    for (const Family &f : g->fams)
+        if (!(g->ix.faces[f.faces[0]].flags & kColor))
+            names.emplace_back(g->ix.str(f.name));
+    return names;
+}
+
+std::string defaultUiFamily() {
+    return g ? g->ix.str(g->fams[size_t(g->defaultUi)].name) : std::string();
+}
+
+bool setUiFamily(std::string_view family) {
+    return g && selectFamily(family, g->defaultUi, g->ui);
+}
+
+bool setMonoFamily(std::string_view family) {
+    return g && selectFamily(family, g->defaultMono, g->mono);
+}
+
+} // namespace text
