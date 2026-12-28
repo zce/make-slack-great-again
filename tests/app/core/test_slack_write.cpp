@@ -1193,10 +1193,13 @@ TEST("slack write: an upload's job fills its progress and says which files weren
     CHECK(shared.find("b.txt") == std::string::npos);
     REQUIRE(!jobLines.empty());
     CHECK(jobLines.front().find("Uploading 2 files") == 0);
-    bool sawBytes = false;
-    for (const std::string &line : jobLines)
-        sawBytes = sawBytes || line.find(" of ") != std::string::npos;
+    bool sawBytes = false, sawSeparator = false;
+    for (const std::string &line : jobLines) {
+        sawBytes     = sawBytes || line.find(" of ") != std::string::npos;
+        sawSeparator = sawSeparator || line.find("\xC2\xB7") != std::string::npos;
+    }
     CHECK(sawBytes);
+    CHECK(sawSeparator);
     CHECK(model::jobs().count() == 0);
     REQUIRE(errors.size() == 1);
     CHECK_STR(errors[0], "Some files weren't sent: b.txt: the file is too large");

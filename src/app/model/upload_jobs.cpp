@@ -72,7 +72,7 @@ void UploadJobs::progress(Id id, int64_t sent, int64_t total) {
         str::byteSize(total, str::ByteSize::Exact)
     );
     jobs().update(
-        u->footer, str::concat({i18n::arg(i18n::tr("Uploading %1"), u->name), " Â· ", ratio})
+        u->footer, str::concat({i18n::arg(i18n::tr("Uploading %1"), u->name), " \xC2\xB7 ", ratio})
     );
 }
 
