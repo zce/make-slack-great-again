@@ -269,6 +269,9 @@ void fromJson(const json::Value r, Settings &s) {
     for (const auto &k : kStrings)
         if (r.has(k.key))
             s.*k.field = std::string(r[k.key].str());
+    // Upstream's App font key: adopt it when MSGA's own key is absent.
+    if (!r.has("fontFamily") && r.has("uiFont"))
+        s.fontFamily = std::string(r["uiFont"].str());
     for (const auto &k : kStringLists)
         for (const json::Value e : r[k.key])
             if (!e.str().empty())
