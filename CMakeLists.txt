@@ -172,10 +172,9 @@ endif()
 # the window's, the notifications' and the launcher's (identity.cpp);
 # Flathub updates it and its launcher comes with it, so neither is msga's to
 # do (below); it builds without the Slack app keys of credentials.cmake (users
-# paste their own); and its data starts afresh in its own ~/.var/app folder,
-# with nothing of an earlier version's to import (MSGA_LEGACY_IMPORT,
-# app/CMakeLists.txt). `cmake --install` lays out /app. The external commands
-# (a browser) run on the host: base/host.h.
+# paste their own); and its data is in its own ~/.var/app folder.
+# `cmake --install` lays out /app. The external commands (a browser) run on the
+# host: base/host.h.
 option(MSGA_FLATPAK "Build for the Flatpak package (com.nisdos.msga)" OFF)
 if(MSGA_FLATPAK)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MSGA_PLATFORM STREQUAL "port")
