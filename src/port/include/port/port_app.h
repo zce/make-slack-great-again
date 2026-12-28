@@ -375,8 +375,7 @@ void port_timer_cancel(port_app *a, uint64_t id);
 /* Directory watching (PORT_CAP2_FILE_WATCH): fn(user) on the loop thread
  * soon after an entry of the directory `path` is added, removed, renamed or
  * written to (not its subdirectories); several changes may merge into one
- * call. The core follows Claude Code's transcripts this way; without it the
- * core looks on a timer. 0 = not watched. */
+ * call. 0 = not watched. */
 uint64_t port_watch_dir(port_app *a, const char *path, void (*fn)(void *user), void *user);
 void     port_unwatch_dir(port_app *a, uint64_t id);
 

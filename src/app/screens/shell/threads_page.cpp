@@ -25,6 +25,10 @@ namespace shell {
 
 namespace {
 
+// The card shows the newest few replies (the feed's shape); older ones are
+// reached through "Show N more replies" in the thread panel.
+constexpr size_t kMaxCardReplies = 3;
+
 #ifndef MSGA_HAVE_MESSAGES
 // One message inside a card (a build without the message list): avatar, name and time
 // over the rich body, a one-line summary of attached files. A click outside
@@ -117,6 +121,11 @@ constexpr float kGutter = 0;
 
 ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     : _page(page), _item(std::move(item)) {
+    if (_item.latestReplies.size() > kMaxCardReplies)
+        _item.latestReplies.erase(
+            _item.latestReplies.begin(),
+            _item.latestReplies.end() - static_cast<ptrdiff_t>(kMaxCardReplies)
+        );
     screens::Context &ctx = page._ctx;
     // Like the official client: the channel header (name over the
     // participants) sits on the page's grey, outside the white card; only
@@ -144,7 +153,8 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     pill->style().padding(8, 1).noShrink();
     pill->setVisible(unread());
     _newPill = pill;
-    head->add<Label>(participants(), Font::Small, C::TextMuted)->setMaxLines(1);
+    _participants = head->add<Label>(participants(), Font::Small, C::TextMuted);
+    _participants->setMaxLines(1);
 
     _body = cardBody(this);
 #ifdef MSGA_HAVE_MESSAGES
@@ -168,18 +178,10 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     };
 #endif
     // "Show N more replies": the rest lives in the thread panel.
-    const int hidden = int(_item.root.replyCount) - int(_item.latestReplies.size());
-    if (hidden > 0) {
-        auto *more = _body->add<TextLink>(
-            hidden == 1 ? std::string(tr("Show 1 more reply"))
-                        : arg(tr("Show %1 more replies"), str::number(int64_t(hidden))),
-            Font::Control,
-            C::Link,
-            true
-        );
-        more->onClick = [this] { openThread(); };
-        more->style().margins(kGutter, 0, kGutter, 0);
-    }
+    _more = _body->add<TextLink>(std::string(), Font::Control, C::Link, true);
+    _more->onClick = [this] { openThread(); };
+    _more->style().margins(kGutter, 0, kGutter, 0);
+    _more->setVisible(false);
 #ifdef MSGA_HAVE_MESSAGES
     auto *replies    = _body->add<screens::MessageList>(ctx);
     replies->onReply      = [this](model::ConvRef, Ts) { showComposer(); };
@@ -190,12 +192,11 @@ ThreadsPage::Card::Card(ThreadsPage &page, FollowedThread item)
     _replies->style().spacing(4);
 #endif
     rebuildReplies();
-    _latest = _item.root.latestReply;
-    for (const model::Message &m : _item.latestReplies)
-        _latest = std::max(_latest, m.ts);
+    recomputeLatest();
+    refreshMore();
+    refreshUnread();
     _replyBtn =
         _body->add<Button>(tr("Reply in thread…"), Button::Kind::Secondary, Button::Form::Small);
-    _replyBtn->setFocusable(false);
     _replyBtn->style().alignSelf(Align::Start).margins(kGutter, 4, 0, 0);
     _replyBtn->onClick = [this] { showComposer(); };
 }
@@ -206,6 +207,63 @@ bool ThreadsPage::Card::unread() const {
 
 std::string ThreadsPage::Card::participants() const {
     return threadParticipants(_page._ctx.store, _item.root);
+}
+
+void ThreadsPage::Card::refreshUnread() {
+    _newPill->setVisible(unread());
+}
+
+void ThreadsPage::Card::refreshParticipants() {
+    if (_participants)
+        _participants->setText(participants());
+}
+
+void ThreadsPage::Card::refreshMore() {
+    const int hidden = std::max(0, int(_item.root.replyCount) - int(_item.latestReplies.size()));
+    if (hidden <= 0) {
+        _more->setVisible(false);
+        return;
+    }
+    _more->setText(
+        hidden == 1 ? std::string(tr("Show 1 more reply"))
+                    : arg(tr("Show %1 more replies"), str::number(int64_t(hidden)))
+    );
+    _more->setVisible(true);
+}
+
+bool ThreadsPage::Card::syncRootFromStore() {
+    const model::Message *root =
+        _page._ctx.store().findMessage(_item.conv, _item.root.ts);
+    if (!root)
+        return false;
+    _item.root.replyCount  = root->replyCount;
+    _item.root.latestReply = root->latestReply;
+    _item.root.replyUsers  = root->replyUsers;
+    return true;
+}
+
+void ThreadsPage::Card::syncRepliesFromStore() {
+    const auto timeline = _page._ctx.store().threadTimeline(_item.conv, _item.root.ts);
+    if (timeline.empty())
+        return;
+    const size_t start =
+        timeline.size() > kMaxCardReplies ? timeline.size() - kMaxCardReplies : 0;
+    std::vector<model::Message> next;
+    next.reserve(timeline.size() - start);
+    for (size_t i = start; i < timeline.size(); ++i) {
+        const model::Message *m = timeline[i];
+        if (!m || m->ts == _item.root.ts)
+            continue;
+        next.push_back(m->clone());
+    }
+    _item.latestReplies = std::move(next);
+}
+
+void ThreadsPage::Card::recomputeLatest() {
+    Ts latest = _item.root.latestReply;
+    for (const model::Message &m : _item.latestReplies)
+        latest = std::max(latest, m.ts);
+    _latest = latest;
 }
 
 void ThreadsPage::Card::rebuildReplies() {
@@ -233,11 +291,18 @@ void ThreadsPage::Card::rebuildReplies() {
 #endif
 }
 
-void ThreadsPage::Card::markRead() {
+void ThreadsPage::Card::markRead(bool syncBackend) {
     const Ts upTo = _latest ? _latest : _item.root.ts;
-    _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
-    _item.lastRead = upTo;
-    _newPill->setVisible(false);
+    if (syncBackend)
+        _page._ctx.backend().markThreadRead(_item.conv, _item.root.ts, upTo);
+    _item.lastRead = std::max(_item.lastRead, upTo);
+    refreshUnread();
+    _page.refreshMarkAll();
+}
+
+void ThreadsPage::Card::restoreRead(Ts lastRead) {
+    _item.lastRead = lastRead;
+    refreshUnread();
     _page.refreshMarkAll();
 }
 
@@ -274,60 +339,144 @@ void ThreadsPage::Card::onChange(const model::Change &ch) {
     using K                    = model::ChangeKind;
     const model::Store &store  = _page._ctx.store;
     auto               &shown  = _item.latestReplies;
+    const Ts            root   = _item.root.ts;
     const auto          findTs = [&](Ts ts) {
         return std::find_if(shown.begin(), shown.end(), [&](const model::Message &m) {
             return m.ts == ts;
         });
     };
-    bool changed = false;
-    if (ch.kind == K::Append || ch.kind == K::Insert) {
-        // Live replies: a realtime one, or our own pending send.
-        const auto list = store.threadTimeline(_item.conv, _item.root.ts);
-        if (list.empty())
+    auto insertReply = [&](const model::Message &m) {
+        if (!m.ts || m.ts == root || findTs(m.ts) != shown.end())
+            return false;
+        shown.insert(
+            std::upper_bound(
+                shown.begin(),
+                shown.end(),
+                m.ts,
+                [](Ts ts, const model::Message &x) { return ts < x.ts; }
+            ),
+            m.clone()
+        );
+        return true;
+    };
+    auto trim = [&] {
+        if (shown.size() <= kMaxCardReplies)
+            return false;
+        shown.erase(
+            shown.begin(),
+            shown.end() - static_cast<ptrdiff_t>(kMaxCardReplies)
+        );
+        return true;
+    };
+    bool changed     = false;
+    bool rootChanged = false;
+    if (ch.kind == K::ThreadRead) {
+        if (ch.conv == _item.conv && ch.thread == root && ch.ts > _item.lastRead) {
+            _item.lastRead = ch.ts;
+            refreshUnread();
+            _page.refreshMarkAll();
+        }
+        return;
+    }
+    if (ch.kind == K::Arrived) {
+        if (ch.conv != _item.conv || ch.thread != root)
             return;
-        const size_t n = ch.kind == K::Append ? std::min<size_t>(ch.count, list.size()) : 0;
-        std::vector<const model::Message *> added;
-        for (size_t i = list.size() - n; i < list.size(); ++i)
-            added.push_back(list[i]);
-        if (ch.kind == K::Insert)
-            if (const model::Message *m = store.findMessage(_item.conv, ch.ts))
-                added.push_back(m);
-        for (const model::Message *m : added) {
-            if (findTs(m->ts) != shown.end())
-                continue;
-            shown.insert(
-                std::upper_bound(
-                    shown.begin(),
-                    shown.end(),
-                    m->ts,
-                    [](Ts ts, const model::Message &x) { return ts < x.ts; }
-                ),
-                m->clone()
-            );
+        const model::Message *arrived  = store.arrived();
+        bool                  inserted = false;
+        if (arrived)
+            inserted = insertReply(*arrived);
+        const bool inStore = syncRootFromStore();
+        if (inserted && (!inStore || _item.root.latestReply < arrived->ts)) {
             ++_item.root.replyCount;
-            _latest = std::max(_latest, m->ts);
-            changed = true;
+            _item.root.latestReply = std::max(_item.root.latestReply, arrived->ts);
+            if (arrived->user != model::kNoUser && _item.root.replyUsers.size() < 5 &&
+                std::find(
+                    _item.root.replyUsers.begin(), _item.root.replyUsers.end(), arrived->user
+                ) == _item.root.replyUsers.end())
+                _item.root.replyUsers.push_back(arrived->user);
+        }
+        refreshParticipants();
+        changed     = inserted;
+        rootChanged = false;
+    } else if (ch.kind == K::Append || ch.kind == K::Insert) {
+        if (ch.conv != _item.conv)
+            return;
+        if (ch.thread == root) {
+            const auto timeline = store.threadTimeline(_item.conv, root);
+            if (!timeline.empty()) {
+                syncRepliesFromStore();
+                changed = true;
+            } else if (ch.kind == K::Insert && ch.ts && ch.ts != root) {
+                if (const model::Message *m = store.findMessage(_item.conv, ch.ts))
+                    changed = insertReply(*m);
+            }
+            rootChanged = true;
+        } else if (ch.thread == 0 && ch.ts == root) {
+            rootChanged = true;
+        } else {
+            return;
         }
     } else if (ch.kind == K::Update) {
-        const auto it = findTs(ch.ts);
-        if (it == shown.end())
+        if (ch.conv != _item.conv)
             return;
-        if (const model::Message *m = store.findMessage(_item.conv, ch.ts)) {
-            *it = m->clone();
-#ifndef MSGA_HAVE_MESSAGES
-            changed = true; // the message lists follow the Store themselves
-#endif
+        if (ch.thread == root && ch.ts != root) {
+            if (const auto it = findTs(ch.ts); it != shown.end()) {
+                if (const model::Message *m = store.findMessage(_item.conv, ch.ts)) {
+                    *it = m->clone();
+                    changed = true;
+                }
+            }
+        } else if ((ch.thread == 0 && ch.ts == root) || (ch.thread == root && ch.ts == root)) {
+            rootChanged = true;
+        } else {
+            return;
         }
     } else if (ch.kind == K::Remove) {
-        const auto it = findTs(ch.ts);
-        if (it == shown.end())
+        if (ch.conv != _item.conv)
             return;
-        shown.erase(it);
-        _item.root.replyCount = _item.root.replyCount ? _item.root.replyCount - 1 : 0;
-        changed               = true;
+        if (ch.thread == root && ch.ts != root) {
+            bool erased = false;
+            if (const auto it = findTs(ch.ts); it != shown.end()) {
+                shown.erase(it);
+                erased = true;
+            }
+            const auto timeline = store.threadTimeline(_item.conv, root);
+            if (!timeline.empty()) {
+                syncRepliesFromStore();
+                changed = true;
+            } else {
+                changed = erased;
+            }
+            rootChanged = true;
+        } else {
+            return;
+        }
+    } else if (ch.kind == K::Meta) {
+        if (ch.conv != _item.conv)
+            return;
+        rootChanged = true;
+    } else {
+        return;
     }
+    if (rootChanged) {
+        const bool inStore = syncRootFromStore();
+        if (!inStore && ch.kind == K::Remove && ch.thread == root && ch.ts != root) {
+            if (_item.root.replyCount)
+                --_item.root.replyCount;
+            _item.root.latestReply = shown.empty() ? 0 : shown.back().ts;
+        }
+        refreshParticipants();
+    }
+    if (trim())
+        changed = true;
     if (changed)
         rebuildReplies();
+    recomputeLatest();
+    refreshMore();
+    refreshUnread();
+    _page.refreshMarkAll();
+    if (_page._unreadOnly && !visible() && unread())
+        setVisible(true);
 }
 
 // ── Page ────────────────────────────────────────────────────────────────────
@@ -346,12 +495,10 @@ ThreadsPage::ThreadsPage(
     auto bar = std::make_unique<View>();
     bar->style().row().items(Align::Center).spacing(12);
     _unreadBox = bar->add<CheckBox>(tr("Unread only"));
-    _unreadBox->setFocusable(false);
     _unreadBox->onChange = [this](bool on) { setUnreadOnly(on); };
     bar->add<View>()->style().flex(1);
     _markAll =
         bar->add<Button>(tr("Mark all as read"), Button::Kind::Secondary, Button::Form::Small);
-    _markAll->setFocusable(false);
     _markAll->setEnabled(false);
     _markAll->onClick = [this] { markAllRead(); };
     content->adopt(std::move(bar), 0);
@@ -359,14 +506,14 @@ ThreadsPage::ThreadsPage(
     _more = _scroll->content()->add<Button>(
         tr("Show more threads"), Button::Kind::Secondary, Button::Form::Small
     );
-    _more->setFocusable(false);
     _more->style().alignSelf(Align::Start);
     _more->setVisible(false);
     _more->onClick = [this] { showMore(); };
 }
 
 void ThreadsPage::notePress(ui::PointF windowPos) {
-    if (!visible() || !window())
+    if (!visible() || !window() ||
+        window()->topPopup([](const ui::Popup &p) { return p.modal(); }))
         return;
     for (Card *c : _cards)
         if (c->visible() && c->windowRect().contains(windowPos)) {
@@ -376,21 +523,57 @@ void ThreadsPage::notePress(ui::PointF windowPos) {
         }
 }
 
+void ThreadsPage::removeCard(size_t index) {
+    if (index >= _cards.size())
+        return;
+    Card *c = _cards[index];
+    _cards.erase(_cards.begin() + static_cast<ptrdiff_t>(index));
+    if (c->parent())
+        _list->remove(c);
+    applyFilter();
+    refreshMarkAll();
+}
+
 void ThreadsPage::onChange(const model::Change &ch) {
+    using K = model::ChangeKind;
     // Hidden, nobody sees the cards, and showing the page again (open())
     // loads the list anew.
     if (!visible())
         return;
-    // The Threads entry's count: what "Mark all as read" follows.
-    if (ch.kind == model::ChangeKind::Meta)
+    if (ch.kind == K::Meta) {
+        if (ch.conv != model::kNoConv)
+            for (Card *c : _cards)
+                if (c->conv() == ch.conv)
+                    c->onChange(ch);
         refreshMarkAll();
-    if (!ch.thread || ch.conv == model::kNoConv)
         return;
-    for (Card *c : _cards)
-        if (c->conv() == ch.conv && c->root() == ch.thread) {
+    }
+    if (ch.conv == model::kNoConv)
+        return;
+    // Removing the thread's root (in the channel or detached) drops its card.
+    if (ch.kind == K::Remove && ch.ts) {
+        for (size_t i = 0; i < _cards.size(); ++i) {
+            Card *c = _cards[i];
+            if (c->conv() != ch.conv)
+                continue;
+            if (ch.ts == c->root() && (ch.thread == 0 || ch.thread == c->root())) {
+                removeCard(i);
+                return;
+            }
+        }
+    }
+    for (Card *c : _cards) {
+        if (c->conv() != ch.conv)
+            continue;
+        if (c->root() == ch.thread || (ch.thread == 0 && ch.ts && ch.ts == c->root())) {
+            const bool wasVisible = c->visible();
             c->onChange(ch);
+            if (_unreadOnly && !wasVisible && c->visible())
+                setStatus({});
             break;
         }
+    }
+    refreshMarkAll();
 }
 
 void ThreadsPage::setUnreadOnly(bool on) {
@@ -441,23 +624,67 @@ void ThreadsPage::refreshMarkAll() {
 void ThreadsPage::markAllRead() {
     // The cards first (each its own thread's cursor), then the rest the
     // service counts. All at once, without waiting for the answer.
+    struct Snapshot {
+        ConvRef conv;
+        Ts      root;
+        Ts      lastRead;
+        Ts      markedRead;
+    };
+    std::vector<Snapshot> before;
+    before.reserve(_cards.size());
+    for (Card *c : _cards)
+        before.push_back({c->conv(), c->root(), c->lastRead(), c->lastRead()});
+    // Update the cards only; the batch request owns the backend and Store
+    // cursors, so a refusal leaves nothing to roll back there.
     for (Card *c : _cards)
         if (c->unread())
-            c->markRead();
+            c->markRead(false);
+    const auto findCard = [this](ConvRef conv, Ts root) -> Card * {
+        for (Card *c : _cards)
+            if (c->conv() == conv && c->root() == root)
+                return c;
+        return nullptr;
+    };
+    for (Snapshot &s : before)
+        if (Card *c = findCard(s.conv, s.root))
+            s.markedRead = c->lastRead();
     if (_unreadOnly) {
         for (Card *c : _cards)
             c->setVisible(false);
         setStatus(tr("You're all caught up."));
     }
     _markAll->setEnabled(false);
-    std::weak_ptr<int> alive = _alive;
-    _ctx.backend().markAllThreadsRead([this, alive](bool ok) {
-        if (alive.expired())
-            return;
-        if (!ok)
-            setStatus(tr("Couldn't mark threads as read. Try again later."));
-        refreshMarkAll();
-    });
+    const uint32_t      gen   = ++_markAllGen;
+    const model::Store *store = &_ctx.store();
+    const std::string   ws    = _ctx.store().workspaceId;
+    std::weak_ptr<int>  alive = _alive;
+    _ctx.backend().markAllThreadsRead(
+        [this, alive, gen, store, ws, before = std::move(before)](bool ok) {
+            if (alive.expired() || gen != _markAllGen || &_ctx.store() != store ||
+                _ctx.store().workspaceId != ws)
+                return;
+            if (!ok) {
+                for (const Snapshot &s : before) {
+                    Card *c = nullptr;
+                    for (Card *x : _cards)
+                        if (x->conv() == s.conv && x->root() == s.root) {
+                            c = x;
+                            break;
+                        }
+                    if (!c)
+                        continue; // removed meanwhile
+                    if (c->lastRead() != s.markedRead)
+                        continue; // read further meanwhile: keep the newer state
+                    c->restoreRead(s.lastRead);
+                }
+                // Visibility follows the filter as it is now, not as it was
+                // when the request started.
+                applyFilter();
+                setStatus(tr("Couldn't mark threads as read. Try again later."));
+            }
+            refreshMarkAll();
+        }
+    );
 }
 
 void ThreadsPage::open() {
@@ -471,6 +698,7 @@ void ThreadsPage::showMore() {
 
 void ThreadsPage::clear() {
     ++_generation; // an answer in flight is dropped
+    ++_markAllGen;
     _loading = false;
     setRefreshing(false);
     setRetry({});
@@ -527,6 +755,7 @@ void ThreadsPage::loadPage(std::string cursor) {
             if (first) {
                 _list->clearChildren();
                 _cards.clear();
+                ++_markAllGen;
             }
             for (FollowedThread &t : page.threads) {
                 if (t.conv >= _ctx.store().conversationCount())

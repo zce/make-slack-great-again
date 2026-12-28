@@ -51,7 +51,6 @@ const char *const kSvgFiles[] = {
     "R:roles/designer.svg",
     "R:roles/marketer.svg",
     "R:roles/researcher.svg",
-    "R:claude_code_avatar.svg",
     "R:ui/slack-mark.svg",
     "R:icon_tray.svg",
     "S:shapes.svg",

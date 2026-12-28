@@ -34,6 +34,14 @@ TextLink::TextLink(std::string text, Font f, C c, bool underline)
     refreshLook();
 }
 
+void TextLink::setText(std::string text) {
+    if (text == _text)
+        return;
+    _text = std::move(text);
+    refreshLook();
+    invalidateLayout();
+}
+
 bool TextLink::onEvent(Event &e) {
     if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave)
         refreshLook();
@@ -66,7 +74,6 @@ OverviewPage::OverviewPage(screens::Context &ctx, Avatars &avatars, std::string 
     _status->style().padding(24);
     _status->setVisible(false);
     _retry = content->add<Button>(i18n::tr("Retry"), Button::Kind::Secondary, Button::Form::Small);
-    _retry->setFocusable(false);
     _retry->style().alignSelf(Align::Center);
     _retry->setVisible(false);
     _retry->onClick = [this] { retry(); };
@@ -125,13 +132,27 @@ void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thre
     if (const model::Message *m = _ctx.store().findMessage(conv, ts)) {
         std::vector<model::Message> copy;
         copy.push_back(m->clone());
+        if (_menuPopup) {
+            ui::Menu *old = _menuPopup;
+            _menuPopup     = nullptr;
+            if (old->window())
+                old->close();
+        }
         if (!_menu) {
             _menu = add<screens::MessageList>(_ctx);
             _menu->setVisible(false);
         }
         auto *list = static_cast<screens::MessageList *>(_menu);
         list->showFixed(conv, std::move(copy), true);
-        list->openMenu(ts, at);
+        ui::Menu *menu = nullptr;
+        if (list->openMenu(ts, at, {}, &menu) && menu) {
+            _menuPopup = menu;
+            std::weak_ptr<int> alive = _alive;
+            menu->onClosed = [this, alive, menu] {
+                if (!alive.expired() && _menuPopup == menu)
+                    _menuPopup = nullptr;
+            };
+        }
         return;
     }
     auto loaded = [=, this, alive = std::weak_ptr(_alive), ws = _ctx.store().workspaceId](
@@ -157,15 +178,30 @@ void OverviewPage::messageMenu(model::ConvRef conv, model::Ts ts, model::Ts thre
 #endif
 }
 
-// Hidden (another page, conversation or workspace): lets go of the message.
-void OverviewPage::visibilityChanged(bool on) {
+void OverviewPage::invalidateMenuRequest() {
 #ifdef MSGA_HAVE_MESSAGES
-    if (on)
-        return;
     ++_menuAsk;
+#endif
+}
+
+void OverviewPage::closeMenu() {
+#ifdef MSGA_HAVE_MESSAGES
+    ++_menuAsk;
+    if (_menuPopup) {
+        ui::Menu *p = _menuPopup;
+        _menuPopup   = nullptr;
+        if (p->window())
+            p->close();
+    }
     if (_menu)
         static_cast<screens::MessageList *>(_menu)->clear();
 #endif
+}
+
+// Hidden (another page, conversation or workspace): lets go of the message.
+void OverviewPage::visibilityChanged(bool on) {
+    if (!on)
+        closeMenu();
 }
 
 // ── Card parts ──────────────────────────────────────────────────────────────

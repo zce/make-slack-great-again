@@ -95,10 +95,11 @@ public:
     CachedWorkspaceBackend(plat::App &app, model::Store &store, const std::string &key)
         : NullBackend(store), _cache(app, store, cache::WorkspaceCache::dirFor(app, key)) {}
 
-    // Nothing tells who is online now, and a status can't be set.
+    // Nothing tells who is online now, a status can't be set, and it can't post.
     Capabilities capabilities() const override {
         Capabilities c;
         c.presence = c.selfStatus = false;
+        c.send     = false;
         return c;
     }
 
@@ -184,12 +185,17 @@ Accounts::~Accounts() {
     _ctx.store.setTarget(_blank);
     _active = nullptr;
     for (const auto &r : _running)
-        shutdown(*r, true);  // quitting: what changed in the last second too
-    model::stopBackground(); // the work still under way reports to nobody
+        // Quitting keeps OS notification routes for the next launch's click.
+        shutdown(*r, true, true); // what changed in the last second too
     if (_staggerTimer)
         pa.cancelTimer(_staggerTimer);
     if (_migration && _migration->req)
         _client.cancel(_migration->req);
+    // When the process goes on (tests and embedded Apps), workers must not
+    // post to an App that is about to be destroyed. Normal production exit
+    // stops background delivery first and does not wait for its workers.
+    if (!model::backgroundStopped())
+        model::waitBackground();
     _running.clear();
     std::exchange(*_dying, {}).clear();
 }
@@ -335,19 +341,50 @@ void Accounts::addSessionWorkspaces(std::vector<slack::Credentials> creds) {
         activate(first);
         return;
     }
+    // Keep what each workspace looked like when this run began: a workspace
+    // signed out or changed meanwhile must not be written back by the late
+    // answer, and a manual switch must not be undone.
+    std::vector<std::pair<std::string, std::string>> before;
+    for (const auto &r : _store.all())
+        before.emplace_back(r.key(), r.auth);
+    const uint64_t gen = ++_remintGen;
     _remint = std::make_unique<slack::TokenDeriver>(_client);
     _remint->run(
         cookie,
         std::move(stale),
-        [this, first](std::vector<slack::Credentials> valid, std::string) {
+        [this, first, gen, before = std::move(before)](
+            std::vector<slack::Credentials> valid, std::string
+        ) {
+            if (gen != _remintGen)
+                return;
+            const auto oldAuth = [&before](const std::string &key) -> const std::string * {
+                for (const auto &b : before)
+                    if (b.first == key)
+                        return &b.second;
+                return nullptr;
+            };
             for (const auto &c : valid) {
                 auth::WorkspaceRecord rec = slack::toRecord(c);
                 const std::string     key = rec.key();
+                const auto           *cur = _store.find(key);
+                if (const std::string *old = oldAuth(key)) {
+                    if (!cur || cur->auth != *old)
+                        continue; // removed or changed meanwhile
+                } else if (cur) {
+                    continue; // appeared meanwhile: don't overwrite it
+                }
+                if (cur) { // keep metadata refreshed meanwhile
+                    rec.displayName = cur->displayName;
+                    rec.iconUrl     = cur->iconUrl;
+                }
                 _store.save(std::move(rec));
                 restart(key);
             }
             releaseLater(_remint);
-            activate(first);
+            // Usually the newly added workspace becomes active; if the user
+            // switched somewhere else meanwhile, leave their choice alone.
+            if (_store.find(first) && _store.active() == first)
+                activate(first);
         }
     );
 }
@@ -529,12 +566,16 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
         };
         // Dead credentials found by any later call: the same as at connect().
         backend->onAuthLost = [this, serial](const std::string &error) { authLost(serial, error); };
-        // A refresh rotated the token: this workspace's record keeps the new one.
-        backend->onCredentialsChanged = [this, key](const slack::Credentials &c) {
-            if (const auth::WorkspaceRecord *x = _store.find(key)) {
-                auth::WorkspaceRecord rec = *x;
-                rec.auth                  = slack::toRecord(c).auth;
-                _store.save(std::move(rec));
+        // A refresh rotated the token: this workspace's record keeps the new
+        // one. A retired backend (restart, conversion, auth loss) must not
+        // write its late answer over the replacement's credentials.
+        backend->onCredentialsChanged = [this, key, serial](const slack::Credentials &c) {
+            if (Running *x = bySerial(serial); !x || x->key != key)
+                return;
+            if (const auth::WorkspaceRecord *rec = _store.find(key)) {
+                auth::WorkspaceRecord updated = *rec;
+                updated.auth                  = slack::toRecord(c).auth;
+                _store.save(std::move(updated));
             }
         };
         backend->setAppConfig(
@@ -550,7 +591,8 @@ Accounts::Running *Accounts::ensure(const std::string &key) {
         backend->onError       = onError;
         backend->onReminderDue = [this, serial](model::ConvRef conv, model::Ts ts) {
             if (Running *x = bySerial(serial))
-                _shell.notifyReminderDue(x->key, x->store, conv, ts);
+                return _shell.notifyReminderDue(x->key, x->store, conv, ts);
+            return true; // the workspace went away; nothing left to retry
         };
         // Every OAuth workspace on these app keys shares the one socket.
         if (!backend->credentials().sessionAuth())
@@ -628,8 +670,8 @@ std::shared_ptr<slack::SocketMode> Accounts::socketMode() {
     return sock;
 }
 
-void Accounts::shutdown(Running &r, bool keepCache) {
-    _shell.detachWorkspace(r.key);
+void Accounts::shutdown(Running &r, bool keepCache, bool keepNotifications) {
+    _shell.detachWorkspace(r.key, keepNotifications);
     if (r.retryTimer)
         _ctx.app.platform().cancelTimer(r.retryTimer);
     if (r.iconReq)
@@ -647,7 +689,9 @@ void Accounts::drop(Running *r, bool keepCache) {
         return;
     if (r == _active)
         showSignedOut(); // the screens let go of it first
-    shutdown(*r, keepCache);
+    // A kept cache is a restart/session loss: notification routes stay for
+    // the cached workspace. Only a real removal withdraws them.
+    shutdown(*r, keepCache, keepCache);
     for (auto it = _running.begin(); it != _running.end(); ++it)
         if (it->get() == r) {
             std::unique_ptr<Running> dying = std::move(*it);
@@ -673,7 +717,10 @@ void Accounts::restart(const std::string &key) {
 // running in the background), `key`'s takes its place — started first if
 // it wasn't — and its last chat opens again.
 void Accounts::activate(const std::string &key) {
-    Running *r = ensure(key);
+    const uint64_t gen = ++_activateGen;
+    Running       *r   = ensure(key);
+    if (gen != _activateGen)
+        return;
     if (!r) {
         // A workspace that can't be opened never leaves the window without
         // one: stay in the open one, else the signed-out page.
@@ -699,6 +746,8 @@ void Accounts::activate(const std::string &key) {
         _active->lastOpen = _shell.current();
         _active->backend->setActiveConversation(model::kNoConv, 0); // no foreground poll
         _shell.leaveWorkspace(); // drafts stashed, nothing points into its Store
+        if (gen != _activateGen)
+            return;
     }
     // The backend first: the views the Store's slot wakes ask it what it can do.
     _ctx.backend.setTarget(*r->backend);
@@ -710,11 +759,19 @@ void Accounts::activate(const std::string &key) {
     _activeKey = key;
     refreshRail();
     _shell.setWorkspaceNeedsSignIn(r->needsSignIn);
+    if (gen != _activateGen || _active != r)
+        return;
     _shell.setSignedIn(true);
+    if (gen != _activateGen || _active != r)
+        return;
     updateConnectionNotice();
     _shell.setLive(r->live);
+    if (gen != _activateGen || _active != r)
+        return;
     updateLoadingConnection();
     _shell.workspaceChanged();
+    if (gen != _activateGen || _active != r)
+        return;
     restoreLast(*r);
 }
 
@@ -804,9 +861,11 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     if (!r)
         return;
     LOG_WARN("accounts", "%s: signed out (%s)", r->key.c_str(), error.c_str());
-    _shell.notifySessionExpired(r->store.workspaceName);
+    const std::string workspaceName = r->store.workspaceName;
+    const std::string key           = r->key;
     if (!r->slack) {
         drop(r, true);
+        _shell.notifySessionExpired(workspaceName, key);
         resolveSignin();
         return;
     }
@@ -817,7 +876,7 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
         showSignedOut();
     if (r->lastOpen == model::kNoConv)
         r->lastOpen = r->slack->lastConversation();
-    shutdown(*r, true);
+    shutdown(*r, true, true);
     releaseLater(r->backend);
     r->slack       = nullptr;
     r->retryTimer  = 0;
@@ -826,9 +885,14 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     r->live        = false;
     r->needsSignIn = true;
     r->backend = std::make_unique<CachedWorkspaceBackend>(_ctx.app.platform(), r->store, r->key);
+    // The cached workspace stays in the shell's running set: readable, in the
+    // quick switcher/rail, and observed again, while Forward skips it because
+    // its backend cannot send.
+    _shell.attachWorkspace(r->key, r->store, *r->backend);
     imageAuth();
     if (open)
         activate(r->key);
+    _shell.notifySessionExpired(workspaceName, key);
     resolveSignin();
 }
 
@@ -902,6 +966,7 @@ void Accounts::imageAuth() {
 // The screens show no workspace: the rail stays,
 // nothing selected; the background workspaces keep running.
 void Accounts::showSignedOut() {
+    ++_activateGen; // an activation still in flight must not continue after this
     if (_active) {
         _active->lastOpen = _shell.current();
         _active->backend->setActiveConversation(model::kNoConv, 0);
@@ -931,10 +996,12 @@ void Accounts::convertToSession() {
     if (_migration)
         return;
     // The `d` cookie is per account: any session workspace's will do.
-    auto m = std::make_unique<Migration>();
+    auto m      = std::make_unique<Migration>();
+    m->gen      = ++_migrationGen;
     for (const auto &r : _store.all()) {
         if (r.service != slack::kService)
             continue;
+        m->snapshots.emplace_back(r.key(), r.auth);
         slack::Credentials c = slack::fromRecord(r);
         if (!c.cookie.empty()) {
             if (m->cookie.empty())
@@ -963,31 +1030,41 @@ void Accounts::convertToSession() {
 }
 
 void Accounts::migrateNext() {
+    if (!_migration)
+        return;
     Migration &m = *_migration;
     if (m.index >= m.items.size()) {
         if (m.resolved.empty()) {
             migrateDone({}, m.lastError.empty() ? "no_workspaces" : m.lastError);
             return;
         }
-        _remint = std::make_unique<slack::TokenDeriver>(_client);
-        _remint->run(
+        m.deriver = std::make_unique<slack::TokenDeriver>(_client);
+        const uint64_t gen = m.gen;
+        m.deriver->run(
             m.cookie,
             std::move(m.resolved),
-            [this](std::vector<slack::Credentials> valid, std::string error) {
-                releaseLater(_remint);
+            [this, gen](std::vector<slack::Credentials> valid, std::string error) {
+                if (!_migration || _migration->gen != gen)
+                    return;
+                std::unique_ptr<slack::TokenDeriver> deriver =
+                    std::move(_migration->deriver);
+                releaseLater(deriver);
                 migrateDone(std::move(valid), error);
             }
         );
         return;
     }
     const slack::Credentials item = m.items[m.index];
+    const uint64_t          gen   = m.gen;
     // team.info with the workspace's current token gives its domain.
     m.req                         = slack::apiCall(
         _client,
         {item.token, {}},
         "team.info",
         {},
-        [this, item](const json::Document &doc, const std::string &err) {
+        [this, item, gen](const json::Document &doc, const std::string &err) {
+            if (!_migration || _migration->gen != gen)
+                return;
             Migration &mm = *_migration;
             mm.req        = 0;
             if (err.empty()) {
@@ -1012,7 +1089,7 @@ void Accounts::migrateNext() {
 }
 
 void Accounts::migrateDone(std::vector<slack::Credentials> converted, const std::string &error) {
-    _migration.reset();
+    std::unique_ptr<Migration> m = std::move(_migration);
     if (converted.empty()) {
         showMessage(
             _win,
@@ -1021,21 +1098,42 @@ void Accounts::migrateDone(std::vector<slack::Credentials> converted, const std:
         );
         return;
     }
-    for (const auto &c : converted)
-        _store.save(slack::toRecord(c));
+    const auto oldAuth = [&m](const std::string &key) -> const std::string * {
+        if (!m)
+            return nullptr;
+        for (const auto &s : m->snapshots)
+            if (s.first == key)
+                return &s.second;
+        return nullptr;
+    };
+    // Skip targets removed or changed during the conversion (signed out,
+    // already converted to a session, re-signed-in).
+    std::vector<std::string> convertedKeys;
+    for (const auto &c : converted) {
+        auth::WorkspaceRecord rec = slack::toRecord(c);
+        const std::string     key = rec.key();
+        const auto           *cur = _store.find(key);
+        if (const std::string *old = oldAuth(key)) {
+            if (!cur || !slack::fromRecord(*cur).cookie.empty() || cur->auth != *old)
+                continue;
+        } else if (cur) {
+            continue; // appeared meanwhile: don't overwrite it
+        }
+        _store.save(std::move(rec));
+        convertedKeys.push_back(key);
+    }
+    if (convertedKeys.empty())
+        return; // all targets went away meanwhile: don't flip the connection mode
     if (!_settings.slackSession) {
         _settings.slackSession = true;
         if (_saveSettings)
             _saveSettings();
     }
-    // No restart: each running Slack workspace starts over in session mode
-    // on its new credentials.
-    std::vector<std::string> keys;
-    for (const auto &r : _running)
-        if (r->slack)
-            keys.push_back(r->key);
-    for (const std::string &k : keys)
-        restart(k);
+    // Each converted workspace still running starts over in session mode on
+    // its new credentials; the user's current active workspace is untouched.
+    for (const std::string &k : convertedKeys)
+        if (find(k))
+            restart(k);
 }
 
 void Accounts::refreshRail() {
@@ -1087,7 +1185,10 @@ void Accounts::signOut(const std::string &key) {
         return;
     const bool open = k == _activeKey;
     removeCustomWorkspaceIcon(_ctx.app.platform(), rec->id);
-    drop(find(k), false);
+    if (Running *r = find(k))
+        drop(r, false);
+    else
+        _shell.detachWorkspace(k, false); // never attached: still clear its notification routes
     cache::WorkspaceCache::remove(_ctx.app.platform(), k); // its drafts go with it
     _shell.purgeHistory(k);
     _shell.forgetSidebarPrefs(k);

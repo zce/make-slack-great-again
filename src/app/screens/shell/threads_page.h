@@ -71,6 +71,7 @@ public:
 
 private:
     void loadPage(std::string cursor);
+    void removeCard(size_t index);
     // Keeps the cards live: replies arriving while the page is up, our own
     // sends and their confirmations.
     void onChange(const model::Change &ch) override;
@@ -90,6 +91,7 @@ private:
     std::string                _nextCursor;
     bool                       _loading    = false;
     uint32_t                   _generation = 0; // the load an answer belongs to
+    uint32_t                   _markAllGen = 0; // a pending Mark all's snapshot belongs to
 };
 
 // One followed thread.
@@ -101,8 +103,10 @@ public:
     model::Ts      root() const { return _item.root.ts; }
     // What it shows (tests).
     bool           unread() const;
+    model::Ts      lastRead() const { return _item.lastRead; }
     std::string    participants() const;
     size_t         replyRows() const { return _item.latestReplies.size(); }
+    ui::View      *moreLink() const { return _more; }
     ui::View      *replyButton() const { return _replyBtn; }
     Composer      *composer() const { return _composer; }
     ui::View      *newPill() const { return _newPill; }
@@ -115,20 +119,29 @@ public:
 
     void showComposer();                    // "Reply in thread…"
     void openThread(model::Ts message = 0); // marks it read, then onOpenThread
-    void markRead(); // up to its newest reply; the pill goes
+    void markRead(bool syncBackend = true); // up to its newest reply; the pill goes
+    void restoreRead(model::Ts lastRead); // rollback of a refused Mark all
     // Store changes in this thread (a reply arrived, was confirmed, went).
     void onChange(const model::Change &ch);
 
 private:
     void rebuildReplies();
+    void refreshUnread();
+    void refreshParticipants();
+    void refreshMore();
+    bool syncRootFromStore();
+    void syncRepliesFromStore();
+    void recomputeLatest();
 
     ThreadsPage                   &_page;
     model::Backend::FollowedThread _item;
     model::Ts                      _latest = 0; // newest reply shown
     ui::View *_body = nullptr, *_replies = nullptr, *_rootList = nullptr, *_openLink = nullptr,
              *_channelLink = nullptr;
-    ui::View   *_newPill   = nullptr;
-    ui::Button *_replyBtn  = nullptr;
+    ui::View   *_newPill      = nullptr;
+    ui::Label  *_participants = nullptr;
+    TextLink   *_more         = nullptr;
+    ui::Button *_replyBtn     = nullptr;
     Composer   *_composer  = nullptr;
 };
 

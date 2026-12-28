@@ -43,6 +43,23 @@ gfx::Icon kindIcon(Kind k) {
     return gfx::Icon::AtSign;
 }
 
+// A row action button that tells its row when focus enters or leaves, so
+// the action is shown for keyboard focus as it is for the pointer.
+class RowButton final : public Button {
+public:
+    RowButton(gfx::Icon icon, std::string tip) : Button(icon, std::move(tip)) {}
+    prim::Fn<void()> onFocusChanged;
+    bool             onEvent(Event &e) override {
+        const bool taken = Button::onEvent(e);
+        if (e.type == EventType::FocusIn || e.type == EventType::FocusOut) {
+            auto cb = onFocusChanged;
+            if (cb)
+                cb();
+        }
+        return taken;
+    }
+};
+
 // Where it happened, in words.
 std::string contextText(const model::Store &st, const ActivityPage::Item &it) {
     const std::string where = searchConvLabel(st, it.conv);
@@ -119,15 +136,16 @@ ActivityPage::Row::Row(ActivityPage &page, size_t index) : _page(page), _index(i
     // place while hovered the read toggle.
     auto *side = add<View>();
     side->style().row().items(Align::Center).noShrink();
-    _badge   = side->add<Badge>(0, C::Accent, C::AccentText);
-    _readBtn = side->add<Button>(gfx::Icon::Check, std::string(tr("Mark as read")));
-    _readBtn->setFocusable(false);
-    _readBtn->onClick = [this] { _page.toggleRead(_index); };
+    _badge               = side->add<Badge>(0, C::Accent, C::AccentText);
+    auto *read           = side->add<RowButton>(gfx::Icon::Check, std::string(tr("Mark as read")));
+    _readBtn             = read;
+    read->onFocusChanged = [this] { refreshLook(); };
+    _readBtn->onClick    = [this] { _page.toggleRead(_index); };
     refreshLook();
 }
 
 bool ActivityPage::Row::unread() const {
-    return _page._items[_index].unread;
+    return _index < _page._items.size() && _page._items[_index].unread;
 }
 
 std::string ActivityPage::Row::context() const {
@@ -135,12 +153,15 @@ std::string ActivityPage::Row::context() const {
 }
 
 bool ActivityPage::Row::onEvent(Event &e) {
-    if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave) {
+    if (e.type == EventType::PointerEnter || e.type == EventType::PointerLeave ||
+        e.type == EventType::FocusIn || e.type == EventType::FocusOut) {
         const bool r = Clickable::onEvent(e);
         refreshLook();
         return r;
     }
     if (e.type == EventType::ContextMenu) {
+        if (_index >= _page._items.size())
+            return true;
         const Item &it = _page._items[_index];
         _page.messageMenu(it.conv, it.ts ? it.ts : it.thread, it.thread, e.windowPos);
         return true;
@@ -149,13 +170,20 @@ bool ActivityPage::Row::onEvent(Event &e) {
 }
 
 void ActivityPage::Row::refreshLook() {
-    const Item &it = _page._items[_index];
+    if (_index >= _page._items.size()) {
+        _badge->setVisible(false);
+        _readBtn->setVisible(false);
+        return;
+    }
+    const Item &it    = _page._items[_index];
+    ui::View   *focus = window() ? window()->focusView() : nullptr;
+    const bool  here  = hovered() || (focus && isAncestorOf(focus));
     _badge->setCount(it.unread && it.count > 1 ? it.count : 0);
     _badge->setDot(it.unread && it.count <= 1);
-    _badge->setVisible(it.unread && !hovered());
+    _badge->setVisible(it.unread && !here);
     _readBtn->setIcon(it.unread ? gfx::Icon::Check : gfx::Icon::Mail);
     _readBtn->setTooltip(it.unread ? tr("Mark as read") : tr("Mark as unread"));
-    _readBtn->setVisible(hovered());
+    _readBtn->setVisible(here);
     update();
 }
 
@@ -182,7 +210,6 @@ ActivityPage::ActivityPage(screens::Context &ctx, Avatars &avatars)
     _tabs->add<View>()->style().flex(1);
     _unread = _tabs->add<ui::CheckBox>(tr("Unread only"));
     _unread->style().alignSelf(Align::Center).margins(0, 0, 20, 0);
-    _unread->setFocusable(false);
     _unread->onChange = [this](bool on) { setUnreadOnly(on); };
     View *content = _scroll->content();
     content->style().padding(24, 20, 24, 24).spacing(16);
@@ -194,7 +221,6 @@ ActivityPage::ActivityPage(screens::Context &ctx, Avatars &avatars)
     _card->setClipChildren(true);
     _card->setVisible(false);
     _more = _list->add<Button>(tr("Show more"), Button::Kind::Secondary, Button::Form::Small);
-    _more->setFocusable(false);
     _more->style().alignSelf(Align::Start);
     _more->setVisible(false);
     _more->onClick = [this] { showMore(); };
@@ -222,6 +248,7 @@ void ActivityPage::open() {
 }
 
 void ActivityPage::clear() {
+    closeMenu();
     ++_generation; // an answer in flight is dropped
     _loading = false;
     setRefreshing(false);
@@ -233,6 +260,10 @@ void ActivityPage::clear() {
 }
 
 void ActivityPage::reload(bool filterChanged) {
+    if (filterChanged)
+        closeMenu();
+    else
+        invalidateMenuRequest();
     if (_loading && !filterChanged)
         return; // Refresh is single-flight; a tab switch supersedes the old request.
     if (filterChanged) {
@@ -293,6 +324,8 @@ void ActivityPage::loadPage(std::string cursor) {
             if (first) {
                 _items.clear();
                 _nextCursor.clear();
+                _card->clearChildren();
+                _rows.clear();
             }
             const size_t from = _items.size();
             for (Item &it : page.items)
@@ -313,6 +346,7 @@ void ActivityPage::loadPage(std::string cursor) {
 }
 
 void ActivityPage::rebuild() {
+    invalidateMenuRequest();
     _card->clearChildren();
     _rows.clear();
     addRows(0);

@@ -611,4 +611,66 @@ TEST("old cache: over an existing new cache, only the app's own state") {
     wc.close(false);
     clean(pa);
 }
+
+TEST("old import: settings-only import reads the OAuth workspace already on disk") {
+    plat::App &pa = app().platform();
+    clean(pa);
+    const std::string settingsPath = shell::Settings::defaultPath(pa);
+    const std::string wsPath       = auth::WorkspaceStore::defaultPath(pa);
+    REQUIRE(file::writeAtomic(
+        oldsettings::iniPath(),
+        "[General]\nactive=slack:T0OAU\nstoreVersion=2\nworkspaces=slack:T0OAU\n"
+        "[appearance]\nthreadsInline=false\n"
+        "[workspace]\nslack%3AT0OAU\\displayName=OAuth\n"
+    ));
+    {
+        auth::WorkspaceStore  ws(wsPath);
+        auth::WorkspaceRecord r;
+        r.service      = "slack";
+        r.id           = "T0OAU";
+        r.displayName  = "OAuth";
+        r.auth         = R"({"xoxp":"xoxe.xoxp-1","refreshToken":"xoxe-1","expiresAt":"1"})";
+        ws.save(r);
+    }
+    const std::string wsBefore = read(wsPath);
+    legacy::importOldData(pa, settingsPath, wsPath);
+    REQUIRE(file::exists(settingsPath));
+    const shell::Settings s = shell::Settings::load(settingsPath);
+    CHECK_FALSE(s.slackSession); // never chosen: the existing OAuth workspace decides
+    CHECK_FALSE(s.threadsInline);
+    CHECK_STR(read(wsPath), wsBefore); // the existing new store is left as it was
+    clean(pa);
+}
+
+TEST("old cache: a damaged old cache is retried until it imports") {
+    plat::App &pa = app().platform();
+    clean(pa);
+    const std::string data = identity::dataDir(pa);
+    const std::string from = file::join(data, "cache/slack_T1");
+    oldSlackCache(from);
+    REQUIRE(file::writeAtomic(file::join(from, "conversations.json"), "{not json"));
+    const std::string wsPath =
+        file::join(identity::configDir(pa), "workspaces.json");
+    const std::string marker = file::join(identity::configDir(pa), "legacy-imported");
+    REQUIRE(file::writeAtomic(
+        wsPath,
+        R"({"active":"slack:T1","workspaces":[{"service":"slack","id":"T1","displayName":"One","iconUrl":"","auth":"","muted":false}]})",
+        0600
+    ));
+    legacy::importOldCaches(pa, wsPath, marker);
+    CHECK(!file::exists(marker)); // not marked done: a later start retries
+    const std::string dir = cache::WorkspaceCache::dirFor(pa, "slack:T1");
+    CHECK_FALSE(file::exists(file::join(dir, "roster.json")));
+    // Repair the old cache: the next run imports it and records the key.
+    oldSlackCache(from);
+    legacy::importOldCaches(pa, wsPath, marker);
+    CHECK(read(marker).find("slack:T1") != std::string::npos);
+    model::Store          s;
+    json::Document        meta;
+    cache::WorkspaceCache wc(pa, s, dir);
+    REQUIRE(wc.load(&meta));
+    CHECK(s.findConversation("C1") != model::kNoConv);
+    wc.close(false);
+    clean(pa);
+}
 #endif

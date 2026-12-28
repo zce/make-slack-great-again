@@ -338,6 +338,8 @@ void SlackBackend::Live::apply(const json::Value &ev, bool ours) {
         patch(ev["user"].str());
         for (const json::Value u : ev["users"]) // batched presence
             patch(u.str());
+        if (!presence && changed)
+            b.noteDndChanged();
         if (changed == 1)
             s.usersChanged(last);
         else if (changed)

@@ -402,6 +402,7 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     CHECK(e.store.conversation(e.general).messages.size() == 2);
     CHECK(e.store.findMessage(e.general, ts)->isBroadcast());
     CHECK(e.store.findMessage(e.general, e.old)->replyCount == 1);
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == ts);
     // Its thread not loaded: only the channel's copy was here.
     const Ts                    root = ts - 5;
     const Ts                    ts2  = ts + 1;
@@ -422,6 +423,74 @@ TEST("slack write: a refused delete puts a broadcast reply back where it was") {
     const model::Message *back = e.store.findMessage(e.general, ts2);
     REQUIRE(back != nullptr);
     CHECK(back->isBroadcast() && back->threadTs == root);
+
+    // An ordinary thread reply too: a refused delete restores its root's latest reply.
+    Result r2;
+    e.be->send(e.general, "in thread", e.old, r2.cb());
+    REQUIRE(pumpUntil([&] { return r2.called; }));
+    const model::Message *rootMessage = e.store.findMessage(e.general, e.old);
+    REQUIRE(rootMessage != nullptr);
+    const Ts replyTs = rootMessage->latestReply;
+    REQUIRE(replyTs != 0);
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, replyTs);
+    CHECK(!e.store.findMessage(e.general, replyTs));
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply < replyTs);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, replyTs) != nullptr; }));
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == replyTs);
+}
+
+TEST("slack write: a refused delete restores server-known root reply state") {
+    if (!haveServer())
+        return;
+    Env e;
+    // The root knows a newer reply the Store never loaded; only an older
+    // broadcast reply is loaded here.
+    const Ts earlier = model::parseTs("1700000000.000050");
+    const Ts newer   = model::parseTs("1800000000.000099");
+    model::Message broadcast;
+    broadcast.ts               = earlier;
+    broadcast.threadTs         = e.old;
+    broadcast.user             = e.mira;
+    broadcast.text             = "hi <@UME>";
+    broadcast.extras().subtype = "thread_broadcast";
+    e.store.addMessage(e.general, std::move(broadcast));
+    e.store.updateMessage(e.general, e.old, [&](model::Message &r) {
+        r.replyCount  = 5;
+        r.latestReply = newer;
+        r.replyUsers  = {e.mira, e.me};
+    });
+    REQUIRE(e.store.conversation(e.general).unread == 1);
+    REQUIRE(e.store.conversation(e.general).mentions == 1);
+
+    script("chat.delete", R"([{"ok":false,"error":"cant_delete_message"}])");
+    e.be->remove(e.general, earlier);
+    CHECK(e.store.findMessage(e.general, earlier) == nullptr);
+    // Optimistically removing an earlier reply must not move latestReply back
+    // from the newer reply the server already reported.
+    CHECK(e.store.findMessage(e.general, e.old)->latestReply == newer);
+    CHECK(e.store.findMessage(e.general, e.old)->replyCount == 4);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, earlier) != nullptr; }));
+    const model::Message *root = e.store.findMessage(e.general, e.old);
+    REQUIRE(root != nullptr);
+    CHECK(root->replyCount == 5);
+    CHECK(root->latestReply == newer);
+    REQUIRE(root->replyUsers.size() == 2);
+    CHECK(root->replyUsers[0] == e.mira);
+    CHECK(root->replyUsers[1] == e.me);
+    CHECK(e.store.conversation(e.general).unread == 1);
+    CHECK(e.store.conversation(e.general).mentions == 1);
+
+    // A successful delete keeps the newer server-known latestReply and drops
+    // only the deleted reply.
+    e.be->remove(e.general, earlier);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(e.general, earlier) == nullptr; }));
+    pumpFor(80);
+    root = e.store.findMessage(e.general, e.old);
+    REQUIRE(root != nullptr);
+    CHECK(root->replyCount == 4);
+    CHECK(root->latestReply == newer);
+    CHECK(e.store.conversation(e.general).unread == 0);
 }
 
 TEST("slack write: replying in a thread follows it") {
@@ -650,6 +719,81 @@ TEST("slack write: rejected send remains available for explicit retry") {
     CHECK(!e.be->retryFailedMessage(e.general, failed));
 }
 
+TEST("slack write: destroying the backend settles an in-flight send as uncertain") {
+    if (!haveServer())
+        return;
+    Env e;
+    fakeslack::Hold hold("hold-send-destroy");
+    script(
+        "chat.postMessage",
+        R"([{"__hold":"hold-send-destroy","ok":true,"ts":"1780000000.000001","message":{"text":"in flight","user":"UME"}}])"
+    );
+    int         calls = 0;
+    bool        ok    = true;
+    std::string err;
+    e.be->send(e.general, "in flight", 0, [&](bool o, const std::string &why) {
+        ++calls;
+        ok  = o;
+        err = why;
+    });
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending);
+    const Ts local = p->ts;
+    REQUIRE(pumpUntil([&] { return Log().count("chat.postMessage") == 1; }));
+    e.be.reset();
+    CHECK(calls == 0); // delivered later, never synchronously from teardown
+    const model::Message *m = e.store.findMessage(e.general, local);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending);
+    CHECK(m->delivery == model::DeliveryState::Uncertain);
+    CHECK(!m->sendError.empty());
+    CHECK(e.store.conversation(e.general).messages.size() == 2);
+    hold.releaseNow();
+    REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
+    pumpFor(100);
+    CHECK(calls == 1);
+    CHECK_FALSE(ok);
+    CHECK_STR(err, "cancelled");
+}
+
+TEST("slack write: destroying the backend settles an in-flight upload and ends its job") {
+    if (!haveServer())
+        return;
+    Env               e;
+    const std::string path = file::join(base::env("HOME"), "in-flight-upload.txt");
+    REQUIRE(file::writeAtomic(path, "slow upload bytes"));
+    fakeslack::Hold hold("hold-upload-destroy");
+    script("upload", R"([{"__hold":"hold-upload-destroy"}])");
+    int         calls = 0;
+    bool        ok    = true;
+    std::string err;
+    e.be->sendWithFiles(e.general, "look", 0, {path}, [&](bool o, const std::string &why) {
+        ++calls;
+        ok  = o;
+        err = why;
+    });
+    const model::Message *p = e.last(e.general);
+    REQUIRE(p && p->pending && p->files().size() == 1);
+    const Ts local = p->ts;
+    REQUIRE(pumpUntil([&] { return Log().count("upload") == 1; }));
+    CHECK(model::jobs().count() == 1);
+    e.be.reset();
+    CHECK(calls == 0);
+    const model::Message *m = e.store.findMessage(e.general, local);
+    REQUIRE(m != nullptr);
+    CHECK(!m->pending);
+    CHECK(m->delivery == model::DeliveryState::Uncertain);
+    CHECK(!m->sendError.empty());
+    CHECK(model::jobs().count() == 0);
+    hold.releaseNow();
+    REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
+    pumpFor(100);
+    CHECK(calls == 1);
+    CHECK_FALSE(ok);
+    CHECK_STR(err, "cancelled");
+    CHECK(Log().count("files.completeUploadExternal") == 0);
+}
+
 TEST("slack write: undo while in flight deletes the server copy when it lands") {
     if (!haveServer())
         return;
@@ -838,6 +982,44 @@ TEST("slack write: read cursors — conversations.mark, thread marks, mark unrea
     json::Value tm = log.get("subscriptions.thread.mark")["form"];
     CHECK(tm["thread_ts"].str() == model::formatTs(e.old));
     CHECK(tm["ts"].str() == model::formatTs(e.old + 50));
+}
+
+TEST("slack write: a broadcast reply as the newest channel message marks the channel read") {
+    if (!haveServer())
+        return;
+    Env            e;
+    model::Message broadcast;
+    broadcast.ts               = e.old + 50;
+    broadcast.threadTs         = e.old;
+    broadcast.user             = e.mira;
+    broadcast.text             = "broadcast <@UME>";
+    broadcast.extras().subtype = "thread_broadcast";
+    e.store.addMessage(e.general, std::move(broadcast));
+    REQUIRE(e.store.conversation(e.general).unread == 1);
+    REQUIRE(e.store.conversation(e.general).mentions == 1);
+    e.be->markRead(e.general, e.old + 50);
+    CHECK(e.store.conversation(e.general).lastRead == e.old + 50);
+    CHECK(e.store.conversation(e.general).unread == 0);
+    CHECK(e.store.conversation(e.general).mentions == 0);
+    REQUIRE(pumpUntil([&] { return Log().count("conversations.mark") == 1; }, 3000));
+    pumpFor(100);
+    Log log;
+    CHECK(log.count("conversations.mark") == 1);
+    CHECK_STR(log.get("conversations.mark")["form"]["ts"].str(), model::formatTs(e.old + 50));
+    CHECK(log.count("subscriptions.thread.mark") == 0);
+    // The explicit thread-read path stays a thread cursor, not a channel mark.
+    e.be->markThreadRead(e.general, e.old, e.old + 50);
+    REQUIRE(pumpUntil([&] { return Log().count("subscriptions.thread.mark") == 1; }, 3000));
+    pumpFor(100);
+    {
+        Log after;
+        CHECK(after.count("conversations.mark") == 1);
+        CHECK_STR(
+            after.get("subscriptions.thread.mark")["form"]["ts"].str(),
+            model::formatTs(e.old + 50)
+        );
+        CHECK(e.store.conversation(e.general).lastRead == e.old + 50);
+    }
 }
 
 TEST("slack write: Mark unread on a reply — subscriptions.thread.mark read=0, after the read") {

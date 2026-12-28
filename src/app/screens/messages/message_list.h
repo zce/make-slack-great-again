@@ -167,6 +167,8 @@ public:
     enum class State : uint8_t { None, Loading, Reconnecting, Empty, Error };
     State              state() const;
     std::string        stateText() const;
+    // Retries the failed first page or thread load (clicking the error state).
+    void               retry();
     const std::string &typingText() const;
     // The shell shows typing in its own indicator above the
     // composer: off, the list keeps no typing row.
@@ -188,8 +190,12 @@ public:
     ui::View             *replyButton() const;
     // Tests: how many times a message row was (re)bound so far.
     int                   rowBinds() const { return _rowBinds; }
+    // Tests: a fixed-card click's delayed open is waiting for its timer.
+    bool                  fixedClickPending() const { return _fixedClickTimer != 0; }
     bool                  flashing(Ts ts) const { return ts == _flashTs; }
-    bool                  openMenu(Ts ts, ui::PointF windowPos, const std::string &link = {});
+    bool                  openMenu(
+        Ts ts, ui::PointF windowPos, const std::string &link = {}, ui::Menu **popup = nullptr
+    );
     // The menus as data, and what their items do (tests drive these). Items,
     // order, wording and icons are in message_list.cpp.
     enum MenuId : int {
@@ -270,6 +276,9 @@ public:
     // thread: hidden (Store::threadHidden).
     bool               threadHiddenHere(Ts root) const;
     bool               inlineOpen(Ts root) const { return has(_inlineThreads, root); }
+    bool               inlineFailed(Ts root) const { return has(_inlineFailed, root); }
+    bool               inlineLoaded(Ts root) const;
+    void               retryInline(Ts root);
     void               replyBarClicked(Ts root);
     // Link previews off (Settings), or dismissed with the "×".
     bool               attachmentHidden(const model::Message &m, size_t index) const;
@@ -301,6 +310,8 @@ public:
 
     void      layout() override;
     void      visibilityChanged(bool on) override;
+    void      hiddenByAncestor() override;
+    void      windowChanged() override;
     bool      onEvent(ui::Event &e) override;
     ui::SizeF measureContent(float availW, float) override {
         return _fixedMode ? ui::SizeF{availW, _fitH} : ui::SizeF{0, 0};
@@ -355,6 +366,7 @@ private:
     void        rowsChanged(int index, int n); // itemsChanged, new epoch
     void        resetRows();                   // reset, new epoch
     void        loadInline(Ts root);
+    void        pruneSelection();
     void        copySelection();
     bool        selectionAt(Ts ts, ui::PointF windowPos) const;
     // The list's keys, before it scrolls: Up/Down choose a message.
@@ -381,9 +393,12 @@ private:
     };
     static bool has(const std::vector<Key> &v, Key k);
     static void toggle(std::vector<Key> &v, Key k);
-    // Where a conversation was left (by its id, so it
-    // survives switching away and back).
+    static void remember(std::vector<Key> &v, Key k);
+    void        clearUiState();
+    // Where a conversation was left (by workspace and its id, so it
+    // survives switching away and back within the same workspace).
     struct SavedAnchor {
+        std::string workspace;
         std::string conv;
         bool        atBottom = false;
         Ts          ts       = 0; // the item's message
@@ -428,6 +443,8 @@ private:
     MessageRow                *_rows = nullptr; // every message row (live, kept, spare), linked
     bool                       _loadingOlder = false, _loadingThread = false;
     bool                       _threadLoadPending = false;
+    bool                       _threadFailed = false;  // a thread load failed: show Error, retry
+    bool                       _threadRefreshFailed = false; // cached refresh failed: keep reading
     bool                       _historyFailed = false; // a first page failed: stop auto-paging
     State                      _workspaceState = State::None;
     // The hidden threads' roots as last drawn, at this Store local revision.
@@ -451,7 +468,9 @@ private:
     bool                        _threadsInline  = false;
     Ts                          _openThreadRoot = 0;
     // Not "_inline": a keyword to MSVC, and a macro (__inline) in mingw's CRT.
-    std::vector<Ts>             _inlineThreads;
+    std::vector<Ts>             _inlineThreads, _inlineFailed, _inlineLoaded;
+    std::vector<std::pair<Ts, uint64_t>> _inlineLoads;
+    uint64_t                    _inlineSeq = 0;
     std::vector<Key>            _dismissed, _folded, _expanded;
     std::vector<CanvasPreview>  _canvasPreviews;
     // Fixed mode (showFixed): the copies shown, and the height they take.

@@ -8,6 +8,8 @@
 #include "support/fake_llm_server.h"
 #include "app/model/backend_slot.h"
 #include "app/model/jobs.h"
+#include "app/slack/slack_backend.h"
+#include "support/fake_slack_server.h"
 #ifdef MSGA_SELF_UPDATE
 #include "app/update/updater.h"
 #endif
@@ -54,7 +56,9 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include "prim/fn.h"
 #include <memory>
 #include <optional>
@@ -4392,6 +4396,13 @@ void waitForThreads(shell::ThreadsPage &page) {
         app().pump(5);
 }
 
+shell::ThreadsPage::Card *findCard(shell::ThreadsPage &page, ConvRef conv, Ts root) {
+    for (size_t i = 0; i < page.cardCount(); ++i)
+        if (page.card(i).conv() == conv && page.card(i).root() == root)
+            return &page.card(i);
+    return nullptr;
+}
+
 } // namespace
 
 #ifdef MSGA_MULTIBACKEND
@@ -4526,14 +4537,22 @@ TEST("threads page: a card's reply box posts into the thread and the card follow
     card.composer()->edit().insertText("from the threads page");
     CHECK(card.composer()->send());
     pump();
-    CHECK(card.replyRows() == rows + 1);
+    // The card keeps the newest few replies bounded; the sent one is in it.
+    CHECK(card.replyRows() == std::min<size_t>(3, rows + 1));
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 2 more replies");
     const auto *replies = h.store.replies(card.conv(), card.root());
     REQUIRE(replies);
     CHECK_STR(replies->back().text, "from the threads page");
+#ifdef MSGA_HAVE_MESSAGES
+    auto *shownReplies = static_cast<screens::MessageList *>(card.replyList());
+    REQUIRE(shownReplies != nullptr);
+    REQUIRE(!shownReplies->items().empty());
+    CHECK(shownReplies->items().back().ts == replies->back().ts);
+#endif
     // Confirmed by the server: still one row for it.
     for (int i = 0; i < 100; ++i)
         app().pump(5);
-    CHECK(card.replyRows() >= rows + 1);
+    CHECK(card.replyRows() == std::min<size_t>(3, rows + 1));
     CHECK(!card.unread());
 }
 
@@ -4818,7 +4837,7 @@ TEST("threads page: Unread only filters the cards; Mark all as read reads them a
     CHECK(page.shownCount() == all);
 }
 
-TEST("threads page: Mark all as read refused says so") {
+TEST("threads page: Mark all as read refused restores the cards") {
     struct Refusing : fake::FakeBackend {
         using FakeBackend::FakeBackend;
         void markAllThreadsRead(prim::Fn<void(bool)> done) override {
@@ -4831,9 +4850,630 @@ TEST("threads page: Mark all as read refused says so") {
     shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
     page.open();
     waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &unread = page.card(0);
+    const ConvRef conv = unread.conv();
+    const Ts      root = unread.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    const Ts lastRead = card->lastRead();
+    page.setUnreadOnly(true);
+    REQUIRE(card->visible());
+    CHECK(page.markAllButton()->enabled());
     page.markAllRead();
     pump();
     CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->visible());
+    CHECK(card->lastRead() == lastRead);
+    CHECK(page.shownCount() == 1);
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure after a card is removed restores the others") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    // A second followed thread of my own so removing one still leaves a card.
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const auto markUnread = [&](size_t i, ConvRef &conv, Ts &root) {
+        conv                  = page.card(i).conv();
+        root                  = page.card(i).root();
+        const auto *replies   = h.store.replies(conv, root);
+        REQUIRE(replies && !replies->empty());
+        REQUIRE(rb.canMarkThreadUnread(conv, root));
+        rb.markThreadUnread(conv, root, replies->back().ts);
+    };
+    ConvRef c0 = kNoConv, c1 = kNoConv;
+    Ts      r0 = 0, r1 = 0;
+    markUnread(0, c0, r0);
+    markUnread(1, c1, r1);
+    REQUIRE(c0 != c1 || r0 != r1);
+    page.open();
+    waitForThreads(page);
+    auto *card0 = findCard(page, c0, r0);
+    auto *card1 = findCard(page, c1, r1);
+    REQUIRE(card0 != nullptr && card1 != nullptr);
+    REQUIRE(card0->unread() && card1->unread());
+    const Ts oldRead1 = card1->lastRead();
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    REQUIRE(h.store.removeMessage(c0, r0));
+    pump();
+    CHECK(findCard(page, c0, r0) == nullptr);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    auto *left = findCard(page, c1, r1);
+    REQUIRE(left != nullptr);
+    CHECK(left->unread());
+    CHECK(left->newPill()->visible());
+    CHECK(left->lastRead() == oldRead1);
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure keeps a read advanced meanwhile") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const ConvRef conv    = page.card(0).conv();
+    const Ts      root    = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    page.setUnreadOnly(true);
+    REQUIRE(card->visible());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    const Ts newer = replies->back().ts + 1000000;
+    h.store.threadRead(conv, root, newer);
+    REQUIRE(card->lastRead() == newer);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    auto *now = findCard(page, conv, root);
+    REQUIRE(now != nullptr);
+    CHECK(now->lastRead() == newer);
+    CHECK_FALSE(now->unread());
+    CHECK_FALSE(now->newPill()->visible());
+    CHECK_FALSE(now->visible());
+}
+
+
+TEST("threads page: Mark all failure keeps a reply that arrived meanwhile visible") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const ConvRef unreadConv = page.card(0).conv();
+    const Ts      unreadRoot = page.card(0).root();
+    const ConvRef readConv   = page.card(1).conv();
+    const Ts      readRoot   = page.card(1).root();
+    const auto   *replies    = h.store.replies(unreadConv, unreadRoot);
+    REQUIRE(replies && !replies->empty());
+    const auto *readReplies = h.store.replies(readConv, readRoot);
+    REQUIRE(readReplies && !readReplies->empty());
+    REQUIRE(rb.canMarkThreadUnread(unreadConv, unreadRoot));
+    // This Holding backend never connected, so prime its read cursor: the
+    // second card starts read and hidden under Unread only.
+    rb.markThreadRead(readConv, readRoot, readReplies->back().ts);
+    rb.markThreadUnread(unreadConv, unreadRoot, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *unreadCard = findCard(page, unreadConv, unreadRoot);
+    auto *readCard   = findCard(page, readConv, readRoot);
+    REQUIRE(unreadCard != nullptr && readCard != nullptr);
+    REQUIRE(unreadCard->unread());
+    REQUIRE(!readCard->unread());
+    const Ts oldRead = readCard->lastRead();
+    page.setUnreadOnly(true);
+    REQUIRE(unreadCard->visible());
+    CHECK_FALSE(readCard->visible());
+    REQUIRE(page.markAllButton()->enabled());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    CHECK_FALSE(readCard->visible());
+    // A new reply lands on the originally read/hidden card while Mark all
+    // is in flight: it becomes unread and is shown by the filter.
+    const Message *rootMsg = h.store.findMessage(readConv, readRoot);
+    const Ts       latest  = std::max(readRoot, rootMsg ? rootMsg->latestReply : Ts(0));
+    Message        fresh;
+    fresh.ts       = latest + 60000000;
+    fresh.threadTs = readRoot;
+    fresh.user     = h.store.findUser("U0JONAS");
+    REQUIRE(fresh.user != kNoUser);
+    fresh.text     = "new reply during mark all";
+    h.store.addMessage(readConv, std::move(fresh));
+    REQUIRE(readCard->unread());
+    REQUIRE(readCard->visible());
+    REQUIRE(readCard->lastRead() == oldRead);
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(unreadCard->unread());
+    CHECK(unreadCard->visible());
+    CHECK(readCard->unread());
+    CHECK(readCard->newPill()->visible());
+    CHECK(readCard->visible());
+    CHECK(readCard->lastRead() == oldRead);
+    CHECK(page.shownCount() >= 2);
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure after Unread only is turned off shows every card") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() >= 1);
+    if (page.cardCount() < 2) {
+        const ConvRef conv = h.store.findConversation("C0ENG");
+        REQUIRE(conv != kNoConv);
+        const auto &msgs = h.store.conversation(conv).messages;
+        REQUIRE(!msgs.empty());
+        const Ts root = msgs.front().ts;
+        Message  reply;
+        reply.ts       = root + 500000000;
+        reply.threadTs = root;
+        reply.user     = h.store.me;
+        reply.text     = "second followed thread";
+        h.store.addMessage(conv, std::move(reply));
+        page.open();
+        waitForThreads(page);
+    }
+    REQUIRE(page.cardCount() >= 2);
+    const ConvRef unreadConv = page.card(0).conv();
+    const Ts      unreadRoot = page.card(0).root();
+    const ConvRef readConv   = page.card(1).conv();
+    const Ts      readRoot   = page.card(1).root();
+    const auto   *replies    = h.store.replies(unreadConv, unreadRoot);
+    const auto   *readReplies = h.store.replies(readConv, readRoot);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(readReplies && !readReplies->empty());
+    rb.markThreadRead(readConv, readRoot, readReplies->back().ts);
+    rb.markThreadUnread(unreadConv, unreadRoot, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *unreadCard = findCard(page, unreadConv, unreadRoot);
+    auto *readCard   = findCard(page, readConv, readRoot);
+    REQUIRE(unreadCard != nullptr && readCard != nullptr);
+    REQUIRE(unreadCard->unread());
+    REQUIRE(!readCard->unread());
+    page.setUnreadOnly(true);
+    REQUIRE(unreadCard->visible());
+    CHECK_FALSE(readCard->visible());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    // The filter changes while the request is in flight: every card is shown.
+    page.setUnreadOnly(false);
+    REQUIRE(page.shownCount() == page.cardCount());
+    auto done = std::move(rb.pendingMarkAll);
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    CHECK(unreadCard->unread());
+    CHECK(unreadCard->visible());
+    CHECK(readCard->visible());
+    CHECK(page.shownCount() == page.cardCount());
+    CHECK(page.markAllButton()->enabled());
+}
+
+TEST("threads page: Mark all failure leaves Store and backend thread cursors unread") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        int                  calls = 0;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            if (++calls == 1) {
+                pendingMarkAll = std::move(done);
+                return;
+            }
+            FakeBackend::markAllThreadsRead(std::move(done));
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const ConvRef conv    = page.card(0).conv();
+    const Ts      root    = page.card(0).root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(rb.canMarkThreadUnread(conv, root));
+    rb.markThreadUnread(conv, root, replies->back().ts);
+    REQUIRE(h.store.unreadThreads() > 0);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    const Ts lastRead = card->lastRead();
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    CHECK_FALSE(card->unread());
+    auto done = std::move(rb.pendingMarkAll);
+    rb.pendingMarkAll = {};
+    done(false);
+    pump();
+    CHECK_STR(page.statusText(), "Couldn't mark threads as read. Try again later.");
+    card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->lastRead() == lastRead);
+    CHECK(h.store.unreadThreads() > 0);
+    CHECK(page.markAllButton()->enabled());
+    // Reopening reads the authoritative backend cursor: still unread.
+    page.open();
+    waitForThreads(page);
+    auto *reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK(reopened->unread());
+    CHECK(reopened->lastRead() == lastRead);
+    CHECK(h.store.unreadThreads() > 0);
+    // Retrying succeeds through the backend and clears the thread again.
+    page.markAllRead();
+    REQUIRE(rb.calls == 2);
+    pump();
+    CHECK(h.store.unreadThreads() == 0);
+    reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK_FALSE(reopened->unread());
+    page.open();
+    waitForThreads(page);
+    reopened = findCard(page, conv, root);
+    REQUIRE(reopened != nullptr);
+    CHECK_FALSE(reopened->unread());
+}
+
+TEST("threads page: a reload or clear invalidates an in-flight Mark all failure") {
+    struct Holding : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        prim::Fn<void(bool)> pendingMarkAll;
+        void markAllThreadsRead(prim::Fn<void(bool)> done) override {
+            pendingMarkAll = std::move(done);
+        }
+    };
+    Harness h;
+    Holding rb{h.store, app().platform()};
+    screens::Context ctx{app(), h.store, rb, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ThreadsPage page(ctx, h.sh->avatars(), h.sh->drafts(), nullptr);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    const auto markUnread = [&](size_t i) {
+        const ConvRef conv    = page.card(i).conv();
+        const Ts      root    = page.card(i).root();
+        const auto   *replies = h.store.replies(conv, root);
+        REQUIRE(replies && !replies->empty());
+        REQUIRE(rb.canMarkThreadUnread(conv, root));
+        rb.markThreadUnread(conv, root, replies->back().ts);
+    };
+    markUnread(0);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0 && page.card(0).unread());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    auto first = std::move(rb.pendingMarkAll);
+    page.open();
+    waitForThreads(page);
+    first(false);
+    pump();
+    CHECK_STR(page.statusText(), "");
+
+    markUnread(0);
+    page.open();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0 && page.card(0).unread());
+    page.markAllRead();
+    REQUIRE(bool(rb.pendingMarkAll));
+    auto second = std::move(rb.pendingMarkAll);
+    page.clear();
+    second(false);
+    pump();
+    CHECK(page.cardCount() == 0);
+    CHECK_STR(page.statusText(), "");
+}
+
+TEST("threads page: cards follow live replies and arrivals") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    shell::ThreadsPage::Card &card = page.card(0);
+    const ConvRef             conv = card.conv();
+    const Ts                  root = card.root();
+    REQUIRE(card.replyRows() == 3);
+    REQUIRE(card.moreLink() != nullptr);
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 1 more reply");
+    const UserRef jonas = h.store.findUser("U0JONAS");
+    const UserRef tomas = h.store.findUser("U0TOMAS");
+    REQUIRE(jonas != kNoUser && tomas != kNoUser);
+    const std::string jonasName(h.store.user(jonas).label());
+    const std::string before  = card.participants();
+    CHECK(before.find(jonasName) == std::string::npos);
+    const Ts oldLatest = h.store.findMessage(conv, root)->latestReply;
+
+    // A live reply through the Store: loaded thread Append + root Update.
+    Message fresh;
+    fresh.ts       = oldLatest + 60000000;
+    fresh.threadTs = root;
+    fresh.user     = jonas;
+    fresh.text     = "live reply from the store";
+    const Ts freshTs = fresh.ts;
+    h.store.addMessage(conv, std::move(fresh));
+    CHECK(card.replyRows() == 3);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    CHECK(card.participants().find(jonasName) != std::string::npos);
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 2 more replies");
+    CHECK(page.markAllButton()->enabled());
+#ifdef MSGA_HAVE_MESSAGES
+    auto *replies = static_cast<screens::MessageList *>(card.replyList());
+    REQUIRE(replies != nullptr);
+    REQUIRE(replies->message(freshTs) != nullptr);
+    CHECK_STR(replies->message(freshTs)->text, "live reply from the store");
+#endif
+
+    // An unloaded thread's reply: the root was counted, then Store::announceReply
+    // (ChangeKind::Arrived) carries the message during the callback.
+    Message arrival;
+    arrival.ts       = freshTs + 60000000;
+    arrival.threadTs = root;
+    arrival.user     = tomas;
+    arrival.text     = "arrived without loading the thread";
+    h.store.updateMessage(conv, root, [&](Message &r) {
+        ++r.replyCount;
+        r.latestReply = std::max(r.latestReply, arrival.ts);
+        if (r.replyUsers.size() < 5 &&
+            std::find(r.replyUsers.begin(), r.replyUsers.end(), arrival.user) ==
+                r.replyUsers.end())
+            r.replyUsers.push_back(arrival.user);
+    });
+    const Ts arrivalTs = arrival.ts;
+    h.store.announceReply(conv, arrival);
+    CHECK(card.replyRows() == 3);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    CHECK_STR(card.moreLink()->accessibleName(), "Show 3 more replies");
+    CHECK(card.participants() != before);
+    CHECK(card.participants().find("and 1 others") != std::string::npos);
+#ifdef MSGA_HAVE_MESSAGES
+    REQUIRE(replies->message(arrivalTs) != nullptr);
+    CHECK_STR(replies->message(arrivalTs)->text, "arrived without loading the thread");
+#endif
+}
+
+TEST("threads page: a remote thread read clears the pill without hiding the card") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &card = page.card(0);
+    const ConvRef conv = card.conv();
+    const Ts      root = card.root();
+    const Ts oldLatest = h.store.findMessage(conv, root)->latestReply;
+    Message reply;
+    reply.ts       = oldLatest + 60000000;
+    reply.threadTs = root;
+    reply.user     = h.store.findUser("U0JONAS");
+    reply.text     = "live reply";
+    const Ts replyTs = reply.ts;
+    h.store.addMessage(conv, std::move(reply));
+    REQUIRE(card.unread());
+    REQUIRE(card.newPill()->visible());
+    CHECK(page.markAllButton()->enabled());
+    page.setUnreadOnly(true);
+    REQUIRE(card.visible());
+    // An older cursor does not move the card back.
+    h.store.threadRead(conv, root, oldLatest);
+    CHECK(card.unread());
+    CHECK(card.newPill()->visible());
+    // The newest reply read from another client: the pill goes, the card
+    // stays where the filter had it until the next load or toggle.
+    h.store.threadRead(conv, root, replyTs);
+    CHECK_FALSE(card.unread());
+    CHECK_FALSE(card.newPill()->visible());
+    CHECK(card.visible());
+    CHECK_FALSE(page.markAllButton()->enabled());
+}
+
+TEST("threads page: deleting the newest reply recomputes reads; deleting the root removes the card") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &first = page.card(0);
+    const ConvRef conv = first.conv();
+    const Ts      root = first.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    const Ts newest = replies->back().ts;
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, newest);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    CHECK(card->lastRead() == newest - 1);
+
+    Message extra;
+    extra.ts       = newest + 60000000;
+    extra.threadTs = root;
+    extra.user     = h.store.findUser("U0JONAS");
+    extra.text     = "newest reply";
+    const Ts extraTs = extra.ts;
+    h.store.addMessage(conv, std::move(extra));
+    CHECK(card->unread());
+    CHECK_STR(card->moreLink()->accessibleName(), "Show 2 more replies");
+    Ts observedRead = 0;
+    const auto obs = h.store.observe(conv, [&](const Change &ch) {
+        if (ch.kind == ChangeKind::ThreadRead && ch.thread == root)
+            observedRead = ch.ts;
+    });
+    REQUIRE(h.store.removeMessage(conv, extraTs));
+    CHECK(card->unread());
+    CHECK(card->replyRows() == 3);
+    CHECK_STR(card->moreLink()->accessibleName(), "Show 1 more reply");
+#ifdef MSGA_HAVE_MESSAGES
+    auto *list = static_cast<screens::MessageList *>(card->replyList());
+    REQUIRE(list != nullptr);
+    CHECK(list->message(extraTs) == nullptr);
+    REQUIRE(list->message(newest) != nullptr);
+#endif
+    card->markRead();
+    CHECK_FALSE(card->unread());
+    CHECK_FALSE(card->newPill()->visible());
+    CHECK(observedRead == newest); // not the deleted reply's ts
+    h.store.unobserve(obs);
+
+    // Deleting the thread root drops its card and updates the filter/button.
+    REQUIRE(h.store.removeMessage(conv, root));
+    CHECK(page.cardCount() == 0);
+    CHECK(page.shownCount() == 0);
+    CHECK_FALSE(page.markAllButton()->enabled());
+}
+
+TEST("threads page: leaving the page cancels a pending fixed-card click") {
+    Harness h;
+    h.sh->showPage(shell::Shell::Page::Threads);
+    shell::ThreadsPage &page = *h.sh->threadsPage();
+    waitForThreads(page);
+    REQUIRE(page.cardCount() > 0);
+    auto &first = page.card(0);
+    const ConvRef conv = first.conv();
+    const Ts      root = first.root();
+    const auto   *replies = h.store.replies(conv, root);
+    REQUIRE(replies && !replies->empty());
+    REQUIRE(h.backend.canMarkThreadUnread(conv, root));
+    h.backend.markThreadUnread(conv, root, replies->back().ts);
+    page.open();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, root);
+    REQUIRE(card != nullptr);
+    REQUIRE(card->unread());
+    auto *rootList = static_cast<screens::MessageList *>(card->rootList());
+    REQUIRE(rootList != nullptr);
+    pump(4);
+    REQUIRE(rootList->list().viewFor(0) != nullptr);
+    const ui::RectF  r  = rootList->list().viewFor(0)->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, rootList->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    rootList->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, rootList->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    rootList->onEvent(up);
+    CHECK(rootList->fixedClickPending());
+    const Ts lastRead = card->lastRead();
+    h.sh->showPage(shell::Shell::Page::Activity);
+    REQUIRE(h.sh->pageOpen(shell::Shell::Page::Activity));
+    // Hidden with the page: the delayed open is cancelled, not merely due later.
+    CHECK_FALSE(rootList->fixedClickPending());
+    pump(10);
+    CHECK(h.sh->pageOpen(shell::Shell::Page::Activity));
+    CHECK_FALSE(h.sh->threadOpen());
+    CHECK(card->unread());
+    CHECK(card->newPill()->visible());
+    CHECK(card->lastRead() == lastRead);
 }
 
 // ── The Activity page ───────────────────────────────────────────────────────
@@ -5178,6 +5818,68 @@ TEST("overview: Activity retains last good snapshot across failure and retry") {
     CHECK(page.statusText().empty());
 }
 
+TEST("overview: Activity refresh rebuilds rows for the new items") {
+    struct Controlled : fake::FakeBackend {
+        using FakeBackend::FakeBackend;
+        std::vector<ActivityDone> pending;
+        void loadActivity(ActivityFilter, bool, std::string, ActivityDone done) override {
+            pending.push_back(std::move(done));
+        }
+        void finish(bool ok, size_t n, const char *error = "") {
+            REQUIRE(!pending.empty());
+            auto done = std::move(pending.front());
+            pending.erase(pending.begin());
+            ActivityFeed feed;
+            if (!ok) {
+                feed.error = error;
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    ActivityItem item;
+                    item.conv   = store().findConversation("C0DESIGN");
+                    item.ts     = model::Ts(1793818271076489) + model::Ts(i) * 1000000;
+                    item.unread = i == 0;
+                    item.count  = i == 0 ? 2 : 0;
+                    feed.items.push_back(std::move(item));
+                }
+            }
+            done(ok, std::move(feed));
+        }
+    };
+    Harness            h;
+    Controlled         backend{h.store, app().platform()};
+    screens::Context   ctx{app(), h.store, backend, h.ctx.images, {}, {}, {}, {}, {}};
+    shell::ActivityPage page(ctx, h.sh->avatars());
+    page.open();
+    backend.finish(true, 3);
+    REQUIRE(page.itemCount() == 3);
+    CHECK(page.rowCount() == 3);
+    CHECK(page.row(0).unread());
+    page.row(0).refreshLook();
+    page.toggleRead(0);
+    CHECK_FALSE(page.item(0).unread);
+
+    // A second successful refresh with fewer items replaces the old rows,
+    // instead of appending duplicates that index past the new items.
+    page.open();
+    backend.finish(true, 1);
+    REQUIRE(page.itemCount() == 1);
+    CHECK(page.rowCount() == 1);
+    page.row(0).refreshLook();
+    page.toggleRead(0);
+    CHECK_FALSE(page.item(0).unread);
+
+    // A failed refresh keeps the rows, and a retry rebuilds them in place.
+    page.open();
+    backend.finish(false, 0, "ratelimited");
+    CHECK(page.itemCount() == 1);
+    CHECK(page.rowCount() == 1);
+    page.retry();
+    backend.finish(true, 2);
+    REQUIRE(page.itemCount() == 2);
+    CHECK(page.rowCount() == 2);
+    page.row(1).refreshLook();
+}
+
 TEST("overview: Threads refresh is single-flight and retries failures") {
     struct Controlled : fake::FakeBackend {
         using FakeBackend::FakeBackend;
@@ -5312,11 +6014,31 @@ struct LiveFake : fake::FakeBackend {
             onLoadThread(c, root);
         fake::FakeBackend::loadThread(c, root, std::move(done));
     }
+    void loadActivity(
+        ActivityFilter filter, bool unreadOnly, std::string cursor, ActivityDone done
+    ) override {
+        if (onLoadActivity)
+            onLoadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+        else
+            fake::FakeBackend::loadActivity(filter, unreadOnly, std::move(cursor), std::move(done));
+    }
     void loadHistory(ConvRef c, Ts before, Done done) override {
         if (onLoadHistory)
             onLoadHistory(c, before, std::move(done));
         else
             fake::FakeBackend::loadHistory(c, before, std::move(done));
+    }
+    void loadBookmarks(ConvRef c, BookmarksDone done) override {
+        if (onLoadBookmarks)
+            onLoadBookmarks(c, std::move(done));
+        else
+            fake::FakeBackend::loadBookmarks(c, std::move(done));
+    }
+    void lookUpWorkflow(const std::string &trigger, prim::Fn<void(WorkflowLink)> done) override {
+        if (onLookUpWorkflow)
+            onLookUpWorkflow(trigger, std::move(done));
+        else
+            fake::FakeBackend::lookUpWorkflow(trigger, std::move(done));
     }
 #ifdef MSGA_MULTIBACKEND
     // A service's own links (Mattermost's): taken when this says so.
@@ -5328,7 +6050,10 @@ struct LiveFake : fake::FakeBackend {
     std::vector<SearchHit>                                 searchHits;
     prim::Fn<void(ConvRef, Ts, MessageDone)>               onLookupMessage;
     prim::Fn<void(ConvRef, Ts, Done)>                      onLoadHistory;
+    prim::Fn<void(ConvRef, BookmarksDone)>                 onLoadBookmarks;
+    prim::Fn<void(const std::string &, prim::Fn<void(WorkflowLink)>)> onLookUpWorkflow;
     prim::Fn<void(ConvRef, Ts)>                            onLoadThread;
+    prim::Fn<void(ActivityFilter, bool, std::string, ActivityDone)> onLoadActivity;
     prim::Fn<void(const std::string &, std::string, Done)> onFileDownload;
     std::string                                            requestedFile;
     File                                                   fileForLink;
@@ -5407,8 +6132,9 @@ struct TwoWorkspaces {
     // Simulates a restart: a fresh Shell (and window) over the same Stores,
     // loading whatever `notifyPath` has on disk.
     void restart(const std::string &notifyPath) {
-        sh->detachWorkspace(kKeyA);
-        sh->detachWorkspace(kKeyB);
+        // A process restart keeps OS notification routes for the next launch.
+        sh->detachWorkspace(kKeyA, true);
+        sh->detachWorkspace(kKeyB, true);
         sh.reset();
         win.reset();
         plat::WindowDesc d;
@@ -7135,6 +7861,194 @@ TEST("saved page: a right click on a message that is gone says so") {
     CHECK_STR(s.w.sh->errorBanner()->text(), "Couldn't find the message.");
 }
 
+TEST("saved page: a pending menu after removing its card does not open or change the Store") {
+    ColdSaved s;
+    s.rightClick(0);
+    REQUIRE(bool(s.asked));
+    auto answer = std::exchange(s.asked, {});
+    s.w.sh->savedPage()->remove(0);
+    pump();
+    answer(true, s.message(s.old));
+    pump();
+    CHECK(s.w.win->topPopup() == nullptr);
+    CHECK(s.w.a.findMessage(s.conv, s.old) == nullptr);
+    CHECK_FALSE(s.w.sh->errorBanner()->visible());
+}
+
+TEST("saved page: a pending menu after a refresh does not open or change the Store") {
+    ColdSaved s;
+    s.rightClick(0);
+    REQUIRE(bool(s.asked));
+    auto answer = std::exchange(s.asked, {});
+    s.w.sh->savedPage()->open();
+    pump();
+    answer(true, s.message(s.old));
+    pump();
+    CHECK(s.w.win->topPopup() == nullptr);
+    CHECK(s.w.a.findMessage(s.conv, s.old) == nullptr);
+    CHECK_FALSE(s.w.sh->errorBanner()->visible());
+}
+
+TEST("activity page: a pending menu after a refresh does not open or change the Store") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      old  = w.a.conversation(conv).messages.front().ts - 1000000000;
+    w.fa.onLoadActivity = [&](
+                              model::Backend::ActivityFilter, bool, std::string, model::Backend::ActivityDone done
+                          ) {
+        model::Backend::ActivityFeed feed;
+        model::Backend::ActivityItem it;
+        it.kind        = model::Backend::ActivityItem::Kind::Dm;
+        it.conv        = conv;
+        it.ts          = old;
+        it.key         = "k";
+        it.message.ts  = old;
+        it.message.user = w.a.me;
+        it.message.text = "old activity";
+        feed.items.push_back(std::move(it));
+        done(true, std::move(feed));
+    };
+    std::vector<model::Backend::MessageDone> lookups;
+    w.fa.onLookupMessage = [&](ConvRef, Ts, model::Backend::MessageDone done) {
+        lookups.push_back(std::move(done));
+    };
+    w.sh->showPage(shell::Shell::Page::Activity);
+    auto &page = *w.sh->activityPage();
+    REQUIRE(until([&] { return page.itemCount() == 1; }));
+    pump(4);
+    const ui::RectF r = page.row(0).windowRect();
+    auto           *h = app().platform().testHooks();
+    h->injectPointerMove(w.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+    h->injectButton(w.win->native(), plat::Button::Right, true);
+    h->injectButton(w.win->native(), plat::Button::Right, false);
+    pump(4);
+    REQUIRE(lookups.size() == 1);
+    auto answer = std::move(lookups.front());
+    page.open(); // refresh while the lookup is pending
+    pump(4);
+    Message m;
+    m.ts   = old;
+    m.user = w.a.me;
+    m.text = "old activity";
+    answer(true, std::move(m));
+    pump(6);
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK(w.a.findMessage(conv, old) == nullptr);
+    CHECK_FALSE(w.sh->errorBanner()->visible());
+}
+
+TEST("activity and saved pages: an open message menu survives a rebuild and closes with the page") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("C0DESIGN");
+    const Ts      ts   = w.a.conversation(conv).messages.back().ts;
+    const auto rightClick = [&](ui::View *v) {
+        const ui::RectF r = v->windowRect();
+        auto           *h = app().platform().testHooks();
+        h->injectPointerMove(w.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+        h->injectButton(w.win->native(), plat::Button::Right, true);
+        h->injectButton(w.win->native(), plat::Button::Right, false);
+        until([&] { return w.win->topPopup() != nullptr; });
+        return static_cast<ui::Menu *>(w.win->topPopup());
+    };
+    const auto pick = [&](ui::Menu *m, std::string_view label) {
+        REQUIRE(m != nullptr);
+        const auto &items = m->items();
+        const auto  it    = std::find_if(items.begin(), items.end(), [&](const ui::MenuItem &i) {
+            return i.label == label;
+        });
+        REQUIRE(it != items.end());
+        m->setCurrent(int(it - items.begin()));
+        ui::Event enter{ui::EventType::KeyDown};
+        enter.key = plat::Key::Enter;
+        m->onEvent(enter);
+        pump();
+    };
+    // Saved page: a rebuild from a list change keeps the open menu's action
+    // working instead of leaving a visible but dead popup.
+    w.a.setSavedItem(conv, ts, true, 0, 5);
+    w.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    shell::SavedPage &saved = *w.sh->savedPage();
+    REQUIRE(saved.cardCount() == 1);
+    ui::Menu *menu = rightClick(saved.card(0));
+    REQUIRE(menu != nullptr);
+    const Ts other = w.a.conversation(conv).messages.front().ts;
+    REQUIRE(other != ts);
+    w.a.setSavedItem(conv, other, true, 0, 5);
+    pump(); // queued rebuild replaces the cards under the open menu
+    CHECK(w.win->topPopup() == menu);
+    pick(menu, "Pin to channel");
+    const auto *pinned = w.a.findMessage(conv, ts);
+    REQUIRE(pinned != nullptr);
+    CHECK(pinned->pinned);
+    // Hiding the page closes the menu rather than leaving it visible and dead.
+    w.sh->showPage(shell::Shell::Page::Saved);
+    pump();
+    REQUIRE(saved.cardCount() >= 2);
+    menu = rightClick(saved.card(0));
+    REQUIRE(menu != nullptr);
+    w.sh->showPage(shell::Shell::Page::Activity);
+    pump();
+    CHECK(w.win->topPopup() == nullptr);
+}
+
+
+#ifdef MSGA_HAVE_MESSAGES
+TEST("saved page: closing a message menu keeps the conversation's reading anchor") {
+    Harness h;
+    const ConvRef design = h.conv("C0DESIGN");
+    const ConvRef eng    = h.conv("C0ENG");
+    REQUIRE(design != kNoConv && eng != kNoConv);
+    auto *list = static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(list != nullptr);
+    h.sh->open(design);
+    pump(10);
+    REQUIRE(list->list().canScroll());
+    int anchorIndex = -1;
+    for (int i = int(list->items().size()) / 3; i < int(list->items().size()); ++i) {
+        using Kind = screens::MessageList::ItemKind;
+        if (list->items()[size_t(i)].kind == Kind::Message) {
+            anchorIndex = i;
+            break;
+        }
+    }
+    REQUIRE(anchorIndex >= 0);
+    const Ts anchorTs = list->items()[size_t(anchorIndex)].ts;
+    list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!list->list().pinned());
+    // Save that anchor by leaving for another conversation.
+    h.sh->open(eng);
+    pump(6);
+    const Ts savedTs = h.store.conversation(design).messages.back().ts;
+    REQUIRE(savedTs != anchorTs);
+    h.backend.setSaved(design, savedTs, true);
+    pump(4);
+    h.sh->showPage(shell::Shell::Page::Saved);
+    pump(10);
+    shell::SavedPage &saved = *h.sh->savedPage();
+    REQUIRE(saved.cardCount() == 1);
+    const ui::RectF r = saved.card(0)->windowRect();
+    auto           *hooks = app().platform().testHooks();
+    hooks->injectPointerMove(h.win->native(), {r.x + r.w / 2, r.y + r.h / 2});
+    hooks->injectButton(h.win->native(), plat::Button::Right, true);
+    hooks->injectButton(h.win->native(), plat::Button::Right, false);
+    REQUIRE(until([&] { return h.win->topPopup() != nullptr; }));
+    // Hiding the page closes the menu and clears its hidden fixed list.
+    h.sh->showPage(shell::Shell::Page::Activity);
+    pump(8);
+    CHECK(h.win->topPopup() == nullptr);
+    h.sh->open(design);
+    pump(10);
+    REQUIRE(list->conversation() == design);
+    CHECK_FALSE(list->list().pinned());
+    const int first = list->list().firstVisible();
+    REQUIRE(first >= 0 && size_t(first) < list->items().size());
+    CHECK(list->items()[size_t(first)].ts == anchorTs);
+    CHECK(first == anchorIndex);
+}
+#endif
+
 TEST("message jumps: a permalink without thread metadata can still reach a cold reply") {
     TwoWorkspaces w;
     const ConvRef conv   = w.a.findConversation("C0DESIGN");
@@ -7280,6 +8194,76 @@ TEST("message jumps: a thread root beyond five pages asks before continuing") {
     REQUIRE(until([&] { return showsJump(list, target); }));
     CHECK(asked >= 7);
     CHECK_FALSE(w.sh->threadOpen());
+}
+
+TEST("message jumps: an old thread's root opens quietly once the thread is shown") {
+    TwoWorkspaces w;
+    const ConvRef conv = w.a.findConversation("D0MIRA");
+    REQUIRE(conv != kNoConv);
+    REQUIRE(!w.a.conversation(conv).messages.empty());
+    w.sh->open(conv);
+    pump();
+    const Ts front  = w.a.conversation(conv).messages.front().ts;
+    const Ts target = front - 210000000;
+    // A followed thread whose root is older than the channel's loaded
+    // history (a detached root), so the Threads card has it while its channel
+    // still has older pages to walk.
+    Message root;
+    root.ts          = target;
+    root.threadTs    = target;
+    root.user        = w.a.me;
+    root.text        = "An old thread root";
+    root.replyCount  = 1;
+    root.latestReply = target + 1000000;
+    root.replyUsers  = {w.a.me};
+    Message reply;
+    reply.ts       = target + 1000000;
+    reply.threadTs = target;
+    reply.user     = w.a.me;
+    reply.text     = "An old reply";
+    w.a.setThreadRoot(conv, std::move(root));
+    std::vector<Message> oldReplies;
+    oldReplies.push_back(std::move(reply));
+    w.a.addPage(conv, std::move(oldReplies));
+    std::vector<std::vector<Message>> older;
+    for (int page = 0; page < 7; ++page) {
+        std::vector<Message> p;
+        for (int i = 0; i < 30; ++i) {
+            Message m;
+            m.ts   = front - (page * 30 + 30 - i) * 1000000;
+            m.user = w.a.me;
+            m.text = "older";
+            p.push_back(std::move(m));
+        }
+        older.push_back(std::move(p));
+    }
+    int asked = 0, completed = 0;
+    w.fa.onLoadHistory = [&](ConvRef c, Ts, model::Backend::Done done) {
+        ++asked;
+        app().platform().post([&, c, done = std::move(done)]() mutable {
+            if (!older.empty()) {
+                w.a.addPage(c, std::move(older.front()));
+                older.erase(older.begin());
+            }
+            const bool more = !older.empty();
+            w.a.updateConversation(c, [more](Conversation &x) { x.hasMoreBefore = more; });
+            if (done) done(true, {});
+            ++completed;
+        });
+    };
+    w.sh->showPage(shell::Shell::Page::Threads);
+    auto &page = *w.sh->threadsPage();
+    waitForThreads(page);
+    auto *card = findCard(page, conv, target);
+    REQUIRE(card != nullptr);
+    auto *open = static_cast<ui::Clickable *>(card->openThreadLink());
+    REQUIRE(open != nullptr);
+    w.a.updateConversation(conv, [](Conversation &c) { c.hasMoreBefore = true; });
+    open->activate();
+    REQUIRE(until([&] { return completed >= 5; }));
+    CHECK(asked == 5);
+    CHECK(w.win->topPopup() == nullptr);
+    CHECK(w.sh->threadOpen());
 }
 
 TEST("message jumps: a cold reply inside the loaded history opens its thread without asking") {
@@ -8132,6 +9116,141 @@ TEST("notifications: a new DM, mention or followed reply asks for attention, unf
     }));
 }
 
+TEST("notifications: once until read suppresses repeat attention bounces") {
+    TwoWorkspaces w;
+    auto         *hooks = app().platform().testHooks();
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "first");
+    pump();
+    REQUIRE(lastNotification(nullptr) > before);
+    const uint64_t first = lastNotification(nullptr);
+    bool           asked = false;
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked); // the first alert was with attention off
+    // The same unread DM's next message is suppressed before bounces.
+    w.settings.requestAttention = true;
+    w.post(w.b, "D0MIRA", "second while unread");
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Reading lifts the hold; a later message alerts and bounces again.
+    const ConvRef dm = w.b.findConversation("D0MIRA");
+    w.b.markRead(dm, w.b.conversation(dm).latest);
+    pump();
+    w.post(w.b, "D0MIRA", "after read");
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
+}
+
+TEST("notifications: once until read is not claimed without a delivery path") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = false;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "quiet while notifications are off");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // Turning notifications on must alert the same unread DM at once: the
+    // earlier silent message did not consume the once-until-read claim.
+    w.settings.notifications = true;
+    w.post(w.b, "D0MIRA", "first after notifications are on");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: once until read is not claimed for silent popup-off messages") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = true;
+    w.settings.notifyPopups        = false;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = false;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "silent config");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // Enabling popups must alert this still-unread DM: the silent message
+    // did not consume the once-until-read claim.
+    w.settings.notifyPopups = true;
+    w.post(w.b, "D0MIRA", "first with popups");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a deferred alert that pauses does not keep its claim") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = true;
+    w.settings.notifyPopups        = true;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = false;
+    const UserRef who = b.internUser("U0LATEDEAD");
+    Message       first;
+    first.ts   = b.conversation(general).latest + 1000;
+    first.user = who;
+    first.text = "deferred while names resolve";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(general, std::move(first));
+    // Pause before the deferred name lookup ends: the alert is not delivered.
+    b.user(b.me).dnd = true;
+    b.usersChanged(b.me);
+    User known;
+    known.id       = "U0LATEDEAD";
+    known.name     = "late";
+    known.realName = "Late Person";
+    b.addUser(std::move(known));
+    b.usersChanged(who);
+    for (int i = 0; i < 50; ++i)
+        app().pump(10);
+    CHECK(lastNotification(nullptr) == before);
+    // Resuming DND: the paused message is not replayed, but the failed
+    // deferred attempt must not suppress a fresh message in the same spot.
+    b.user(b.me).dnd = false;
+    b.usersChanged(b.me);
+    w.post(b, "C0GENERAL", "fresh after resume");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: once until read is not claimed when attention cannot fire") {
+    TwoWorkspaces w;
+    auto         *hooks = app().platform().testHooks();
+    plat::Event   e;
+    e.type   = plat::EventType::FocusIn;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = false;
+    w.settings.requestAttention    = true;
+    const uint64_t before          = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "focused with notifications off");
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    bool asked = false;
+    REQUIRE(hooks->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Same held unread DM still alerts once notifications are on.
+    w.settings.notifications = true;
+    w.post(w.b, "D0MIRA", "first after notifications are on");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
 TEST("notifications: read conversations and threads take theirs back, others stay") {
     TwoWorkspaces                      w;
     Store                             &b       = w.b;
@@ -8204,6 +9323,543 @@ TEST("notifications: read conversations and threads take theirs back, others sta
     REQUIRE(until([&] { return b.conversation(dm).lastRead >= b.conversation(dm).latest; }));
     pump();
     CHECK(!shown(direct));
+}
+
+TEST("notifications: a message read before its picture decodes never shows up") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    // A fresh picture path means this Shell has not decoded it yet: the
+    // notification waits for the worker, like a first avatar in real use.
+    const std::string dir = base::test::makeTempDir("msga_notify_");
+    REQUIRE(!dir.empty());
+    std::string bytes;
+    REQUIRE(file::readAll(std::string(MSGA_TEST_ASSETS) + "/avatars/mira.png", &bytes));
+    const std::string path = file::join(dir, "late.png");
+    REQUIRE(file::writeAtomic(path, bytes, 0600));
+    User late;
+    late.id     = "U0LATEPIC";
+    late.name   = "late";
+    late.avatar = path;
+    const UserRef who = b.addUser(std::move(late));
+    Message m;
+    m.ts   = b.conversation(dm).latest + 1000;
+    m.user = who;
+    m.text = "read before the picture";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(dm, std::move(m));
+    // Still no loop turn: the notification is waiting for the author's
+    // picture. Read the DM before it can arrive.
+    b.markRead(dm, b.conversation(dm).latest);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: a pending notification for a detached workspace never shows up") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    const std::string dir = base::test::makeTempDir("msga_notify_detach_");
+    REQUIRE(!dir.empty());
+    std::string bytes;
+    REQUIRE(file::readAll(std::string(MSGA_TEST_ASSETS) + "/avatars/mira.png", &bytes));
+    const std::string path = file::join(dir, "late.png");
+    REQUIRE(file::writeAtomic(path, bytes, 0600));
+    User late;
+    late.id     = "U0LATEPIC2";
+    late.name   = "late";
+    late.avatar = path;
+    const UserRef who = b.addUser(std::move(late));
+    Message m;
+    m.ts   = b.conversation(dm).latest + 1000;
+    m.user = who;
+    m.text = "detached before the picture";
+    const uint64_t before = lastNotification(nullptr);
+    b.addMessage(dm, std::move(m));
+    // The notification is still waiting for the picture: the workspace
+    // leaves before it can be shown.
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: detaching a workspace withdraws its shown notifications and routes") {
+    const std::string dir = base::test::makeTempDir("msga_notify_detach_routes_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces  w(path);
+    Store         &b      = w.b;
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "detach me");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    auto                              shown = [&](uint64_t x) {
+        return app().platform().testHooks()->notificationProbe(x, &n);
+    };
+    REQUIRE(shown(id));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) != std::string::npos;
+    }));
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(!shown(id));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+}
+
+TEST("notifications: removing an unattached workspace withdraws its routes") {
+    const std::string dir = base::test::makeTempDir("msga_notify_unattached_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b      = w.b;
+    const uint64_t    before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "remove my route later");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    auto                              shown = [&](uint64_t x) {
+        return app().platform().testHooks()->notificationProbe(x, &n);
+    };
+    REQUIRE(shown(id));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) != std::string::npos;
+    }));
+    // A restart keeps the notification and route, but this Shell only
+    // attaches the other workspace: the key stays known from notifications.json.
+    w.sh->detachWorkspace(kKeyB, true);
+    pump();
+    CHECK(shown(id));
+    // Removing that unattached workspace still withdraws it and forgets the route.
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(!shown(id));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+}
+
+TEST("notifications: a thread reply read while its names resolve never alerts") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      ts      = root + 5000;
+    const UserRef who     = b.internUser("U0LATE");
+    Message       reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = who;
+    reply.text     = "thread news";
+    w.fb.followedRoot = root;
+    const uint64_t before = lastNotification(nullptr);
+    REQUIRE(b.user(who).placeholder);
+    b.announceReply(general, reply);
+    // The author is a placeholder: the alert waits for their name. Meanwhile
+    // the thread is read (here or on another client) up to the reply.
+    b.threadRead(general, root, ts);
+    // Resolve the name so the pending timer re-enters the gates at once.
+    User known;
+    known.id       = "U0LATE";
+    known.name     = "late";
+    known.realName = "Late Person";
+    b.addUser(std::move(known));
+    b.usersChanged(who);
+    for (int i = 0; i < 50 && lastNotification(nullptr) == before; ++i)
+        app().pump(10);
+    CHECK(lastNotification(nullptr) == before);
+}
+
+TEST("notifications: system lines in a channel never alert") {
+    TwoWorkspaces w;
+    Store        &a       = w.a;
+    const ConvRef general = a.findConversation("C0GENERAL");
+    const uint64_t before = lastNotification(nullptr);
+    Message        join;
+    join.ts   = a.conversation(general).latest + 1000;
+    join.user = a.findUser("U0MIRA");
+    join.text = "joined the channel";
+    join.extras().subtype = "channel_join";
+    a.addMessage(general, std::move(join));
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    Message topic;
+    topic.ts   = a.conversation(general).latest + 1000;
+    topic.user = a.findUser("U0MIRA");
+    topic.text = "changed the group topic";
+    topic.extras().subtype = "group_topic";
+    a.addMessage(general, std::move(topic));
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // An ordinary line in the same channel still alerts.
+    w.post(a, "C0GENERAL", "real news");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a thread reply already read on another client does not alert") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      ts      = root + 5000;
+    w.fb.followedRoot     = root;
+    const uint64_t before = lastNotification(nullptr);
+    // The thread cursor moved past the reply (another client or an earlier
+    // open) before the live event reaches the Store.
+    b.threadRead(general, root, ts);
+    Message reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "late live reply";
+    b.announceReply(general, reply);
+    pump();
+    CHECK(lastNotification(nullptr) == before);
+    // A reply past the floor is new news.
+    Message later;
+    later.ts       = ts + 5000;
+    later.threadTs = root;
+    later.user     = b.findUser("U0MIRA");
+    later.text     = "newer live reply";
+    b.announceReply(general, later);
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: channel read takes back broadcast replies, not independent thread replies") {
+    TwoWorkspaces                      w;
+    Store                             &b       = w.b;
+    const ConvRef                      general = b.findConversation("C0GENERAL");
+    plat::TestHooks::NotificationProbe n;
+    auto                               shown = [&](uint64_t id) {
+        return app().platform().testHooks()->notificationProbe(id, &n);
+    };
+    auto next = [&](uint64_t after) {
+        uint64_t id = 0;
+        until([&] { return (id = lastNotification(nullptr)) > after; });
+        return id > after ? id : 0;
+    };
+    const uint64_t before = lastNotification(nullptr);
+    const Ts       root   = b.conversation(general).latest;
+    const UserRef  mira   = b.findUser("U0MIRA");
+    Message        broadcast;
+    broadcast.ts               = root + 5000;
+    broadcast.threadTs         = root;
+    broadcast.user             = mira;
+    broadcast.text             = "broadcast news";
+    broadcast.extras().subtype = "thread_broadcast";
+    b.addMessage(general, std::move(broadcast));
+    pump();
+    const uint64_t broadcastId = next(before);
+    REQUIRE(broadcastId);
+    // A followed thread reply also notifies, but is not a channel row.
+    w.fb.followedRoot = root;
+    Message reply;
+    reply.ts       = root + 6000;
+    reply.threadTs = root;
+    reply.user     = mira;
+    reply.text     = "thread reply";
+    b.announceReply(general, reply);
+    const uint64_t threadId = next(broadcastId);
+    REQUIRE(threadId);
+    // Reading the channel up to the broadcast takes that notification back,
+    // not the independent thread's.
+    b.markRead(general, root + 5000);
+    pump();
+    CHECK(!shown(broadcastId));
+    CHECK(shown(threadId));
+    // A late broadcast event already covered by the channel read is silent.
+    const uint64_t quiet = lastNotification(nullptr);
+    Message        late;
+    late.ts               = root + 4000;
+    late.threadTs         = root;
+    late.user             = mira;
+    late.text             = "late broadcast";
+    late.extras().subtype = "thread_broadcast";
+    b.addMessage(general, std::move(late));
+    pump();
+    CHECK(lastNotification(nullptr) == quiet);
+    // Ordinary top-level messages still notify and are withdrawn by the channel read.
+    Message top;
+    top.ts   = root + 7000;
+    top.user = mira;
+    top.text = "plain top";
+    b.addMessage(general, std::move(top));
+    const uint64_t topId = next(quiet);
+    REQUIRE(topId);
+    b.markRead(general, root + 7000);
+    pump();
+    CHECK(!shown(topId));
+    CHECK(shown(threadId));
+}
+
+TEST("notifications: a closed notification keeps its click route until read") {
+    TwoWorkspaces                      w;
+    Store                             &a       = w.a;
+    const ConvRef                      general = a.findConversation("C0GENERAL");
+    const ConvRef                      design  = a.findConversation("C0DESIGN");
+    plat::TestHooks::NotificationProbe n;
+    auto                               shown = [&](uint64_t id) {
+        return app().platform().testHooks()->notificationProbe(id, &n);
+    };
+    const uint64_t before    = lastNotification(nullptr);
+    const Ts       mentionTs = a.conversation(general).latest + 1000;
+    w.post(a, "C0GENERAL", ("ping <@" + a.user(a.me).id + ">").c_str());
+    pump();
+    REQUIRE(lastNotification(&n) > before);
+    const uint64_t id = lastNotification(nullptr);
+    w.sh->open(design);
+    pump();
+    plat::Event closed;
+    closed.type = plat::EventType::NotificationClosed;
+    closed.id   = id;
+    w.sh->handleAppEvent(closed);
+    pump();
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == general);
+#ifdef MSGA_HAVE_MESSAGES
+    CHECK(static_cast<screens::MessageList *>(w.sh->messagesView())->flashing(mentionTs));
+#endif
+    // The same Closed -> Activated sequence for a thread notification.
+    w.sh->open(design);
+    pump();
+    const Ts root = mentionTs;
+    w.fa.followedRoot = root;
+    Message reply;
+    reply.ts       = root + 1000;
+    reply.threadTs = root;
+    reply.user     = a.findUser("U0MIRA");
+    reply.text     = "closed thread notice";
+    a.announceReply(general, reply);
+    uint64_t threadId = 0;
+    REQUIRE(until([&] { return (threadId = lastNotification(nullptr)) > id; }));
+    closed.id = threadId;
+    w.sh->handleAppEvent(closed);
+    pump();
+    click.id = threadId;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == general);
+    CHECK(w.sh->threadOpen());
+    // Explicit read withdrawal still deletes the route.
+    w.sh->open(design);
+    pump();
+    const uint64_t beforeDm = lastNotification(nullptr);
+    w.post(a, "D0MIRA", "read before clicking");
+    const uint64_t dmNotice = until([&] { return lastNotification(nullptr) > beforeDm; })
+                                  ? lastNotification(nullptr)
+                                  : 0;
+    REQUIRE(dmNotice);
+    const ConvRef dm = a.findConversation("D0MIRA");
+    a.markRead(dm, a.conversation(dm).latest);
+    pump();
+    CHECK(!shown(dmNotice));
+    click.id = dmNotice;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.sh->current() == design);
+}
+
+TEST("notifications: a click on a cold Store waits for its conversation") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const uint64_t before = lastNotification(nullptr);
+    const std::string mention = "ping <@" + b.user(b.me).id + ">";
+    w.post(b, "C0GENERAL", mention.c_str());
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    const Ts target = b.conversation(general).latest;
+    // A cold start before the roster arrives: the Store is empty.
+    b.clear();
+    pump();
+    REQUIRE(b.conversationCount() == 0);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.b);
+    CHECK(w.sh->current() == kNoConv);
+    // The roster arrives later with the target conversation and its message.
+    User          mira;
+    mira.id       = "U0MIRA";
+    mira.name     = "mira";
+    mira.realName = "Mira";
+    const UserRef who = b.addUser(std::move(mira));
+    Conversation fresh;
+    fresh.id       = "C0GENERAL";
+    fresh.name     = "general";
+    fresh.member   = true;
+    fresh.latest   = target;
+    Message m;
+    m.ts   = target;
+    m.user = who;
+    m.text = mention;
+    fresh.messages.push_back(std::move(m));
+    const ConvRef freshRef = b.addConversation(std::move(fresh));
+    pump();
+    CHECK(w.sh->current() == freshRef);
+#ifdef MSGA_HAVE_MESSAGES
+    auto &list = *static_cast<screens::MessageList *>(w.sh->messagesView());
+    CHECK(until([&] { return showsJump(list, target); }));
+#endif
+    // The route was consumed: clicking it again does not navigate.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.a);
+    CHECK(w.sh->current() == w.a.findConversation("C0DESIGN"));
+}
+
+TEST("notifications: a click for a vanished conversation is cleaned up") {
+    const std::string dir = base::test::makeTempDir("msga_notify_stale_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    const int64_t     now  = base::nowSecs();
+    const std::string text = str::concat(
+        {R"({"nextId":43,"entries":[{"id":42,"key":")",
+         kKeyB,
+         R"(","convId":"CGONE","postedAt":)",
+         str::number(now),
+         R"(,"onRead":true}]})"}
+    );
+    REQUIRE(file::writeAtomic(path, text, 0600));
+    TwoWorkspaces w(path);
+    plat::Event   click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = 42;
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(&w.ctx.store() == &w.b);
+    REQUIRE(w.switched.size() == 1);
+    w.sh->saveState();
+    std::string saved;
+    json::Document d;
+    REQUIRE(file::readAll(path, &saved) && d.parse(std::move(saved), nullptr));
+    bool found = false;
+    for (json::Value e : d.root()["entries"])
+        found = found || e["id"].integer() == 42;
+    CHECK(!found);
+    // Not pending either: from another workspace a second click is a no-op.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    pump();
+    const size_t switches = w.switched.size();
+    w.sh->handleAppEvent(click);
+    pump();
+    CHECK(w.switched.size() == switches);
+    CHECK(&w.ctx.store() == &w.a);
+}
+
+TEST("notifications: a stuck pending click expires on its own timer") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_expire_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    const int64_t     now  = base::nowSecs();
+    const std::string route =
+        std::string(R"({"nextId":50,"entries":[{"id":49,"key":")") + kKeyB +
+        R"(","convId":"C0GONE","postedAt":)" + str::number(now) + R"(}]})";
+    REQUIRE(file::writeAtomic(path, route, 0600));
+    TwoWorkspaces w(path);
+    w.show(kKeyB);
+    w.sh->setWorkspaceLive(kKeyB, false);
+    w.sh->setLive(false);
+    w.sh->setPendingNotificationMaxAgeSecsForTest(1);
+    w.sh->activateNotification(49);
+    pump();
+    w.sh->saveState(true);
+    std::string saved;
+    REQUIRE(file::readAll(path, &saved));
+    CHECK(saved.find(R"("id":49)") != std::string::npos);
+    // No Store, roster or window event follows: only the expiry timer can
+    // clear the pending route.
+    const double end = app().nowMs() + 1800;
+    while (app().nowMs() < end)
+        app().pump(10);
+    w.sh->saveState(true);
+    REQUIRE(file::readAll(path, &saved));
+    CHECK(saved.find(R"("id":49)") == std::string::npos);
+}
+
+TEST("notifications: reading a pending click restores the window and clears its route") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_read_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b       = w.b;
+    const ConvRef     general = b.findConversation("C0GENERAL");
+    REQUIRE(w.sh->hideToTray());
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "pending then read");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(app().platform().testHooks()->notificationProbe(id, &n));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    // Click while B is another workspace: the switch is posted, not run yet.
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    // Reading it before the switch callback runs removes the route.
+    b.markRead(general, b.conversation(general).latest);
+    pump();
+    CHECK(w.sh->windowVisible());
+    CHECK(!app().platform().testHooks()->notificationProbe(id, &n));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
+    CHECK(&w.ctx.store() == &w.a);
+}
+
+TEST("notifications: detaching a pending click restores the window and clears its route") {
+    const std::string dir = base::test::makeTempDir("msga_notify_pending_detach_");
+    REQUIRE(!dir.empty());
+    const std::string path = file::join(dir, "notifications.json");
+    TwoWorkspaces     w(path);
+    Store            &b = w.b;
+    REQUIRE(w.sh->hideToTray());
+    const uint64_t before = lastNotification(nullptr);
+    w.post(b, "C0GENERAL", "pending then detached");
+    pump();
+    const uint64_t id = lastNotification(nullptr);
+    REQUIRE(id > before);
+    plat::TestHooks::NotificationProbe n;
+    REQUIRE(app().platform().testHooks()->notificationProbe(id, &n));
+    const std::string idText = str::concat({R"("id":)", str::number(id)});
+    plat::Event click;
+    click.type = plat::EventType::NotificationActivated;
+    click.id   = id;
+    w.sh->handleAppEvent(click);
+    w.sh->detachWorkspace(kKeyB);
+    pump();
+    CHECK(w.sh->windowVisible());
+    CHECK(!app().platform().testHooks()->notificationProbe(id, &n));
+    REQUIRE(until([&] {
+        std::string text;
+        return file::readAll(path, &text) && text.find(idText) == std::string::npos;
+    }));
 }
 
 TEST("notifications: reading a message leaves huddles and reminders alone") {
@@ -8375,6 +10031,188 @@ TEST("reminders: the due notification names the place; its click opens the messa
     lastNotification(&n);
     CHECK_STR(n.body, "You asked to be reminded about a message.");
 }
+
+#ifndef _WIN32
+namespace {
+
+struct ReminderSlack {
+    model::Store                         store;
+    net::Client                          client{app().platform()};
+    std::unique_ptr<slack::SlackBackend> be;
+#ifdef MSGA_HAVE_MESSAGES
+    screens::ImageCache images{app().platform()};
+#else
+    alignas(16) char noImages[16]{};
+#endif
+    std::unique_ptr<screens::Context> ctx;
+    shell::Settings                   settings;
+    std::unique_ptr<ui::Window>       win;
+    std::unique_ptr<shell::Shell>     sh;
+    const std::string                 key = "slack:TREMIND";
+
+    ReminderSlack() {
+        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
+        fakeslack::ctl("POST", "/_ctl/reset");
+        const std::string answers = str::concat(
+            {R"({"auth.test": {"ok": true, "user_id": "UME", "team_id": "T1", "team": "Lumen",
+                 "url": "https://lumen.slack.com/"},
+                "users.list": {"ok": true, "members": [
+                    {"id": "UME", "name": "me", "profile": {"real_name": "Me Myself"}},
+                    {"id": "UMIRA", "name": "mira", "profile": {"real_name": "Mira Okafor"}}],
+                  "response_metadata": {"next_cursor": ""}},
+                "users.conversations": {"ok": true, "channels": [
+                    {"id": "C1", "name": "general", "is_channel": true, "is_member": true}],
+                  "response_metadata": {"next_cursor": ""}},
+                "users.getPresence": {"ok": true, "presence": "active"},
+                "dnd.teamInfo": {"ok": true, "users": {}},
+                "stars.list": {"ok": true, "items": []},
+                "emoji.list": {"ok": true, "emoji": {}},
+                "usergroups.list": {"ok": true, "usergroups": []},
+                "conversations.history": {"ok": true, "messages": [], "has_more": false},
+                "saved.list": {"ok": true, "saved_items": [
+                    {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                     "date_due": )",
+             str::number(base::nowSecs() - 1),
+             R"(, "date_created": 1}]},
+                "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+                    {"type": "message", "ts": "1800000000.000100", "user": "UMIRA",
+                     "text": "the report"}]}})"}
+        );
+        fakeslack::set(answers);
+        slack::Credentials cr;
+        cr.token  = "xoxc-test";
+        cr.cookie = "xoxd-test";
+        cr.teamId = "T1";
+        be        = std::make_unique<slack::SlackBackend>(store, app().platform(), client, cr);
+#ifdef MSGA_HAVE_MESSAGES
+        ctx.reset(new screens::Context{app(), store, *be, images, {}, {}, {}, {}, {}});
+#else
+        ctx.reset(new screens::Context{
+            app(), store, *be, *reinterpret_cast<screens::ImageCache *>(noImages), {}, {}, {}, {}, {}
+        });
+#endif
+        plat::WindowDesc d;
+        d.size        = {1200, 800};
+        d.decorations = plat::Decorations::Custom;
+        win           = std::make_unique<ui::Window>(d);
+        sh            = std::make_unique<shell::Shell>(*ctx, *win, settings, std::string());
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            return sh->notifyReminderDue(key, store, c, ts);
+        };
+    }
+    ~ReminderSlack() {
+        sh.reset();
+        ctx.reset();
+        be.reset();
+        base::test::unsetEnv("MSGA_SLACK_TEST_SPEEDUP");
+    }
+    bool connect() {
+        bool called = false, ok = false;
+        be->connect([&](bool o, const std::string &) {
+            called = true;
+            ok     = o;
+        });
+        return until([&] { return called && !be->connecting(); }, 5000) && ok;
+    }
+    uint64_t lastNotification(plat::TestHooks::NotificationProbe *out = nullptr) {
+#ifdef MSGA_HAVE_MESSAGES
+        until([&] { return images.pending() == 0; });
+#endif
+        plat::TestHooks *hooks = app().platform().testHooks();
+        const uint64_t   last  = hooks->maxNotificationId();
+        if (last && out)
+            hooks->notificationProbe(last, out);
+        return last;
+    }
+};
+
+} // namespace
+
+TEST("reminders: disabled notifications leave a reminder unfired until enabled, then deliver once") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    h.settings.notifications = false;
+    const uint64_t before    = h.lastNotification();
+    REQUIRE(h.connect());
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.settings.notifications = true;
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+
+TEST("reminders: DND leaves a reminder unfired and delivers once after resume") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    model::User   me;
+    me.id  = "UME";
+    me.name = "me";
+    const model::UserRef meRef = h.store.addUser(std::move(me));
+    h.store.user(meRef).dnd    = true;
+    const uint64_t before      = h.lastNotification();
+    REQUIRE(h.connect());
+    REQUIRE(h.store.me != model::kNoUser);
+    REQUIRE(h.store.user(h.store.me).dnd);
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.store.user(h.store.me).dnd = false;
+    h.store.usersChanged(h.store.me);
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+
+TEST("reminders: a muted workspace does not deliver until unmuted, then delivers once") {
+    if (fakeslack::server().empty())
+        return;
+    ReminderSlack h;
+    h.store.workspaceMuted = true;
+    const uint64_t before  = h.lastNotification();
+    REQUIRE(h.connect());
+    const ConvRef c = h.store.findConversation("C1");
+    REQUIRE(c != model::kNoConv);
+    const Ts ts = model::parseTs("1800000000.000100");
+    REQUIRE(until([&] { return h.store.findSaved(c, ts) != nullptr; }, 3000));
+    pump(100);
+    const model::Store::SavedItem *it = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(!it->fired);
+    CHECK(h.lastNotification() == before);
+    h.store.workspaceMuted = false;
+    REQUIRE(until([&] { return h.lastNotification() > before; }, 3000));
+    const uint64_t first = h.lastNotification();
+    it                   = h.store.findSaved(c, ts);
+    REQUIRE(it);
+    CHECK(it->fired);
+    pump(500);
+    CHECK(h.lastNotification() == first);
+}
+#endif
 
 TEST("notifications: a click survives a restart (persisted, resolved by stable conv id)") {
     const std::string dir = base::test::makeTempDir("msga_notify_");
@@ -8695,4 +10533,421 @@ TEST("language: the system's is offered once, a picked one offers the restart") 
     }
     base::test::unsetEnv("LANG");
     base::test::removeTree(dir);
+}
+
+TEST("workspaces: detaching drops cached bookmarks and workflow titles") {
+    TwoWorkspaces w;
+    int           loads = 0;
+    std::vector<Bookmark> items;
+    std::string   workflowTitle = "Old workflow";
+    w.fb.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loads;
+        app().platform().post([done = std::move(done), items]() mutable {
+            done(true, items);
+        });
+    };
+    w.fb.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        WorkflowLink link{trigger, workflowTitle, {}};
+        app().platform().post([done = std::move(done), link]() mutable { done(link); });
+    };
+    const auto setItems = [&] {
+        items.clear();
+        Bookmark link;
+        link.id    = "b1";
+        link.title = loads == 0 ? "Old bookmark" : "New bookmark";
+        link.link  = loads == 0 ? "https://old.example" : "https://new.example";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b2";
+        wf.title    = "Bookmarked workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+    };
+    setItems();
+    w.show(kKeyB);
+    const ConvRef conv = w.b.findConversation("C0DESIGN");
+    w.sh->open(conv);
+    REQUIRE(until([&] { return loads >= 1 && w.sh->bookmarkItems().size() == 1; }));
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "Old bookmark");
+    REQUIRE(until([&] {
+        return w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "Old workflow";
+    }));
+
+    workflowTitle = "New workflow";
+    setItems(); // loads is 1: the new answer
+    w.sh->detachWorkspace(kKeyB);
+    w.sh->attachWorkspace(kKeyB, w.b, w.fb);
+    w.sh->setWorkspaceLive(kKeyB, true);
+    w.sh->open(conv);
+    REQUIRE(until([&] { return loads >= 2; }));
+    REQUIRE(until([&] { return w.sh->bookmarkItems().size() == 1; }));
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "New bookmark");
+    REQUIRE(until([&] {
+        return w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "New workflow";
+    }));
+}
+
+TEST("workspaces: a bookmark answer from a background workspace uses only its own backend") {
+    TwoWorkspaces w;
+    int           loadsA = 0, lookA = 0, lookB = 0;
+    std::optional<fake::FakeBackend::BookmarksDone> pendingA, pendingB;
+    const auto bookmarks = [] {
+        std::vector<Bookmark> items;
+        Bookmark              link;
+        link.id    = "l1";
+        link.title = "A link";
+        link.link  = "https://example.test";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b1";
+        wf.title    = "Bookmarked workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+        return items;
+    };
+    w.fa.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loadsA;
+        if (loadsA == 1) {
+            pendingA.emplace(std::move(done));
+            return;
+        }
+        auto items = bookmarks();
+        app().platform().post([done = std::move(done), items = std::move(items)]() mutable {
+            done(true, std::move(items));
+        });
+    };
+    w.fb.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        pendingB.emplace(std::move(done));
+    };
+    w.fa.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++lookA;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "A workflow", {}});
+        });
+    };
+    w.fb.onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++lookB;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "B workflow", {}});
+        });
+    };
+    // Force A's bookmark request to stay pending while we switch to B.
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, w.a, w.fa);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return loadsA >= 1 && pendingA.has_value(); }));
+
+    // Switch to B and open its conversation; its bookmark answer waits too.
+    w.show(kKeyB);
+    w.sh->open(w.b.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return pendingB.has_value(); }));
+
+    // Release A's late answer: it must not query or cache into B.
+    (*pendingA)(true, bookmarks());
+    pendingA.reset();
+    pump(10);
+    CHECK(lookB == 0);
+    CHECK(lookA == 0);
+    CHECK(w.sh->workflowItems().empty());
+
+    // B's own answer then queries B's backend and shows B's title, proving
+    // A's late answer left nothing in B's workflow cache.
+    (*pendingB)(true, bookmarks());
+    pendingB.reset();
+    REQUIRE(until([&] {
+        return lookB == 1 && w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "B workflow";
+    }));
+    CHECK(lookA == 0);
+
+    // Back to A: the discarded answer left it retryable and its title shows.
+    w.show(kKeyA);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] {
+        return loadsA >= 2 && lookA == 1 && w.sh->workflowItems().size() == 2 &&
+               w.sh->workflowItems()[1].label == "A workflow";
+    }));
+    REQUIRE(w.sh->bookmarkItems().size() == 1);
+    CHECK_STR(w.sh->bookmarkItems()[0].label, "A link");
+}
+
+TEST("workspaces: a bookmark answer for a replaced Store is dropped") {
+    TwoWorkspaces w;
+    int           loadsA = 0, looksReplacement = 0;
+    std::optional<fake::FakeBackend::BookmarksDone> pendingA, pendingNew;
+    const auto withWorkflow = [] {
+        std::vector<Bookmark> items;
+        Bookmark              link;
+        link.id    = "l1";
+        link.title = "Old link";
+        link.link  = "https://old.example";
+        items.push_back(link);
+        Bookmark wf;
+        wf.id       = "b1";
+        wf.title    = "Old workflow";
+        wf.workflow = "Ft0PING";
+        items.push_back(wf);
+        return items;
+    };
+    w.fa.onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        ++loadsA;
+        pendingA.emplace(std::move(done));
+    };
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, w.a, w.fa);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->open(w.a.findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return loadsA >= 1 && pendingA.has_value(); }));
+
+    auto a2  = std::make_unique<Store>();
+    auto fa2 = std::make_unique<LiveFake>(*a2, app().platform());
+    fa2->setFixture(MSGA_TEST_ASSETS, base::fromLocal(2026, 9, 21, 16, 0));
+    bool connected = false;
+    fa2->connect([&](bool ok, const std::string &) { connected = ok; });
+    for (int i = 0; i < 200 && !connected; ++i)
+        app().pump(5);
+    REQUIRE(connected);
+    a2->workspaceId = "T0LUMEN";
+    fa2->onLoadBookmarks = [&](ConvRef, fake::FakeBackend::BookmarksDone done) {
+        pendingNew.emplace(std::move(done));
+    };
+    fa2->onLookUpWorkflow = [&](const std::string &trigger, prim::Fn<void(WorkflowLink)> done) {
+        ++looksReplacement;
+        app().platform().post([done = std::move(done), trigger]() mutable {
+            done(WorkflowLink{trigger, "Replacement workflow", {}});
+        });
+    };
+    w.sh->detachWorkspace(kKeyA);
+    w.sh->attachWorkspace(kKeyA, *a2, *fa2);
+    w.sh->setWorkspaceLive(kKeyA, true);
+    w.sh->leaveWorkspace();
+    w.ctx.backend.setTarget(*fa2);
+    w.ctx.store.setTarget(*a2);
+    w.sh->setWorkspaces(
+        {{kKeyA, "T0LUMEN", "Lumen Studio", "", false},
+         {kKeyB, "T0SECOND", "Second Co", "", false}},
+        kKeyA
+    );
+    w.sh->setSignedIn(true);
+    w.sh->setLive(true);
+    w.sh->workspaceChanged();
+    w.sh->open(a2->findConversation("C0DESIGN"));
+    REQUIRE(until([&] { return pendingNew.has_value(); }));
+
+    // The old Store is gone; a same-workspace-id replacement must not get
+    // its backend queried or its bookmark/workflow caches filled.
+    (*pendingA)(true, withWorkflow());
+    pendingA.reset();
+    pump(10);
+    CHECK(looksReplacement == 0);
+    CHECK(w.sh->bookmarkItems().empty());
+    CHECK(w.sh->workflowItems().empty());
+
+    w.sh->detachWorkspace(kKeyA);
+    w.ctx.backend.setTarget(w.fa);
+    w.ctx.store.setTarget(w.a);
+    fa2.reset();
+    a2.reset();
+}
+
+TEST("notifications: reading a channel releases its once-until-read claim") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const ConvRef  dm     = w.b.findConversation("D0MIRA");
+    const uint64_t before = lastNotification(nullptr);
+    w.post(w.b, "D0MIRA", "first");
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first   = lastNotification(nullptr);
+    const Ts       firstTs = w.b.conversation(dm).latest;
+    w.post(w.b, "D0MIRA", "second while unread");
+    pump();
+    CHECK(lastNotification(nullptr) == first); // suppressed while unread
+    // Read on this client, then marked unread again: the old claim is gone,
+    // so the next message is a fresh alert, not a stale suppression.
+    w.b.markRead(dm, w.b.conversation(dm).latest);
+    pump();
+    w.b.markUnread(dm, firstTs);
+    pump();
+    w.post(w.b, "D0MIRA", "after read and unread");
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+}
+
+TEST("notifications: a remote thread mark-unread lowers the late-reply floor") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    const Ts      root    = b.conversation(general).latest;
+    const Ts      t1      = root + 1000;
+    const Ts      t2      = root + 2000;
+    w.fb.followedRoot     = root;
+    b.threadRead(general, root, t2);
+    pump();
+    b.threadRead(general, root, t1); // the other client's Mark unread
+    pump();
+    const uint64_t before = lastNotification(nullptr);
+    Message        reply;
+    reply.ts       = t2;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "late after unread";
+    b.announceReply(general, reply);
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+}
+
+TEST("notifications: a closed DM's thread reply reopens it and notifies") {
+    TwoWorkspaces w;
+    Store        &b  = w.b;
+    const ConvRef dm = b.findConversation("D0MIRA");
+    const Ts      root = b.conversation(dm).latest;
+    const Ts      ts   = root + 1000;
+    b.updateConversation(dm, [](Conversation &c) {
+        c.member   = false;
+        c.unread   = 0;
+        c.mentions = 0;
+    });
+    pump();
+    REQUIRE(!b.conversation(dm).member);
+    const uint64_t before = lastNotification(nullptr);
+    Message        reply;
+    reply.ts       = ts;
+    reply.threadTs = root;
+    reply.user     = b.findUser("U0MIRA");
+    reply.text     = "dm thread reply";
+    b.addMessage(dm, std::move(reply));
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    CHECK(b.conversation(dm).member);
+    CHECK(b.conversation(dm).latest >= ts);
+}
+
+TEST("notifications: once until read lifts a broadcast claim on channel read") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const Ts      root = b.conversation(general).latest;
+    const UserRef mira = b.findUser("U0MIRA");
+    w.fb.followedRoot  = root;
+    auto send          = [&](Ts ts) {
+        Message m;
+        m.ts               = ts;
+        m.threadTs         = root;
+        m.user             = mira;
+        m.text             = "broadcast news";
+        m.extras().subtype = "thread_broadcast";
+        b.addMessage(general, std::move(m));
+    };
+    const uint64_t before   = lastNotification(nullptr);
+    const Ts       firstTs  = root + 5000;
+    const Ts       secondTs = root + 6000;
+    const Ts       thirdTs  = root + 7000;
+    send(firstTs);
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first = lastNotification(nullptr);
+    w.settings.requestAttention = true;
+    bool asked                 = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked); // the first alert was with attention off
+    send(secondTs);
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+    // Reading the channel clears a broadcast's channel-visible claim.
+    b.markRead(general, firstTs);
+    pump();
+    send(thirdTs);
+    REQUIRE(until([&] { return lastNotification(nullptr) > first; }));
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
+}
+
+TEST("notifications: once until read keeps a thread claim after channel read") {
+    TwoWorkspaces w;
+    Store        &b       = w.b;
+    const ConvRef general = b.findConversation("C0GENERAL");
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.requestAttention    = false;
+    w.settings.notifySound         = false;
+    const Ts      root = b.conversation(general).latest;
+    const Ts      t1   = root + 1000;
+    const Ts      t2   = root + 2000;
+    const UserRef mira = b.findUser("U0MIRA");
+    w.fb.followedRoot  = root;
+    auto send          = [&](Ts ts) {
+        Message m;
+        m.ts       = ts;
+        m.threadTs = root;
+        m.user     = mira;
+        m.text     = "thread reply";
+        b.announceReply(general, m);
+    };
+    const uint64_t before = lastNotification(nullptr);
+    send(t1);
+    pump();
+    REQUIRE(until([&] { return lastNotification(nullptr) > before; }));
+    const uint64_t first = lastNotification(nullptr);
+    // A channel read past the reply does not lift the thread-only hold.
+    b.markRead(general, t1 + 5000);
+    pump();
+    w.settings.requestAttention = true;
+    send(t2);
+    pump();
+    CHECK(lastNotification(nullptr) == first);
+    bool asked = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(!asked);
+}
+
+TEST("notifications: once-until-read claims are bounded") {
+    TwoWorkspaces w;
+    plat::Event   e;
+    e.type   = plat::EventType::FocusOut;
+    e.window = &w.win->native();
+    w.win->handle(e);
+    w.settings.notifyOnceUntilRead = true;
+    w.settings.notifications       = false; // attention is the real delivery path
+    w.settings.notifyPopups        = false;
+    w.settings.notifySound         = false;
+    w.settings.requestAttention    = true;
+    const ConvRef dm = w.b.findConversation("D0MIRA");
+    w.post(w.b, "D0MIRA", "first"); // root=0 claim for this DM
+    const UserRef mira = w.b.findUser("U0MIRA");
+    const Ts      base =
+        std::max(w.b.conversation(dm).latest, model::Ts(w.fb.nowSecs()) * 1000000) + 1000000;
+    for (int i = 1; i <= 4097; ++i) {
+        Message reply;
+        reply.ts       = base + model::Ts(i) * 1000000;
+        reply.threadTs = base - 500000000 + i;
+        reply.user     = mira;
+        reply.text     = "reply";
+        w.b.announceReply(dm, reply); // each a distinct root claim
+    }
+    // The oldest claim (the DM's root=0 one) must have been dropped: a fresh
+    // unread message alerts and bounces again.
+    w.post(w.b, "D0MIRA", "after the cap");
+    pump();
+    bool asked = false;
+    REQUIRE(app().platform().testHooks()->wantsAttention(w.win->native(), &asked));
+    CHECK(asked);
 }

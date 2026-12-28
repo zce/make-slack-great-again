@@ -29,6 +29,27 @@ namespace {
 // (workers check it too).
 std::atomic<uint32_t> g_clearGen{0};
 int                   g_slowDelayMs = WorkspaceCache::kSlowDelayMs;
+std::atomic<int>      g_failWritesForTest{0};
+
+struct WriteHook {
+    base::Mutex                      mutex;
+    prim::Fn<void(std::string_view)> fn;
+};
+
+WriteHook &writeHook() {
+    static WriteHook *h = new WriteHook;
+    return *h;
+}
+
+struct CloseHook {
+    base::Mutex       mutex;
+    prim::Fn<void()> fn;
+};
+
+CloseHook &closeHook() {
+    static CloseHook *h = new CloseHook;
+    return *h;
+}
 
 // Held around every cache file write and every wipe: a wipe never races a
 // write under way on a worker (it would bring the directory back), and two
@@ -501,13 +522,87 @@ void readUsergroups(const json::Value &arr, std::vector<model::Store::Usergroup>
 struct WorkspaceCache::Disk {
     struct File {
         std::string name, data;
+        uint64_t    hash = 0;
     };
     std::string              dir;
     uint32_t                 clearGen = 0;
     base::Mutex              mutex; // the members below (never held while writing)
-    std::vector<File>        queue; // oldest first; one entry per file
-    std::vector<std::string> failed;
-    bool                     draining = false; // a worker is asked to drain
+    std::vector<File> queue; // oldest first; one entry per file
+    // Failed files keep their bytes for the next flush()/close(true); a drain
+    // itself never retries them in a loop.
+    std::vector<File> failed;
+    // The newest content asked for per file: a write, failed write or retry
+    // for an older hash is stale and must not reach the disk or the retry list.
+    std::unordered_map<std::string, uint64_t> latest;
+    bool              draining = false; // a worker is asked to drain
+    bool              closed   = false; // close(false): drop and write nothing more
+
+    bool currentLocked(const File &f) const {
+        const auto it = latest.find(f.name);
+        return it == latest.end() || it->second == f.hash;
+    }
+    bool queuedLocked(const std::string &name) const {
+        for (const File &q : queue)
+            if (q.name == name)
+                return true;
+        return false;
+    }
+    bool popCurrentLocked(File *out) {
+        while (!queue.empty()) {
+            *out = std::move(queue.front());
+            queue.erase(queue.begin());
+            if (currentLocked(*out))
+                return true;
+        }
+        return false;
+    }
+
+    bool writeFile(const File &f) {
+        {
+            WriteHook &h = writeHook();
+            prim::Fn<void(std::string_view)> hook;
+            {
+                base::Lock lock(h.mutex);
+                hook = h.fn;
+            }
+            if (hook)
+                hook(f.name);
+        }
+        if (const int left = g_failWritesForTest.load(std::memory_order_relaxed); left > 0) {
+            int expected = left;
+            if (g_failWritesForTest.compare_exchange_strong(
+                    expected, expected - 1, std::memory_order_relaxed
+                ))
+                return false;
+        }
+        return file::writeAtomic(file::join(dir, f.name), f.data, 0600, false);
+    }
+
+    void record(File &f, bool ok) {
+        if (ok) {
+            base::Lock lock(mutex);
+            for (size_t i = 0; i < failed.size();) {
+                if (failed[i].name == f.name && failed[i].hash == f.hash)
+                    failed.erase(failed.begin() + long(i));
+                else
+                    ++i;
+            }
+            return;
+        }
+        LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
+        base::Lock lock(mutex);
+        if (closed || !currentLocked(f) || queuedLocked(f.name))
+            return;
+        bool replaced = false;
+        for (File &x : failed)
+            if (x.name == f.name) {
+                x        = std::move(f);
+                replaced = true;
+                break;
+            }
+        if (!replaced)
+            failed.push_back(std::move(f));
+    }
 
     // Writes the queue out, oldest first.
     void drain() {
@@ -516,20 +611,57 @@ struct WorkspaceCache::Disk {
             File f;
             {
                 base::Lock lock(mutex);
-                if (queue.empty()) {
+                if (closed || !popCurrentLocked(&f)) {
                     draining = false;
                     return;
                 }
-                f = std::move(queue.front());
-                queue.erase(queue.begin());
             }
             if (clearGen != g_clearGen.load())
                 continue; // Clear cache ran since: nothing more
-            if (!file::writeAtomic(file::join(dir, f.name), f.data, 0600, false)) {
-                LOG_WARN("cache", "can't write %s/%s", dir.c_str(), f.name.c_str());
-                base::Lock lock(mutex);
-                failed.push_back(std::move(f.name));
+            const bool ok = writeFile(f);
+            record(f, ok);
+        }
+    }
+
+    // close(true): wait out any in-flight worker (diskMutex), write the queue,
+    // retry the files that failed once, then stop every worker from writing.
+    void drainFinal() {
+        base::Lock io(diskMutex());
+        const auto pass = [this] {
+            for (;;) {
+                File f;
+                {
+                    base::Lock lock(mutex);
+                    if (!popCurrentLocked(&f))
+                        return;
+                }
+                if (clearGen != g_clearGen.load())
+                    continue;
+                const bool ok = writeFile(f);
+                record(f, ok);
             }
+        };
+        pass();
+        {
+            base::Lock lock(mutex);
+            for (File &f : failed)
+                if (currentLocked(f) && !queuedLocked(f.name))
+                    queue.push_back(std::move(f));
+            failed.clear();
+        }
+        pass(); // the one bounded retry of failed files
+        {
+            base::Lock lock(mutex);
+            if (!failed.empty()) {
+                LOG_WARN(
+                    "cache", "%zu file(s) could not be written under %s at close",
+                    failed.size(), dir.c_str()
+                );
+                failed.clear();
+            }
+            queue.clear();
+            closed   = true; // waiting workers leave without writing
+            draining = false;
         }
     }
 };
@@ -545,6 +677,22 @@ WorkspaceCache::WorkspaceCache(plat::App &app, model::Store &store, std::string 
 
 void WorkspaceCache::setSlowDelayForTest(int ms) {
     g_slowDelayMs = ms > 0 ? ms : kSlowDelayMs;
+}
+
+void WorkspaceCache::setFailWritesForTest(int count) {
+    g_failWritesForTest = count > 0 ? count : 0;
+}
+
+void WorkspaceCache::setWriteHookForTest(prim::Fn<void(std::string_view)> hook) {
+    WriteHook &h = writeHook();
+    base::Lock lock(h.mutex);
+    h.fn = std::move(hook);
+}
+
+void WorkspaceCache::setCloseHookForTest(prim::Fn<void()> hook) {
+    CloseHook &h = closeHook();
+    base::Lock lock(h.mutex);
+    h.fn = std::move(hook);
 }
 
 WorkspaceCache::~WorkspaceCache() {
@@ -768,6 +916,7 @@ Ts WorkspaceCache::loadMessages(ConvRef c) {
             m.threadTs = 0;
         page.push_back(std::move(m));
     }
+    const bool wasEmpty = _store.conversation(c).messages.empty();
     // Thread replies otherwise live only in memory. Keep local outgoing replies
     // in the same existing per-conversation message cache, not a new queue.
     for (const json::Value rec : doc.root()["r"]) {
@@ -785,12 +934,14 @@ Ts WorkspaceCache::loadMessages(ConvRef c) {
         one.push_back(std::move(m));
         _store.addPage(c, std::move(one));
     }
-    if (page.empty())
+    if (page.empty()) {
+        if (wasEmpty && !doc.root()["more"].boolean(true))
+            _store.updateConversation(c, [](model::Conversation &x) { x.hasMoreBefore = false; });
         return 0;
+    }
     Ts newest = 0;
     for (const model::Message &m : page)
         newest = std::max(newest, m.ts);
-    const bool wasEmpty = _store.conversation(c).messages.empty();
     _store.addPage(c, std::move(page));
     // The cache held the whole history: no "load older" from the top of it.
     if (wasEmpty && !doc.root()["more"].boolean(true))
@@ -804,6 +955,15 @@ void WorkspaceCache::track(ConvRef c) {
     if (_tracked.size() <= c)
         _tracked.resize(c + 1, 0);
     _tracked[c] = 1;
+    // An opened conversation that already knows it has no older history
+    // (empty, loaded before opening) still needs its minimal messages file.
+    const model::Conversation &cv = _store.conversation(c);
+    if (cv.messages.empty() && !cv.hasMoreBefore) {
+        if (_msgDirty.size() <= c)
+            _msgDirty.resize(c + 1, 0);
+        _msgDirty[c] = 1;
+        schedule();
+    }
 }
 
 void WorkspaceCache::setLastConversation(ConvRef c) {
@@ -854,8 +1014,21 @@ void WorkspaceCache::onChange(const model::Change &ch) {
     case K::Meta:
         // Most Meta emits (a huddle, paging) leave what roster.json holds
         // alone.
-        if (ch.conv != model::kNoConv)
+        if (ch.conv != model::kNoConv) {
             noteRecord(ch.conv);
+            // An empty conversation with no older history must leave its
+            // minimal messages file (more:false), or an offline start would
+            // look like a not-yet-loaded chat.
+            if (tracked(ch.conv) && ch.conv < _store.conversationCount()) {
+                const model::Conversation &cv = _store.conversation(ch.conv);
+                if (cv.messages.empty() && !cv.hasMoreBefore) {
+                    if (_msgDirty.size() <= ch.conv)
+                        _msgDirty.resize(ch.conv + 1, 0);
+                    _msgDirty[ch.conv] = 1;
+                    schedule();
+                }
+            }
+        }
         return;
     case K::Users:
         // Only a profile change: presence/DND flips, placeholders, emoji and
@@ -920,19 +1093,29 @@ void WorkspaceCache::write(const char *name, std::string data) {
     const auto     it = _written.find(name);
     if (it != _written.end() && it->second == h)
         return; // unchanged since we read or wrote it
-    _written[name] = h;
-    Disk &d        = *_disk;
+    Disk &d = *_disk;
     {
         base::Lock lock(d.mutex);
-        bool       queued = false;
+        if (d.closed)
+            return;
+        _written[name] = h;
+        d.latest[name] = h;
+        for (size_t i = 0; i < d.failed.size();) {
+            if (d.failed[i].name == name)
+                d.failed.erase(d.failed.begin() + long(i));
+            else
+                ++i;
+        }
+        bool queued = false;
         for (Disk::File &f : d.queue)
             if (f.name == name) { // still waiting: the newer bytes instead
                 f.data = std::move(data);
+                f.hash = h;
                 queued = true;
                 break;
             }
         if (!queued)
-            d.queue.push_back({name, std::move(data)});
+            d.queue.push_back({name, std::move(data), h});
         if (d.draining)
             return;
         d.draining = true;
@@ -961,14 +1144,27 @@ void WorkspaceCache::writePending() {
     msgs.swap(_msgDirty);
     if (!writable())
         return;
+    bool startDrain = false;
     {
-        // A write that failed is tried again with the next bytes, same or not.
+        // Files that failed since the last flush are tried once more, with
+        // the bytes they had; newer bytes for the same name replace them below.
         Disk      &d = *_disk;
         base::Lock lock(d.mutex);
-        for (const std::string &name : d.failed)
-            _written.erase(name);
+        if (d.closed)
+            return;
+        for (Disk::File &f : d.failed) {
+            if (!d.currentLocked(f) || d.queuedLocked(f.name))
+                continue;
+            d.queue.push_back(std::move(f));
+        }
         d.failed.clear();
+        if (!d.queue.empty() && !d.draining) {
+            d.draining = true;
+            startDrain = true;
+        }
     }
+    if (startDrain)
+        model::runInBackground(_app, [disk = _disk] { disk->drain(); }, nullptr);
     const model::Store &s = _store;
     if (dirty & kConvs) {
         // A permalink identifies a workspace by hostname. Keep just its public identity
@@ -1151,9 +1347,31 @@ void WorkspaceCache::close(bool keep) {
     _observer = 0;
     _dirty = _slow = 0;
     _msgDirty.clear();
-    // What is still queued is written now, here: nothing of this cache is
-    // written after close() (a sign-out removes the directory next).
-    _disk->drain();
+    if (!keep) {
+        // Drop everything pending and stop any worker before returning; an
+        // in-flight write is waited out under diskMutex, never left behind.
+        {
+            base::Lock lock(_disk->mutex);
+            _disk->closed = true;
+            _disk->queue.clear();
+            _disk->failed.clear();
+        }
+        {
+            CloseHook &h = closeHook();
+            prim::Fn<void()> hook;
+            {
+                base::Lock lock(h.mutex);
+                hook = h.fn;
+            }
+            if (hook)
+                hook();
+        }
+        base::Lock io(diskMutex());
+    } else {
+        // What is still queued is written now, here, with one bounded retry
+        // of failed files: nothing of this cache is written after close().
+        _disk->drainFinal();
+    }
 }
 
 } // namespace cache

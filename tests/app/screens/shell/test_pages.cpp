@@ -1056,6 +1056,12 @@ TEST("workflows: the featured bar, the Workflows tab, a form checked, sent and p
     h.store.updateConversation(rel, [](Conversation &c) {
         c.featuredWorkflows = {{"Ft0SHIP", "Ship a release", {}}};
     });
+    model::Message mine;
+    mine.ts   = h.store.conversation(rel).latest + 1000000;
+    mine.user = h.store.me;
+    mine.text = "my releases note";
+    const Ts mineTs = mine.ts;
+    h.store.addMessage(rel, std::move(mine));
     h.sh->open(rel);
     pump();
     shell::Composer &comp = h.sh->composer();
@@ -1063,7 +1069,22 @@ TEST("workflows: the featured bar, the Workflows tab, a form checked, sent and p
     CHECK(h.sh->tabs().tab(shell::ConvTabs::kWorkflows)->visible());
     CHECK(findIn(comp.workflowBar(), "Ship a release") != nullptr);
     CHECK(findIn(comp.workflowBar(), "Send a message") != nullptr);
+    // Editing my message from under the workflow bar leaves the bar for the editor.
+    comp.beginEdit(mineTs);
+    pump();
+    CHECK_FALSE(comp.workflowBarShown());
+    CHECK(comp.editBannerShown());
+    CHECK(comp.workflowStrip()->visible());
+    REQUIRE(comp.edit().window() != nullptr);
+    CHECK(comp.edit().focused());
+    CHECK_STR(comp.edit().text(), "my releases note");
+    comp.endEdit();
+    pump();
+    CHECK_FALSE(comp.editBannerShown());
     // "Send a message": the editor, the strip above it; × back to the bar.
+    comp.showEditor(false);
+    pump();
+    REQUIRE(comp.workflowBarShown());
     comp.showEditor(true);
     pump();
     CHECK_FALSE(comp.workflowBarShown());

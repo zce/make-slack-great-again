@@ -101,9 +101,16 @@ constexpr int64_t     kRateLimitNoticeGapMs    = 15'000;
 // notification; the alarm sleeps at most 6 h at a time.
 constexpr int64_t     kMaxReminderLatenessSecs = 7 * 24 * 3600;
 constexpr int64_t     kMaxReminderSleepSecs    = 6 * 3600;
+// A paused/unmuted/notifications-off reminder backs off (bounded) rather
+// than spinning on its past due time.
+constexpr int64_t     kReminderRetryMinMs      = 5'000;
+constexpr int64_t     kReminderRetryMaxMs      = 60'000;
 // The thread export's backstop: 400 pages × 50 replies is far beyond any
 // real thread; past it the cursor is looping.
 constexpr int         kMaxThreadPages          = 400;
+// Unloaded-thread replies already announced: a redelivered event must not
+// bump the root's reply count or announce a second time.
+constexpr size_t      kMaxAnnouncedReplies     = 2000;
 // Per-thread state kept for the run (followed threads are also persisted):
 // past twice this many, the threads with the oldest roots go.
 constexpr size_t      kMaxFollowed = 200, kMaxThreadState = 500;
@@ -242,6 +249,7 @@ struct SlackBackend::Read {
     int           connectPending = 0;
     std::string   connectError;
     bool          usersLoaded = false, usersLoading = false, convsLoaded = false, started = false;
+    int           conversationsInFlight = 0;
     bool          convListRestricted = false, dmActivitySwept = false;
     bool          directoryLoading = false; // loadChannelDirectory
     int64_t       lastDirectory    = 0;     // now() of its last complete list
@@ -301,7 +309,8 @@ struct SlackBackend::Read {
 
     // ── Users ───────────────────────────────────────────────────────────────
     std::unordered_set<std::string>          pendingUsers, presenceUnavailable, offRoster;
-    bool                                     dndUnavailable = false;
+    bool                                     dndUnavailable = false, dndInFlight = false;
+    uint64_t                                 dndEpoch = 0;
     std::unordered_map<std::string, int64_t> probedAt;
     // users.info/bots.info lookups that failed (user_not_found, a deleted or
     // invisible account) or answered no user: not asked again until the
@@ -309,6 +318,7 @@ struct SlackBackend::Read {
     // every 5 s poll of a channel showing their posts would re-request them.
     std::unordered_map<std::string, int64_t> lookupRetryAt;
     SelfPresence                             self;
+    int                                      selfPresenceInFlight = 0;
     size_t                                   presenceIdx = 0;
     std::vector<int64_t> awayProbeAt; // by UserRef: now() of the last away-author probe
 
@@ -331,11 +341,16 @@ struct SlackBackend::Read {
 
     // ── Stars and saved items (server snapshots, diffed) ────────────────────
     bool                                     starsUnavailable = false, starsPrimed = false;
+    bool                                     starsInFlight = false, savedInFlight = false;
     std::unordered_set<std::string>          serverStars;
     bool                                     savedUnavailable = false, savedPrimed = false;
     std::unordered_map<std::string, int64_t> serverSaved; // "conv:ts" → due (0 = none)
+    // Locally cancelled saved items not yet seen absent from saved.list:
+    // keep them removed instead of resurrecting from a stale answer.
+    std::unordered_set<std::string>          localUnsaved;
     void                                     refreshStarred();
     void                                     refreshSaved();
+    void                                     noteLocalSaved(ConvRef c, Ts ts, bool saved);
 
     // ── Sidebar sections (users.channelSections.*, session tokens only) ─────
     bool                                         sectionsUnavailable = false;
@@ -358,16 +373,23 @@ struct SlackBackend::Read {
     void sectionWriteDone(const std::string &err);
 
     // ── Scheduled messages (the sidebar's "Scheduled messages") ─────────────
-    bool     scheduledUnavailable = false;
+    bool     scheduledUnavailable = false, scheduledInFlight = false, scheduledAgain = false;
     int64_t  lastScheduled        = 0;
     uint64_t scheduledWake        = 0; // the due-time re-list armed last
     void     refreshScheduled();
 
     // ── Message reminders ───────────────────────────────────────────────────
     plat::TimerId reminderTimer = 0;
-    void          armReminders();
-    void          fireDueReminders();
-    void          announceReminder(ConvRef c, Ts ts);
+    struct DeferredReminder {
+        int64_t due      = 0;
+        int     failures = 0;
+        int64_t retryAt  = 0; // now() units when the next attempt is due
+    };
+    std::unordered_map<std::string, DeferredReminder> reminderDeferred;
+    std::unordered_set<std::string>                   reminderAttempting;
+    void                                              armReminders();
+    void                                              fireDueReminders();
+    void announceReminder(ConvRef c, Ts ts, int64_t due);
 
     // ── Dead conversations: channel_not_found for us —
     // another workspace's over the shared socket, a dead DM. Persisted.
@@ -418,6 +440,44 @@ struct SlackBackend::Read {
     // the revision of the last poll that landed.
     std::vector<Ts> pollBaseline;
     std::vector<uint64_t> completedPoll;
+    // A conversation known to have no messages yet: its first message is
+    // news (not an unscanned old-history page to prime silently).
+    std::unordered_set<std::string> knownEmpty;
+    // A zero baseline from a roster fallback whose activity fields were
+    // missing ("unknown"), not a confirmed empty conversation. A later
+    // latest without a read cursor must not deliver the old head page.
+    std::unordered_set<std::string> unknownZero;
+    // Unknown-zero conversations to confirm with a history page promptly
+    // after connect, one per tick (bounded load, no two-minute wait).
+    std::deque<std::string>         emptyChecks;
+    std::unordered_set<std::string> emptyCheckQueued;
+    // One conversations.history poll at a time per conversation; a request
+    // arriving meanwhile is folded into one deferred poll.
+    struct QueuedPoll {
+        bool pending = false, foreground = false, fromEmpty = false;
+        Ts   hint = 0, covered = 0, floor = 0;
+    };
+    // A first-message delivery not yet covered by a successful history poll.
+    // It survives role changes, stale responses and failed requests; its
+    // earliest floor is never raised by later activity hints.
+    struct PendingDelivery {
+        bool    active   = false;
+        Ts      floor    = 0, covered = 0;
+        int     failures = 0;
+        int64_t retryAt  = 0;
+    };
+    std::vector<char>            pollInFlight;
+    std::vector<QueuedPoll>      pollQueued;
+    std::vector<PendingDelivery> pendingDelivery;
+    void                         finishConversationPoll(ConvRef c);
+    void                         notePendingDelivery(ConvRef c, Ts floor, Ts covered);
+    void                         deliverySucceeded(
+        ConvRef c, bool delivering, Ts floor, Ts covered
+    );
+    void deliveryFailed(ConvRef c);
+    void confirmNextEmpty();
+    void setKnownEmpty(const std::string &id, bool empty);
+    void queueEmptyCheck(const std::string &id);
     int64_t               lastArrived  = 0; // the open chat's last socket-triggered poll
     uint64_t              pollRevision = 0;
     Ts                   &baselineOf(ConvRef c);
@@ -456,10 +516,14 @@ struct SlackBackend::Read {
     bool                                             markedReconcileWanted = false;
     bool                                             markedReconcileRequestPreConfirm = false;
     std::unordered_set<std::string>                  rosterAsked;
-    bool        threadsUnavailable = false, threadsPrimed = false;
+    bool        threadsUnavailable = false, threadsPrimed = false, threadsPollInFlight = false;
     std::string threadsError;           // the refusal that gave up on the feed
     bool        threadsViaSubs = false; // getView refused: the feed is getTimestamps
     std::unordered_map<std::string, Ts>       threadBaseline;
+    // Replies announced while their thread was not loaded (threadKey + ts),
+    // bounded FIFO: the Store holds no copy of them to reject a redelivery.
+    std::unordered_set<std::string> announcedReplies;
+    std::deque<std::string>         announcedOrder;
     std::unordered_set<std::string>           followed; // threads I started, replied in, or follow
     // Threads I stopped following ("Turn off notifications for replies",
     // here or on another client), key → when (a ts): a reply in one I
@@ -510,7 +574,14 @@ struct SlackBackend::Read {
 
     void tick();
     void pollUnreadCounts();
-    void pollConversation(ConvRef c, bool foreground, Ts hint = 0);
+    void pollConversation(
+        ConvRef c,
+        bool    foreground,
+        Ts      hint      = 0,
+        bool    fromEmpty = false,
+        Ts      covered   = 0,
+        Ts      floor     = 0
+    );
     // A message event on the presence socket: the open chat is polled now,
     // any other brings client.counts forward (its diff polls what moved,
     // within its budget). The frame itself is not applied.
@@ -550,7 +621,7 @@ struct SlackBackend::Read {
     void    cacheThreadSnapshot(const FollowedThread &thread);
     void    loadSubThread(const mapjson::ThreadSub &t, prim::Fn<void(FollowedThread)> done);
     ConvRef nextBackgroundTarget();
-    bool    inject(ConvRef c, model::Message m, bool parentIsMe);
+    bool    inject(ConvRef c, model::Message m, bool parentIsMe, bool countUnread = true);
     void    carryLocal(model::Conversation &fresh, const model::Conversation &old) const;
 
     // ── The workspace cache ─────────────────────────────────────────────────
@@ -979,6 +1050,8 @@ void SlackBackend::Read::connectSettled() {
 #endif
     const int tickMs = int((often ? 5'000 : 15'000) / speed);
     tickTimer        = b._app.addTimer(std::max(tickMs, 1), true, [this] { tick(); });
+    if (countsDisabled && !b.hasRealtimePush() && !emptyChecks.empty())
+        later(0, [this] { confirmNextEmpty(); });
 }
 
 void SlackBackend::Read::loadUsers(prim::Fn<void(const std::string &)> done, Lane lane) {
@@ -1084,8 +1157,15 @@ void SlackBackend::Read::noteOffRoster(const std::unordered_set<std::string> &in
 void SlackBackend::Read::loadConversations(prim::Fn<void(const std::string &)> done) {
     const uint64_t markEpochAtStart    = unreadMarkEpoch;
     const uint64_t confirmEpochAtStart = unreadMarkConfirmedEpoch;
+    ++conversationsInFlight;
+    auto finish = [this, done = std::move(done)](const std::string &err) mutable {
+        if (conversationsInFlight > 0)
+            --conversationsInFlight;
+        if (done)
+            done(err);
+    };
     if (convListRestricted) {
-        loadViaWebClient(std::move(done), markEpochAtStart, confirmEpochAtStart);
+        loadViaWebClient(std::move(finish), markEpochAtStart, confirmEpochAtStart);
         return;
     }
     auto acc = std::make_shared<std::vector<model::Conversation>>();
@@ -1109,7 +1189,7 @@ void SlackBackend::Read::loadConversations(prim::Fn<void(const std::string &)> d
         },
         [this,
          acc,
-         done = std::move(done),
+         finish = std::move(finish),
          markEpochAtStart,
          confirmEpochAtStart](const std::string &err) mutable {
             if (err == "enterprise_is_restricted") {
@@ -1119,16 +1199,16 @@ void SlackBackend::Read::loadConversations(prim::Fn<void(const std::string &)> d
                         "slack", "users.conversations restricted (Grid): client.userBoot + im.list"
                     );
                 convListRestricted = true;
-                loadViaWebClient(std::move(done), markEpochAtStart, confirmEpochAtStart);
+                loadViaWebClient(std::move(finish), markEpochAtStart, confirmEpochAtStart);
                 return;
             }
             if (!err.empty()) {
                 LOG_WARN("slack", "users.conversations: %s", err.c_str());
-                done(err);
+                finish(err);
                 return;
             }
             applyRoster(std::move(*acc), markEpochAtStart, confirmEpochAtStart);
-            done({});
+            finish({});
         }
     );
 }
@@ -1650,6 +1730,10 @@ void SlackBackend::Read::enrichDmActivity() {
             if (!info)
                 return;
             b.reconcileDirectConversation(id, *info);
+            if (info->latest > 0 && knownEmpty.count(id)) {
+                setKnownEmpty(id, false);
+                unknownZero.erase(id);
+            }
             if (const ConvRef r = s.findConversation(id); r != kNoConv)
                 reopenIfNewer(r, info->latest);
         });
@@ -2056,7 +2140,7 @@ void SlackBackend::Read::pollDmPresence() {
 }
 
 void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
-    if (dndUnavailable)
+    if (dndUnavailable || dndInFlight)
         return;
     lastDnd = now();
     std::vector<std::string> ids;
@@ -2079,10 +2163,13 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
             joined += ',';
         joined += id;
     }
+    dndInFlight          = true;
+    const uint64_t epoch = dndEpoch;
     call(
         "dnd.teamInfo",
         net::formEncode({{"users", joined}}),
-        [this](const json::Document &doc, const std::string &err) {
+        [this, epoch](const json::Document &doc, const std::string &err) {
+            dndInFlight = false;
             if (!err.empty()) {
                 if (err == "missing_scope" || err == "not_allowed_token_type" ||
                     err == "method_deprecated" || err == "deprecated_endpoint" ||
@@ -2090,6 +2177,8 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
                     dndUnavailable = true;
                 return;
             }
+            if (epoch != dndEpoch)
+                return; // /dnd or a realtime update changed DND while this was out
             int changed = 0;
             for (const json::Value status : doc.root()["users"]) {
                 const UserRef ref = s.findUser(status.key());
@@ -2110,10 +2199,13 @@ void SlackBackend::Read::pollDnd(const std::vector<UserRef> &users) {
 
 void SlackBackend::Read::refreshSelfPresence(prim::Fn<void()> then) {
     // No "user": Slack answers the rich self snapshot (online, manual_away…).
+    ++selfPresenceInFlight;
     call(
         "users.getPresence",
         {},
         [this, then = std::move(then)](const json::Document &doc, const std::string &err) {
+            if (selfPresenceInFlight > 0)
+                --selfPresenceInFlight;
             if (err == "cancelled")
                 return;
             if (err.empty()) {
@@ -2146,9 +2238,12 @@ void SlackBackend::Read::refreshSelfPresence(prim::Fn<void()> then) {
 // SERVER state moved since the previous snapshot change, which
 // never fights a local toggle still on its way.
 void SlackBackend::Read::refreshStarred() {
+    if (starsInFlight)
+        return;
     lastStarred = now();
     if (starsUnavailable)
         return;
+    starsInFlight = true;
     auto ids = std::make_shared<std::vector<std::string>>();
     paginate(
         "stars.list",
@@ -2156,6 +2251,7 @@ void SlackBackend::Read::refreshStarred() {
         "items",
         [ids](const json::Value &items) { mapjson::starredConversationIds(items, *ids); },
         [this, ids](const std::string &err) {
+            starsInFlight = false;
             if (!err.empty()) {
                 if (isMethodUnavailable(err))
                     starsUnavailable = true;
@@ -2413,13 +2509,17 @@ void SlackBackend::moveSection(const std::string &id, int step) {
 // saved.list (session tokens only): "save for later"
 // items and their due times, diffed against the previous snapshot as above.
 void SlackBackend::Read::refreshSaved() {
+    if (savedInFlight)
+        return;
     lastSaved = now();
     if (!session || savedUnavailable)
         return;
+    savedInFlight = true;
     call(
         "saved.list",
         "limit=50&filter=saved",
         [this](const json::Document &doc, const std::string &err) {
+            savedInFlight = false;
             if (!err.empty()) {
                 if (isMethodUnavailable(err))
                     savedUnavailable = true;
@@ -2442,14 +2542,25 @@ void SlackBackend::Read::refreshSaved() {
                 s.setSaved(c, ts, saved, due, savedAt); // + the Saved messages page
             };
             for (const auto &[c, ts, created] : refs) {
-                const std::string k  = threadKey(c, ts);
-                const auto        it = serverSaved.find(k);
-                if (!savedPrimed || it == serverSaved.end() || it->second != fresh[k])
+                const std::string k     = threadKey(c, ts);
+                const auto        it    = serverSaved.find(k);
+                const bool        known = it != serverSaved.end();
+                const auto       *item  = s.findSaved(c, ts);
+                const bool        have  = item != nullptr;
+                if (localUnsaved.count(k))
+                    continue; // cancelled here: a stale server answer must not resurrect it
+                if (known && !have)
+                    continue; // locally removed a confirmed item: keep it removed
+                if (known && have && item->due != it->second && fresh[k] == it->second)
+                    continue; // local reminder change waits until the server catches up
+                if (!savedPrimed || !known || it->second != fresh[k] || !have)
                     apply(c, ts, true, fresh[k], created);
             }
             for (const auto &[k, due] : serverSaved)
-                if (!fresh.count(k))
+                if (!fresh.count(k)) {
                     apply(keyConv(k), keyTs(k), false, 0, 0);
+                    localUnsaved.erase(k);
+                }
             serverSaved = std::move(fresh);
             savedPrimed = true;
             extrasChanged();
@@ -2458,20 +2569,40 @@ void SlackBackend::Read::refreshSaved() {
     );
 }
 
+void SlackBackend::Read::noteLocalSaved(ConvRef c, Ts ts, bool saved) {
+    const std::string k = threadKey(c, ts);
+    if (saved)
+        localUnsaved.erase(k);
+    else
+        localUnsaved.insert(k);
+}
+
 // The messages still waiting to be posted. A session lists the web client's
 // dated drafts (drafts.list; chat.scheduledMessages.list refuses its token),
 // a token Slack's scheduled messages. Either way the list replaces the
 // Store's, and a re-list follows each due time so a sent one goes.
 void SlackBackend::Read::refreshScheduled() {
+    if (scheduledInFlight) {
+        scheduledAgain = true;
+        return;
+    }
     lastScheduled = now();
     if (scheduledUnavailable)
         return;
+    scheduledInFlight = true;
     const bool        drafts = session;
     const char *const method = drafts ? "drafts.list" : "chat.scheduledMessages.list";
     call(
         method,
         drafts ? "is_active=true&limit=100" : "limit=100",
         [this, drafts, method](const json::Document &doc, const std::string &err) {
+            scheduledInFlight = false;
+            const auto again  = [this] {
+                if (!scheduledAgain)
+                    return;
+                scheduledAgain = false;
+                refreshScheduled();
+            };
             if (!err.empty()) {
                 if (isMethodUnavailable(err)) {
                     LOG_INFO(
@@ -2479,6 +2610,7 @@ void SlackBackend::Read::refreshScheduled() {
                     );
                     scheduledUnavailable = true;
                 }
+                again();
                 return;
             }
             const auto secs = mapjson::epochSecs; // a number or a string
@@ -2524,6 +2656,7 @@ void SlackBackend::Read::refreshScheduled() {
                         refreshScheduled();
                 });
             }
+            again();
         }
     );
 }
@@ -2534,72 +2667,165 @@ void SlackBackend::refreshScheduled() {
 
 // ── Message reminders ───────────────────────────────────────────────────────
 
-// Wake at the nearest due reminder not fired yet
-// (at least 1 s out, so firing never runs inside a Store change; at most
-// 6 h, then look again).
+// Wake at the nearest due reminder (or deferred retry) not fired yet:
+// future due times sleep at most 6 h; deferred ones follow their bounded
+// backoff instead of spinning on a past due time.
 void SlackBackend::Read::armReminders() {
     if (reminderTimer)
         b._app.cancelTimer(reminderTimer);
-    reminderTimer   = 0;
-    int64_t nearest = 0;
-    for (const model::Store::SavedItem &it : s.savedList())
-        if (it.due > 0 && !it.fired && (!nearest || it.due < nearest))
-            nearest = it.due;
-    if (!nearest)
+    reminderTimer = 0;
+    // Forget deferred state for items that are gone, fired or rescheduled.
+    for (auto it = reminderDeferred.begin(); it != reminderDeferred.end();) {
+        const ConvRef c = keyConv(it->first);
+        const Ts      ts = keyTs(it->first);
+        const model::Store::SavedItem *saved =
+            c < s.conversationCount() ? s.findSaved(c, ts) : nullptr;
+        if (!saved || saved->fired || saved->due <= 0 || saved->due != it->second.due)
+            it = reminderDeferred.erase(it);
+        else
+            ++it;
+    }
+    const int64_t tWall = base::nowSecs();
+    const int64_t tNow  = now();
+    int64_t       wait  = 0;
+    auto          consider = [&](int64_t ms) {
+        if (ms < 1)
+            ms = 1;
+        if (!wait || ms < wait)
+            wait = ms;
+    };
+    for (const model::Store::SavedItem &it : s.savedList()) {
+        if (it.due <= 0 || it.fired)
+            continue;
+        const std::string key = threadKey(it.conv, it.ts);
+        if (reminderAttempting.count(key))
+            continue;
+        if (it.due > tWall) {
+            const int64_t secs = std::clamp<int64_t>(it.due - tWall, 1, kMaxReminderSleepSecs);
+            consider(secs * 1000);
+        } else if (const auto d = reminderDeferred.find(key); d != reminderDeferred.end()) {
+            consider(d->second.retryAt - tNow);
+        } else {
+            consider(1000); // due without an attempt pending: fire soon
+        }
+    }
+    if (!wait)
         return;
-    const int64_t secs = std::clamp<int64_t>(nearest - base::nowSecs(), 1, kMaxReminderSleepSecs);
-    reminderTimer      = b._app.addTimer(int(secs * 1000 / speed), false, [this] {
+    const int64_t realMs = std::clamp<int64_t>(wait / speed, 1, INT32_MAX);
+    reminderTimer = b._app.addTimer(int(realMs), false, [this] {
         reminderTimer = 0;
         fireDueReminders();
     });
 }
 
-// Each due reminder is marked fired (and saved)
-// first, then announced — unless it is over a week late (a machine that was
-// off), which goes quietly. The item stays listed.
+// Each due reminder is announced (unless it is over a week late — a machine
+// that was off — which goes quietly) and only marked fired once delivery
+// actually happened. A paused/disabled/muted delivery leaves it due for a
+// bounded retry, and a quiet late one is saved immediately. The item stays
+// listed either way.
 void SlackBackend::Read::fireDueReminders() {
-    const int64_t                              t = base::nowSecs();
-    std::vector<std::pair<ConvRef, Ts>>        due;
+    const int64_t                              t    = base::nowSecs();
+    const int64_t                              mono = now();
     // A copy: marking one fired reorders the Store's list.
     const std::vector<model::Store::SavedItem> items = s.savedList();
+    bool                                       changed = false;
     for (const model::Store::SavedItem &it : items) {
         if (it.due <= 0 || it.fired || it.due > t)
             continue;
-        s.setReminderFired(it.conv, it.ts, true);
-        if (t - it.due <= kMaxReminderLatenessSecs)
-            due.emplace_back(it.conv, it.ts);
+        const std::string key = threadKey(it.conv, it.ts);
+        if (reminderAttempting.count(key))
+            continue;
+        if (t - it.due > kMaxReminderLatenessSecs) {
+            reminderDeferred.erase(key);
+            s.setReminderFired(it.conv, it.ts, true);
+            changed = true;
+            continue;
+        }
+        if (const auto d = reminderDeferred.find(key); d != reminderDeferred.end()) {
+            if (d->second.due != it.due) {
+                reminderDeferred.erase(d);
+            } else if (d->second.retryAt > mono) {
+                continue;
+            }
+        }
+        reminderAttempting.insert(key);
+        announceReminder(it.conv, it.ts, it.due);
     }
-    if (!due.empty())
+    // Even a week-late reminder fired quietly must persist its fired state.
+    if (changed)
         extrasChanged();
     armReminders();
-    for (const auto &[c, ts] : due)
-        announceReminder(c, ts);
 }
 
-// The notification wants the message's text; a
-// reminder whose preview isn't known looks it up first (once).
-void SlackBackend::Read::announceReminder(ConvRef c, Ts ts) {
-    const model::Store::SavedItem *it = s.findSaved(c, ts);
-    if (!it)
-        return; // removed meanwhile
-    auto emit = [this, c, ts] {
-        if (s.findSaved(c, ts) && b.onReminderDue) {
-            auto fn = b.onReminderDue;
-            fn(c, ts);
+// The notification wants the message's text; a reminder whose preview isn't
+// known looks it up first (once), then reports the delivery result back.
+void SlackBackend::Read::announceReminder(ConvRef c, Ts ts, int64_t due) {
+    const std::string key = threadKey(c, ts);
+    const auto        finish = [this, c, ts, key, due](bool delivered) {
+        reminderAttempting.erase(key);
+        if (c < s.conversationCount()) {
+            const model::Store::SavedItem *saved = s.findSaved(c, ts);
+            if (saved && !saved->fired && saved->due == due) {
+                if (delivered) {
+                    reminderDeferred.erase(key);
+                    s.setReminderFired(c, ts, true);
+                    extrasChanged();
+                } else {
+                    DeferredReminder &d = reminderDeferred[key];
+                    if (d.due != due) {
+                        d          = DeferredReminder{};
+                        d.due      = due;
+                    }
+                    if (d.failures < 6)
+                        ++d.failures;
+                    const int64_t delay = std::min<int64_t>(
+                        kReminderRetryMaxMs,
+                        kReminderRetryMinMs << std::min(d.failures - 1, 4)
+                    );
+                    d.retryAt = now() + delay;
+                }
+            } else {
+                reminderDeferred.erase(key);
+            }
+        } else {
+            reminderDeferred.erase(key);
         }
+        armReminders();
     };
+    auto deliver = [this, c, ts, key, due, finish]() {
+        if (c >= s.conversationCount() || !s.findSaved(c, ts)) {
+            finish(true);
+            return;
+        }
+        bool delivered = true;
+        if (b.onReminderDue) {
+            auto fn   = b.onReminderDue;
+            delivered = fn(c, ts);
+        }
+        finish(delivered);
+    };
+    const model::Store::SavedItem *it = s.findSaved(c, ts);
+    if (!it) {
+        reminderAttempting.erase(key);
+        armReminders();
+        return;
+    }
     if (it->previewed) {
-        emit();
+        deliver();
         return;
     }
     if (const model::Message *m = s.findMessage(c, ts)) {
         s.setSavedPreview(c, ts, m);
-        emit();
+        extrasChanged();
+        deliver();
         return;
     }
-    b.loadMessage(c, ts, [this, c, ts, emit](bool ok, model::Message m) {
-        s.setSavedPreview(c, ts, ok ? &m : nullptr);
-        emit();
+    b.loadMessage(c, ts, [this, c, ts, deliver](bool ok, model::Message m) mutable {
+        if (c < s.conversationCount() && s.findSaved(c, ts)) {
+            s.setSavedPreview(c, ts, ok ? &m : nullptr);
+            extrasChanged();
+        }
+        deliver();
     });
 }
 
@@ -2732,7 +2958,7 @@ SlackBackend::Read::mapPage(ConvRef c, const json::Value &arr, bool topLevel) {
             m.saved = old->saved;
             m.preserveBroadcastContext(*old);
         } else
-            m.saved = serverSaved.count(threadKey(c, m.ts)) > 0;
+            m.saved = s.findSaved(c, m.ts) != nullptr;
         page.push_back(std::move(m));
     }
     model::sortByTs(page);
@@ -2778,8 +3004,18 @@ void SlackBackend::loadHistory(ConvRef conv, Ts before, Done done) {
             _read->resolveAuthors(page);
             if (!before)
                 _read->applyHuddleRoom(conv, doc.root()["messages"]);
-            const bool more = doc.root()["has_more"].boolean();
+            const bool more  = doc.root()["has_more"].boolean();
+            const bool empty = page.empty();
             _store.addPage(conv, std::move(page));
+            const std::string id = _store.conversation(conv).id;
+            if (empty) {
+                if (_store.conversation(conv).latest == 0) {
+                    _read->setKnownEmpty(id, true);
+                    _read->unknownZero.erase(id);
+                }
+            } else {
+                _read->setKnownEmpty(id, false);
+            }
             if (_store.conversation(conv).hasMoreBefore != more)
                 _store.updateConversation(conv, [more](model::Conversation &c) {
                     c.hasMoreBefore = more;
@@ -2809,8 +3045,31 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
         model::Message              rootMsg;
         bool                        haveRoot = false;
         std::vector<char>           parentIsMe; // per reply
+        // A live refresh's pre-refresh baseline: what was already known
+        // before the thread load's own response can update the Store root.
+        Ts                          liveBase     = 0;
+        bool                        liveBaseline = false;
     };
     auto acc = std::make_shared<Acc>();
+    if (live) {
+        const std::vector<const model::Message *> have = s.threadTimeline(c, root);
+        for (size_t i = have.size(); i-- > 0;)
+            if (!have[i]->pending) {
+                acc->liveBase     = have[i]->ts;
+                acc->liveBaseline = true;
+                break;
+            }
+        if (!acc->liveBaseline)
+            if (const model::Message *rm = s.findMessage(c, root)) {
+                if (rm->latestReply) {
+                    acc->liveBase     = rm->latestReply;
+                    acc->liveBaseline = true;
+                } else if (rm->replyCount == 0) {
+                    acc->liveBase     = rm->ts;
+                    acc->liveBaseline = true;
+                }
+            }
+    }
     paginate(
         "conversations.replies",
         net::formEncode({{"channel", id}, {"ts", model::formatTs(root)}, {"limit", kHistoryLimit}}),
@@ -2844,18 +3103,16 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                     done(false, "channel_not_found");
                 return;
             }
-            // A root in the loaded history gets its thread fields refreshed;
-            // an older one is kept beside the replies for the thread view.
-            if (acc->haveRoot) {
-                std::vector<model::Message> one;
-                one.push_back(std::move(acc->rootMsg));
-                resolveAuthors(one);
-                s.setThreadRoot(c, std::move(one.front()));
-            }
             resolveAuthors(acc->replies);
-            std::vector<const model::Message *> have = s.threadTimeline(c, root);
             // Every page was read, so the set is complete: a reply we hold
             // that the server no longer has was deleted elsewhere.
+            std::vector<const model::Message *> have = s.threadTimeline(c, root);
+            Ts                                  newest = 0;
+            for (size_t i = have.size(); i-- > 0;)
+                if (!have[i]->pending) {
+                    newest = have[i]->ts;
+                    break;
+                }
             if (!have.empty()) {
                 std::vector<Ts> fetched, gone;
                 fetched.reserve(acc->replies.size());
@@ -2867,16 +3124,36 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                         gone.push_back(m->ts);
                 for (Ts ts : gone)
                     s.removeMessage(c, ts);
-                have = s.threadTimeline(c, root);
             }
-            if (live && !have.empty()) {
-                const Ts newest = have.back()->ts;
-                for (size_t i = 0; i < acc->replies.size(); ++i)
-                    if (acc->replies[i].ts > newest)
-                        inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
+            // A refresh of the open thread delivers replies past what we held
+            // before (even when the thread was root-only and held none). An
+            // unloaded thread with existing replies uses the pre-refresh root
+            // tip as its baseline; with no baseline at all the first response
+            // is an authoritative load, never a wave of arrivals.
+            if (live) {
+                Ts   floor    = newest;
+                bool injectOk = floor != 0;
+                if (!injectOk && acc->liveBaseline) {
+                    floor    = acc->liveBase;
+                    injectOk = true;
+                }
+                if (injectOk)
+                    for (size_t i = 0; i < acc->replies.size(); ++i)
+                        if (acc->replies[i].ts > floor)
+                            inject(c, acc->replies[i].clone(), acc->parentIsMe[i]);
             }
             if (!acc->replies.empty())
                 s.addPage(c, std::move(acc->replies), true);
+            // A root in the loaded history gets its thread fields refreshed;
+            // an older one is kept beside the replies for the thread view.
+            // Applied after the arrivals so its authoritative reply_count is
+            // not incremented again by addMessage.
+            if (acc->haveRoot) {
+                std::vector<model::Message> one;
+                one.push_back(std::move(acc->rootMsg));
+                resolveAuthors(one);
+                s.setThreadRoot(c, std::move(one.front()));
+            }
             if (done)
                 done(true, {});
         },
@@ -2986,24 +3263,41 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
     const auto conv = [this](const std::string &k) -> const std::string & {
         return b.convId(keyConv(k));
     };
+    // The Store holds the current saved/reminder state, including optimistic
+    // changes not yet in saved.list; serverSaved stays the diff baseline for
+    // refreshSaved.
     w.key("saved").beginArray();
-    for (const auto &[k, due] : serverSaved)
-        if (!conv(k).empty()) {
-            const model::Store::SavedItem *it = s.findSaved(keyConv(k), keyTs(k));
-            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).value(due);
-            w.value(it ? it->savedAt : int64_t(0)).value(it && it->fired);
-            // Reminder previews: what the message said, so the Saved
-            // page and a due reminder show it without fetching it again.
-            if (it && it->previewed &&
-                (!it->text.empty() || it->author != kNoUser || !it->botName.empty())) {
-                w.value(previewText(it->text))
-                    .value(it->author != kNoUser ? s.user(it->author).id : std::string())
-                    .value(int64_t(it->thread))
-                    .value(it->botName)
-                    .value(it->botAvatar);
-            }
-            w.endArray();
+    for (const model::Store::SavedItem &it : s.savedList()) {
+        if (it.conv >= s.conversationCount() || it.ts <= 0)
+            continue;
+        const std::string &id = s.conversation(it.conv).id;
+        if (id.empty())
+            continue;
+        w.beginArray().value(id).value(int64_t(it.ts)).value(it.due);
+        w.value(it.savedAt).value(it.fired);
+        // Reminder previews: what the message said, so the Saved page and a
+        // due reminder show it without fetching it again.
+        if (it.previewed) {
+            w.value(previewText(it.text))
+                .value(it.author != kNoUser ? s.user(it.author).id : std::string())
+                .value(int64_t(it.thread))
+                .value(it.botName)
+                .value(it.botAvatar);
         }
+        w.endArray();
+    }
+    // The server-confirmed baseline and local cancellations are separate from
+    // the Store's (possibly optimistic) saved items, so a warm restart's
+    // first saved.list removes only what the server had confirmed and keeps
+    // local-only saves/reminders until they are confirmed or cancelled.
+    w.endArray().key("savedServer").beginArray();
+    for (const auto &[k, due] : serverSaved)
+        if (!conv(k).empty())
+            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).value(due).endArray();
+    w.endArray().key("savedCancelled").beginArray();
+    for (const std::string &k : localUnsaved)
+        if (!conv(k).empty())
+            w.beginArray().value(conv(k)).value(int64_t(keyTs(k))).endArray();
     w.endArray().key("followed").beginArray();
     for (const std::string &k : followed)
         if (!conv(k).empty())
@@ -3027,6 +3321,12 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
     w.endArray().key("closed").beginArray();
     for (const auto &[id, at] : closed)
         w.beginArray().value(id).value(int64_t(at)).endArray();
+    w.endArray().key("empty").beginArray();
+    for (const std::string &id : knownEmpty) {
+        const ConvRef r = s.findConversation(id);
+        if (r != kNoConv && s.conversation(r).latest == 0)
+            w.value(id);
+    }
     w.endArray();
     if (b._muteSynced) { // Slack's mute list was read here once: the local leftovers
         w.key("mute").beginObject().key("synced").value(true).key("local").beginArray();
@@ -3039,7 +3339,8 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
 void SlackBackend::Read::loadExtras(const json::Value &x) {
     for (const json::Value v : x["saved"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer()) {
-            serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
+            // Legacy caches without savedServer carry no confirmation mark:
+            // treat their items as local (retained) until saved.list confirms.
             // Saved messages lists it before the first saved.list answers.
             s.setSavedItem(c, v[1].integer(), true, v[2].integer(), v[3].integer());
             if (v[4].boolean())
@@ -3059,6 +3360,14 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
                 s.setSavedPreview(c, m.ts, &m);
             }
         }
+    if (x["savedServer"].isArray())
+        for (const json::Value v : x["savedServer"])
+            if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
+                serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
+    if (x["savedCancelled"].isArray())
+        for (const json::Value v : x["savedCancelled"])
+            if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
+                localUnsaved.insert(threadKey(c, v[1].integer()));
     for (const json::Value v : x["followed"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
             followed.insert(threadKey(c, v[1].integer()));
@@ -3083,6 +3392,13 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
     for (const json::Value v : x["closed"])
         if (s.findConversation(v[0].str()) != kNoConv) // the gone ones drop out
             closed[std::string(v[0].str())] = v[1].integer();
+    for (const json::Value v : x["empty"])
+        if (!v.str().empty()) {
+            const ConvRef c = s.findConversation(v.str());
+            if (c == kNoConv ||
+                (s.conversation(c).latest == 0 && s.conversation(c).messages.empty()))
+                knownEmpty.emplace(v.str());
+        }
     if (x["mute"]["synced"].boolean()) {
         b._muteSynced = true;
         for (const json::Value v : x["mute"]["local"])
@@ -3161,7 +3477,7 @@ void SlackBackend::Read::tick() {
         (t - lastRoster >= rosterGap || (rosterWanted && t - lastRoster >= kRosterSoonestGapMs));
     const bool reconcileRoster =
         push && markedReconcileWanted && t - lastRoster >= kRosterSoonestGapMs;
-    if (periodicRoster || reconcileRoster) {
+    if ((periodicRoster || reconcileRoster) && conversationsInFlight == 0) {
         lastRoster = t;
         if (periodicRoster)
             rosterWanted = false;
@@ -3177,13 +3493,16 @@ void SlackBackend::Read::tick() {
         loadConversations([](const std::string &) {});
     }
     pruneThreadState();
+    if (countsDisabled && !b.hasRealtimePush())
+        confirmNextEmpty();
     // (0b) One request reports every conversation's activity.
     if (!push && !countsDisabled && t - lastCounts >= kCountsPollGapMs) {
         lastCounts = t;
         pollUnreadCounts();
     }
     // (0c) Thread replies move no channel's `latest`: only the feed sees them.
-    if (!push && session && !threadsUnavailable && t - lastThreads >= kThreadsPollGapMs) {
+    if (!push && session && !threadsUnavailable && !threadsPollInFlight &&
+        t - lastThreads >= kThreadsPollGapMs) {
         lastThreads = t;
         pollThreadReplies();
     }
@@ -3199,8 +3518,17 @@ void SlackBackend::Read::tick() {
         lastFg = t;
         pollConversation(openConv, true);
     }
+    // Retry first-message deliveries whose history poll failed (bounded
+    // exponential backoff; the open chat's own poll already carries them).
+    for (ConvRef c = 0; c < ConvRef(pendingDelivery.size()) && c < s.conversationCount();
+         ++c) {
+        PendingDelivery &d = pendingDelivery[c];
+        if (!d.active || c == openConv || d.retryAt > t || !s.conversation(c).member)
+            continue;
+        pollConversation(c, false);
+    }
     // (2b) Renames and avatars: a day after the last users.list.
-    if (t - lastUsers >= kUsersRefreshGapMs) {
+    if (!usersLoading && t - lastUsers >= kUsersRefreshGapMs) {
         lastUsers = t;
         // Names are there already: behind whatever the user waits for.
         loadUsers([](const std::string &) {}, usersLoaded ? Lane::Background : Lane::Normal);
@@ -3247,11 +3575,9 @@ void SlackBackend::Read::tick() {
     // Self DND is a notification gate while hidden too. Poll only me on the
     // normal cadence: do not drag the DM presence round (or every partner)
     // along just to notice a pause changed in another client.
-    if (!push && !visible && t - lastDnd >= kPresencePollGapMs) {
-        lastDnd = t;
+    if (!visible && t - lastDnd >= kPresencePollGapMs)
         pollDnd({});
-    }
-    if (t - lastSelf >= kSelfPresenceGapMs) {
+    if (selfPresenceInFlight == 0 && t - lastSelf >= kSelfPresenceGapMs) {
         lastSelf = t;
         refreshSelfPresence();
     }
@@ -3313,6 +3639,7 @@ void SlackBackend::Read::pollUnreadCounts() {
                 );
                 countsDisabled = true;
                 activity.clear();
+                unknownZero.clear();
                 activityPrimed = false;
             }
         }
@@ -3414,11 +3741,29 @@ void SlackBackend::Read::applyActivity(
     struct Moved {
         ConvRef         conv;
         mapjson::Counts prev, now;
+        bool            allowEmpty = true;
     };
     std::vector<Moved> moved;
     for (const mapjson::Counts &c : snapshot) {
         const auto       it         = activity.find(c.id);
         const bool       firstSeen  = priming || it == activity.end();
+        // The roster fallback (users.conversations) carries no activity
+        // fields: an all-zero entry means "missing", not "read and empty".
+        // Keep local cursors/badges and any newer baseline; seed a zero
+        // baseline on first sight so later real activity is a move and polls.
+        const bool allZero = !c.latest && !c.lastRead && !c.unread && !c.mentions;
+        if (!fromCounts && allZero) {
+            if (firstSeen) {
+                activity[c.id] = c;
+                if (!knownEmpty.count(c.id)) {
+                    unknownZero.insert(c.id);
+                    if (const ConvRef r = s.findConversation(c.id);
+                        r != kNoConv && s.conversation(r).member)
+                        queueEmptyCheck(c.id);
+                }
+            }
+            continue;
+        }
         const auto       markIt     = unreadMarks.find(c.id);
         const bool       hasMark    = markIt != unreadMarks.end();
         const UnreadMark mark       = hasMark ? markIt->second : UnreadMark{};
@@ -3436,7 +3781,21 @@ void SlackBackend::Read::applyActivity(
         const bool stale =
             !firstSeen && (c.latest < it->second.latest ||
                            (c.lastRead < it->second.lastRead && !freshAfterMark));
+        const bool knownEmptyBefore = knownEmpty.count(c.id) != 0;
+        const bool unknownZeroBefore = unknownZero.count(c.id) != 0;
         const ConvRef r = s.findConversation(c.id);
+        if (!stale) {
+            if (c.latest == 0) {
+                if (fromCounts && r != kNoConv && s.conversation(r).latest == 0 &&
+                    s.conversation(r).messages.empty()) {
+                    setKnownEmpty(c.id, true);
+                    unknownZero.erase(c.id);
+                }
+            } else {
+                setKnownEmpty(c.id, false);
+                unknownZero.erase(c.id);
+            }
+        }
         if (r != kNoConv && !stale) {
             reopenIfNewer(r, c.latest); // a closed DM with newer activity opens again
             const model::Conversation &x = s.conversation(r);
@@ -3535,10 +3894,14 @@ void SlackBackend::Read::applyActivity(
         if (stale)
             continue; // keep the previous answer as the baseline
         const mapjson::Counts prev = it->second;
-        if (c.latest > prev.latest || c.unread > prev.unread || c.mentions > prev.mentions)
-            moved.push_back({r, prev, c});
-        else
+        if (c.latest > prev.latest || c.unread > prev.unread || c.mentions > prev.mentions) {
+            const bool fromZero   = prev.latest == 0;
+            const bool allowEmpty =
+                !fromZero || !unknownZeroBefore || knownEmptyBefore || c.lastRead > 0;
+            moved.push_back({r, prev, c, allowEmpty});
+        } else {
             it->second = c;
+        }
     }
     prim::sort(moved.begin(), moved.end(), [](const Moved &a, const Moved &b2) {
         return a.now.latest > b2.now.latest;
@@ -3548,21 +3911,30 @@ void SlackBackend::Read::applyActivity(
         const model::Conversation *c = m.conv == kNoConv ? nullptr : &s.conversation(m.conv);
         const bool mutedQuiet = c && (c->muted || c->notify == model::NotifyLevel::Nothing) &&
                                 m.now.mentions <= m.prev.mentions;
-        // The open chat has its own poll; hidden, that one is slow, so it
-        // comes forward instead.
-        if (!c || !c->member || mutedQuiet || (m.conv == openConv && visible)) {
+        // The open chat also comes forward: its tick poll may already have a
+        // baseline at the snapshot's latest, which would miss a first message.
+        if (!c || !c->member || mutedQuiet) {
             activity[m.now.id] = m.now;
             continue;
         }
         if (budget-- <= 0)
             break; // left stale on purpose: still "moved" next time
         activity[m.now.id] = m.now;
-        if (m.conv == openConv) {
+        const bool fromZero = m.prev.latest == 0;
+        if (fromZero && !m.allowEmpty)
+            continue; // missing fields + no read cursor: the old page is not news
+        Ts floor = m.prev.latest;
+        if (fromZero)
+            floor = std::max(
+                {m.prev.latest, s.conversation(m.conv).lastRead, m.now.lastRead}
+            );
+        const bool fg = m.conv == openConv;
+        if (fg)
             lastFg = now();
-            pollConversation(m.conv, true);
-        } else {
-            pollConversation(m.conv, false, m.prev.latest);
-        }
+        if (fromZero)
+            pollConversation(m.conv, fg, 0, true, m.now.latest, floor);
+        else
+            pollConversation(m.conv, fg, floor, false, m.now.latest);
     }
 }
 
@@ -3602,35 +3974,202 @@ void SlackBackend::Read::pollArrived(ConvRef c) {
     }
 }
 
-void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
+void SlackBackend::Read::setKnownEmpty(const std::string &id, bool empty) {
+    const bool changed =
+        empty ? knownEmpty.insert(id).second : knownEmpty.erase(id) > 0;
+    if (changed)
+        extrasChanged();
+}
+
+void SlackBackend::Read::queueEmptyCheck(const std::string &id) {
+    if (b.hasRealtimePush() || id.empty() || !emptyCheckQueued.insert(id).second)
+        return;
+    emptyChecks.push_back(id);
+}
+
+void SlackBackend::Read::confirmNextEmpty() {
+    while (!emptyChecks.empty()) {
+        const std::string id = std::move(emptyChecks.front());
+        emptyChecks.pop_front();
+        emptyCheckQueued.erase(id);
+        const ConvRef c = s.findConversation(id);
+        if (c == kNoConv || !s.conversation(c).member)
+            continue;
+        if (s.conversation(c).latest != 0 || !s.conversation(c).messages.empty() ||
+            knownEmpty.count(id))
+            continue;
+        const auto it = activity.find(id);
+        if (it == activity.end() || it->second.latest != 0)
+            continue;
+        pollConversation(c, c == openConv);
+        return; // one confirmation per tick: bounded background load
+    }
+}
+
+void SlackBackend::Read::notePendingDelivery(ConvRef c, Ts floor, Ts covered) {
+    if (pendingDelivery.size() <= size_t(c))
+        pendingDelivery.resize(size_t(c) + 1);
+    PendingDelivery &d = pendingDelivery[c];
+    if (!d.active) {
+        d          = {};
+        d.active   = true;
+        d.floor    = floor;
+        d.covered  = covered;
+        return;
+    }
+    d.floor   = std::min(d.floor, floor);
+    d.covered = std::max(d.covered, covered);
+}
+
+void SlackBackend::Read::deliverySucceeded(
+    ConvRef c, bool delivering, Ts floor, Ts covered
+) {
+    if (!delivering || c >= pendingDelivery.size())
+        return;
+    PendingDelivery &d = pendingDelivery[c];
+    if (!d.active)
+        return;
+    if (floor <= d.floor && covered >= d.covered)
+        d = {};
+}
+
+void SlackBackend::Read::deliveryFailed(ConvRef c) {
+    if (c >= pendingDelivery.size() || !pendingDelivery[c].active)
+        return;
+    PendingDelivery &d = pendingDelivery[c];
+    ++d.failures;
+    const int64_t shift = std::min(d.failures - 1, 6);
+    const int64_t delay = std::min<int64_t>(300'000, 5'000LL << shift);
+    d.retryAt           = now() + delay;
+}
+
+void SlackBackend::Read::finishConversationPoll(ConvRef c) {
+    if (c < pollInFlight.size())
+        pollInFlight[c] = 0;
+    if (c >= pollQueued.size())
+        return;
+    const QueuedPoll q = pollQueued[c];
+    if (!q.pending)
+        return;
+    pollQueued[c] = {};
     if (c >= s.conversationCount())
         return;
-    Ts lastKnown = c < pollBaseline.size() ? pollBaseline[c] : 0;
-    if (!lastKnown)
-        lastKnown = hint;
-    if (!lastKnown)
-        lastKnown = s.conversation(c).latest;
+    const bool pendingActive =
+        c < pendingDelivery.size() && pendingDelivery[c].active;
+    const bool keepFirst =
+        q.fromEmpty || pendingActive || knownEmpty.count(s.conversation(c).id) > 0;
+    const bool roleMismatch = q.foreground ? openConv != c : openConv == c;
+    if (roleMismatch && !keepFirst)
+        return;
+    const bool fg = keepFirst ? (openConv == c) : q.foreground;
+    later(0, [this, c, q, fg] {
+        if (c >= s.conversationCount())
+            return;
+        pollConversation(c, fg, q.hint, q.fromEmpty, q.covered, q.floor);
+    });
+}
+
+void SlackBackend::Read::pollConversation(
+    ConvRef c, bool foreground, Ts hint, bool fromEmpty, Ts covered, Ts floor
+) {
+    if (c >= s.conversationCount())
+        return;
+    if (fromEmpty)
+        notePendingDelivery(c, floor, covered);
+    if (pollInFlight.size() <= size_t(c))
+        pollInFlight.resize(size_t(c) + 1, 0);
+    if (pollQueued.size() <= size_t(c))
+        pollQueued.resize(size_t(c) + 1);
+    if (pollInFlight[c]) {
+        QueuedPoll &q = pollQueued[c];
+        q.pending    = true;
+        q.foreground = q.foreground || foreground;
+        if (fromEmpty) {
+            if (q.fromEmpty)
+                q.floor = std::min(q.floor, floor);
+            else
+                q.floor = floor;
+            q.fromEmpty = true;
+        }
+        q.hint    = std::max(q.hint, hint);
+        q.covered = std::max(q.covered, covered);
+        return;
+    }
+    if (pendingDelivery.size() <= size_t(c))
+        pendingDelivery.resize(size_t(c) + 1);
+    PendingDelivery &pending = pendingDelivery[c];
+    const bool       delivering = fromEmpty || pending.active;
+    Ts               reqFloor   = floor;
+    Ts               reqCovered = covered;
+    if (delivering) {
+        reqFloor   = pending.floor;
+        reqCovered = std::max(covered, pending.covered);
+    }
+    const bool knownEmptyNow = knownEmpty.count(s.conversation(c).id) != 0;
+    Ts         lastKnown     = c < pollBaseline.size() ? pollBaseline[c] : 0;
+    if (delivering) {
+        // An activity diff from a zero baseline (or a confirmation-empty
+        // conversation's first activity) is authoritative: everything past
+        // its earliest floor is new, even if a priming poll advanced
+        // pollBaseline through the same page before this diff arrived.
+        lastKnown = reqFloor;
+    } else if (!lastKnown) {
+        if (hint)
+            lastKnown = hint;
+        else if (!knownEmptyNow)
+            lastKnown = s.conversation(c).latest;
+    }
     // Never scanned: record the head without injecting (that page is old news).
-    const bool     priming  = !lastKnown;
+    // A conversation known to be empty is not an unscanned history: its first
+    // message (and an activity diff from a zero baseline) is news.
+    const bool     priming  = !lastKnown && !delivering && !knownEmptyNow;
     const uint64_t revision = ++pollRevision;
+    pollInFlight[c]         = 1;
+    pollQueued[c]           = {};
     // The newest message held as the request leaves: anything newer arrived
     // while it was out, so the page can't speak for it.
     Ts             held     = 0;
     for (const model::Message &m : s.conversation(c).messages)
         if (!m.pending)
             held = std::max(held, m.ts);
+    const bool deliverySensitive = delivering || knownEmptyNow;
     call(
         "conversations.history",
         net::formEncode({{"channel", b.convId(c)}, {"limit", kHistoryLimit}}),
-        [this, c, foreground, lastKnown, priming, revision, held](
+        [this,
+         c,
+         foreground,
+         lastKnown,
+         priming,
+         revision,
+         held,
+         covered,
+         delivering,
+         reqFloor,
+         reqCovered,
+         deliverySensitive](
             const json::Document &doc, const std::string &err
         ) {
-            if (!err.empty() || c >= s.conversationCount())
+            struct Finish {
+                Read  *read;
+                ConvRef c;
+                ~Finish() { read->finishConversationPoll(c); }
+            } finish{this, c};
+            if (!err.empty()) {
+                if (delivering && c < s.conversationCount())
+                    deliveryFailed(c);
+                return;
+            }
+            if (c >= s.conversationCount())
                 return;
             // Stale intent: the open chat moved on (foreground), or this one
-            // became the open chat (the foreground poll covers it now).
-            if (foreground ? openConv != c : openConv == c)
+            // became the open chat (the foreground poll covers it now). A
+            // first-message delivery still completes; it only skips the
+            // foreground-only merge and deletion checks.
+            const bool roleStale = foreground ? openConv != c : openConv == c;
+            if (roleStale && !deliverySensitive)
                 return;
+            const bool fg = foreground && !roleStale;
             if (completedPoll.size() <= c)
                 completedPoll.resize(c + 1, 0);
             if (revision < completedPoll[c])
@@ -3639,10 +4178,10 @@ void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
             // Unchanged on both sides: nothing to do. Not with a thread open:
             // its catch-up re-reads and root checks run from this answer.
             const uint64_t hash = doc.sourceHash();
-            if (foreground && !openThread && hash && lastHead.conv == c && lastHead.hash == hash &&
-                lastHead.messages == s.messagesRevision(c))
+            if (fg && !openThread && hash && lastHead.conv == c && lastHead.hash == hash &&
+                lastHead.messages == s.messagesRevision(c) && !delivering)
                 return;
-            if (foreground) {
+            if (fg) {
                 lastHead = {};
                 ++headPagesMapped;
             }
@@ -3650,20 +4189,36 @@ void SlackBackend::Read::pollConversation(ConvRef c, bool foreground, Ts hint) {
             applyHuddleRoom(c, doc.root()["messages"]);
             if (!page.empty())
                 baselineOf(c) = page.back().ts;
-            if (priming && !foreground)
+            const std::string id = s.conversation(c).id;
+            if (page.empty()) {
+                if (s.conversation(c).latest == 0) {
+                    setKnownEmpty(id, true);
+                    unknownZero.erase(id);
+                }
+            } else {
+                setKnownEmpty(id, false);
+            }
+            if (priming && !fg)
                 return;
             resolveAuthors(page);
             bool missed = false;
-            if (!priming)
+            if (!priming) {
+                Ts counted = covered;
+                if (const auto it = activity.find(id); it != activity.end())
+                    counted = std::max(counted, it->second.latest);
                 for (const model::Message &m : page)
-                    if (m.ts > lastKnown)
-                        missed = inject(c, m.clone(), false) || missed;
+                    if (m.ts > lastKnown) {
+                        const bool countUnread = !counted || m.ts > counted;
+                        missed = inject(c, m.clone(), false, countUnread) || missed;
+                    }
+            }
+            deliverySucceeded(c, delivering, reqFloor, reqCovered);
             // The socket should have pushed that: it is compromised and
             // re-established (throttled). On a poll-only workspace
             // this poll IS the delivery, not a miss.
             if (missed && b.hasRealtimePush())
                 b.realtimeMissed();
-            if (!foreground || page.empty())
+            if (!fg || page.empty())
                 return;
             // Deleted elsewhere: held from the page's oldest on, but not on
             // it (the page is sorted: mapPage). Judged against what we hold,
@@ -3717,7 +4272,10 @@ void SlackBackend::Read::pollThreadReplies() {
         pollThreadSubs();
         return;
     }
-    const uint64_t unreadEpochAtStart  = threadUnreadEpoch;
+    if (threadsPollInFlight)
+        return;
+    threadsPollInFlight               = true;
+    const uint64_t unreadEpochAtStart = threadUnreadEpoch;
     const uint64_t confirmEpochAtStart = threadUnreadConfirmedEpoch;
     call(
         "subscriptions.thread.getView",
@@ -3727,6 +4285,7 @@ void SlackBackend::Read::pollThreadReplies() {
          sent     = ++feedSent,
          unreadEpochAtStart,
          confirmEpochAtStart](const json::Document &doc, const std::string &err) {
+            threadsPollInFlight = false;
             if (!err.empty()) {
                 if (isFeedRefusal(err)) {
                     LOG_WARN("slack", "subscriptions.thread.getView: %s", err.c_str());
@@ -3812,13 +4371,32 @@ bool SlackBackend::Read::feedThread(
         }
     }
     const bool protectedUnread = staleRead || threadUnreadPending.count(key) != 0;
-    // Read further on some client (here or elsewhere): its notifications go.
-    // An answer older than a local Mark unread is not such a read.
-    if (!protectedUnread)
-        if (Ts &seen = threadReadSeen[key]; lastRead > seen) {
-            seen = lastRead;
+    // Read on some client (here or elsewhere): its notifications go. The
+    // feed's cursor is authoritative both ways when no local Mark unread is
+    // pending: another client's Mark unread moves seen and the late-event
+    // floor back with it. An answer older than a local Mark unread is not
+    // such a read.
+    if (!protectedUnread) {
+        Ts &seen  = threadReadSeen[key];
+        Ts &floor = threadReadFloor[key];
+        if (lastRead > seen) {
+            seen      = lastRead;
+            // Remember the read floor here too: a delayed live/reply event
+            // delivered outside the feed (an open thread's catch-up, a
+            // redelivered event) must not badge/count a reply already read.
+            floor     = std::max(floor, lastRead);
             s.threadRead(c, root, lastRead);
+        } else if (lastRead < seen) {
+            // A remote Mark unread: roll both the cursor and the floor back
+            // so late replies past the new cursor count as unread again.
+            // Shell treats a lower ThreadRead as a rollback, not a new read.
+            seen  = lastRead;
+            floor = lastRead;
+            s.threadRead(c, root, lastRead);
+        } else if (floor < lastRead) {
+            floor = lastRead;
         }
+    }
     // The Threads entry: the feed's own read cursor or mine, whichever is
     // further; a pending local Mark unread keeps its lower floor.
     const Ts floor = protectedUnread ? threadReadFloor[key]
@@ -3884,7 +4462,10 @@ void SlackBackend::Read::announceReplies(
 // only a thread whose newest message moved past its baseline costs a
 // conversations.replies for the news.
 void SlackBackend::Read::pollThreadSubs() {
-    const uint64_t unreadEpochAtStart  = threadUnreadEpoch;
+    if (threadsPollInFlight)
+        return;
+    threadsPollInFlight               = true;
+    const uint64_t unreadEpochAtStart = threadUnreadEpoch;
     const uint64_t confirmEpochAtStart = threadUnreadConfirmedEpoch;
     call(
         "subscriptions.thread.getTimestamps",
@@ -3894,6 +4475,7 @@ void SlackBackend::Read::pollThreadSubs() {
          sent     = ++feedSent,
          unreadEpochAtStart,
          confirmEpochAtStart](const json::Document &doc, const std::string &err) {
+            threadsPollInFlight = false;
             if (!err.empty()) {
                 if (isFeedRefusal(err)) {
                     LOG_WARN("slack", "subscriptions.thread.getTimestamps: %s", err.c_str());
@@ -4311,7 +4893,7 @@ void SlackBackend::loadMessage(ConvRef conv, Ts ts, MessageDone done) {
 // by these rules — every DM message is a red badge,
 // a muted conversation badges only mentions and followed-thread replies,
 // plain channel thread replies don't badge the channel.
-bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
+bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe, bool countUnread) {
     if (c >= s.conversationCount())
         return false;
     if (s.findMessage(c, m.ts)) {
@@ -4371,11 +4953,45 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
     const model::Conversation &cv      = s.conversation(c);
     uint32_t                   unread0 = cv.unread, mentions0 = cv.mentions;
     const Ts                   lastRead = cv.lastRead;
-    bool                       counted  = !own && cv.member && ts > lastRead;
+    // A thread-only reply at or below the thread's read floor is already
+    // read on some client: update the root/reply bookkeeping, but do not add
+    // channel unread/mentions (a broadcast belongs to the channel cursor).
+    const bool                 threadRead = root && !channelVisible && ts <= threadReadFloor[key];
+    // A new message reopens a closed DM (Store::addMessage sets member), so
+    // it counts as unread even though the conversation was closed here.
+    bool counted =
+        countUnread && !own && !threadRead && (cv.member || cv.isDirect()) && ts > lastRead;
     const bool                 isDm  = cv.isDirect();
     const bool                 muted = cv.muted || cv.notify == model::NotifyLevel::Nothing;
+    // A new live reply in a closed DM (loaded or not) brings it back before
+    // the arrival observers and the notification gate see it.
+    const auto reopenDirect = [&] {
+        if (own || !root || !cv.isDirect())
+            return;
+        const auto closedIt = closed.find(cv.id);
+        if (closedIt != closed.end()) {
+            closed.erase(closedIt);
+            extrasChanged();
+        }
+        s.updateConversation(c, [&](model::Conversation &x) {
+            x.member = true;
+            x.latest = std::max(x.latest, ts);
+        });
+    };
 
     if (root && !channelVisible && !s.replies(c, root)) {
+        // The Store keeps no copy of a reply in an unloaded thread, so the
+        // findMessage() check above cannot see a redelivery of this exact
+        // message. Remember what we announced; the map is bounded FIFO.
+        const std::string announced = str::concat({key, "\x1F", std::to_string(ts)});
+        if (!announcedReplies.insert(announced).second)
+            return false;
+        announcedOrder.push_back(announced);
+        if (announcedOrder.size() > kMaxAnnouncedReplies) {
+            announcedReplies.erase(announcedOrder.front());
+            announcedOrder.pop_front();
+        }
+        reopenDirect();
         // The thread isn't loaded: count the reply on its root only (the
         // panel reads the whole thread when it opens).
         s.updateMessage(c, root, [&](model::Message &r) {
@@ -4388,6 +5004,7 @@ bool SlackBackend::Read::inject(ConvRef c, model::Message m, bool parentIsMe) {
         // Still news: what notifies.
         s.announceReply(c, m);
     } else {
+        reopenDirect();
         s.addMessage(c, std::move(m));
         // The open, focused chat marks it read as it
         // lands (the shell's observer, inside addMessage). The Store has
@@ -4645,6 +5262,18 @@ void SlackBackend::rearmReminders() {
     _read->armReminders();
 }
 
+void SlackBackend::savedChanged() {
+    if (!_read)
+        return;
+    _read->extrasChanged();
+    rearmReminders();
+}
+
+void SlackBackend::savedChangedLocal(ConvRef conv, Ts ts, bool saved) {
+    if (_read)
+        _read->noteLocalSaved(conv, ts, saved);
+}
+
 void SlackBackend::noteRateLimited(const std::string &method, int64_t secs) {
     _read->noteRateLimited(method, secs);
 }
@@ -4768,6 +5397,20 @@ model::Backend::SelfPresence SlackBackend::selfPresence() const {
 
 int64_t SlackBackend::nowSecs() const {
     return _nowSecsForTest ? _nowSecsForTest : base::nowSecs();
+}
+
+void SlackBackend::noteDndChanged() {
+    if (_read)
+        ++_read->dndEpoch;
+}
+
+void SlackBackend::pollDndForTest() {
+    if (_read)
+        _read->pollDnd({});
+}
+
+bool SlackBackend::dndInFlightForTest() const {
+    return _read && _read->dndInFlight;
 }
 
 } // namespace slack

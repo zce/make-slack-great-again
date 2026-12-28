@@ -29,6 +29,7 @@ using fakeslack::count;
 using fakeslack::ctl;
 using fakeslack::Log;
 using fakeslack::pumpFor;
+using fakeslack::script;
 using fakeslack::pumpUntil;
 using fakeslack::set;
 using model::ConvRef;
@@ -68,8 +69,11 @@ struct Env {
     std::vector<std::string>             errors;
     std::vector<std::pair<ConvRef, Ts>>  due;
 
-    explicit Env(const std::string &extra = {}, bool session = true, bool reset = true) {
-        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
+    explicit Env(
+        const std::string &extra = {}, bool session = true, bool reset = true,
+        const char *speed = "100"
+    ) {
+        base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", speed);
         if (reset) {
             ctl("POST", "/_ctl/reset");
             set(kWorkspace);
@@ -82,7 +86,10 @@ struct Env {
         cr.teamId         = "T1";
         be                = std::make_unique<slack::SlackBackend>(store, app(), client, cr);
         be->onError       = [this](const std::string &m) { errors.push_back(m); };
-        be->onReminderDue = [this](ConvRef c, Ts ts) { due.emplace_back(c, ts); };
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            due.emplace_back(c, ts);
+            return true;
+        };
     }
     ~Env() {
         be.reset();
@@ -436,6 +443,64 @@ TEST("slack features: the account's Slack theme from users.prefs.get") {
     CHECK(!o.be->capabilities().sidebarTheme);
 }
 
+TEST("slack features: a slow DND poll is single-flight and resets afterwards") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    pumpFor(50);
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    const int before = Log().count("dnd.teamInfo");
+    script("dnd.teamInfo", R"([
+        {"__delay":0.3,"ok":true,"users":{"UME":{"dnd_enabled":true}}},
+        {"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    CHECK(e.be->dndInFlightForTest());
+    pumpFor(50);
+    e.be->pollDndForTest();
+    pumpFor(50);
+    CHECK(Log().count("dnd.teamInfo") == before + 1);
+    REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 2000));
+    CHECK(!e.be->dndInFlightForTest());
+    // The in-flight slot is free again after the answer.
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before + 1; }, 2000));
+    REQUIRE(pumpUntil([&] { return !e.store.user(me).dnd; }, 2000));
+}
+
+TEST("slack features: an old dnd.teamInfo answer does not overwrite a local /dnd change") {
+    if (!haveServer())
+        return;
+    Env e(
+        R"({"dnd.teamInfo": {"ok": true, "users": {"UME": {"dnd_enabled": false}}},
+            "dnd.setSnooze": {"ok": true}})",
+        true, true, "10"
+    );
+    REQUIRE(e.connect());
+    pumpFor(50);
+    const model::UserRef me = e.store.me;
+    REQUIRE(me != model::kNoUser);
+    const int before = Log().count("dnd.teamInfo");
+    script("dnd.teamInfo", R"([
+        {"__delay":0.25,"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+    e.be->pollDndForTest();
+    REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    bool        done = false, ok = false;
+    std::string err;
+    e.be->setDndSnooze(30, [&](bool o, const std::string &er) {
+        done = true;
+        ok   = o;
+        err  = er;
+    });
+    REQUIRE(pumpUntil([&] { return done; }, 1000));
+    CHECK(ok);
+    CHECK(e.store.user(me).dnd);
+    pumpFor(400);
+    CHECK(e.store.user(me).dnd);
+}
+
 TEST("slack features: a due reminder goes off once, with its preview; a week late is quiet") {
     if (!haveServer())
         return;
@@ -493,6 +558,50 @@ TEST("slack features: the Threads entry — unread from the feed, read by markTh
     e.store.setUnreadThreads(0);
     pumpFor(300);
     CHECK(e.store.unreadThreads() == 0);
+}
+
+TEST("slack features: a lower feed read cursor relights an unread thread") {
+    if (!haveServer())
+        return;
+    Env e;
+    const Ts root = model::parseTs("1800000000.000100");
+    const Ts high = model::parseTs("1800000002.000100");
+    ctl("POST",
+        "/_ctl/script",
+        R"({"method": "subscriptions.thread.getView", "responses": [
+          {"ok": true, "total_unread_replies": 0, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME",
+                          "text": "root", "last_read": "1800000002.000100"},
+             "latest_replies": []}]},
+          {"ok": true, "total_unread_replies": 1, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100", "user": "UME",
+                          "text": "root", "last_read": "1800000000.000200"},
+             "unread_replies": [{"ts": "1800000002.000100", "user": "UMIRA",
+                                 "text": "late reply <@UME>",
+                                 "thread_ts": "1800000000.000100"}]}]}]})");
+    bool sawHigh = false, lateArrived = false;
+    const auto obs = e.store.observe(model::Store::kAnyConv, [&](const model::Change &ch) {
+        if (ch.kind == model::ChangeKind::ThreadRead && ch.thread == root && ch.ts == high)
+            sawHigh = true;
+        if (ch.kind == model::ChangeKind::Arrived && ch.ts == high)
+            lateArrived = true;
+    });
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(pumpUntil([&] { return sawHigh; }, 3000));
+    CHECK(e.store.unreadThreads() == 0);
+    const uint32_t unread0   = e.store.conversation(c).unread;
+    const uint32_t mentions0 = e.store.conversation(c).mentions;
+    // The other client's Mark unread: the feed returns a lower last_read and
+    // the reply again as unread. The late reply past the rolled-back floor is
+    // delivered as news, not treated as already read.
+    REQUIRE(pumpUntil([&] { return e.store.unreadThreads() == 1; }, 4000));
+    CHECK(e.store.unreadThreads(c) == 1);
+    CHECK(lateArrived);
+    CHECK(e.store.conversation(c).unread == unread0 + 1);
+    CHECK(e.store.conversation(c).mentions == mentions0 + 1);
+    e.store.unobserve(obs);
 }
 
 TEST("slack features: an old thread feed cannot clear a pending Mark unread") {
@@ -974,6 +1083,100 @@ TEST("slack features: server-read thread replies are not re-announced after a fe
     CHECK_STR(arrived[0], "new unread reply");
     CHECK(e.store.unreadThreads() == 1);
     e.store.unobserve(obs);
+}
+
+TEST("slack features: a feed read advances the thread floor for a late reply") {
+    if (!haveServer())
+        return;
+    Env e(R"({
+      "conversations.history?channel=C1": {"ok": true, "has_more": false, "messages": [
+        {"type": "message", "ts": "1800000000.000100", "user": "UME", "text": "root",
+         "thread_ts": "1800000000.000100", "reply_count": 2,
+         "latest_reply": "1800000002.000100"}]},
+      "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+        {"ts": "1800000000.000100", "user": "UME", "text": "root",
+         "thread_ts": "1800000000.000100", "reply_count": 2,
+         "latest_reply": "1800000002.000100"},
+        {"ts": "1800000001.000100", "user": "UMIRA", "text": "one",
+         "thread_ts": "1800000000.000100"},
+        {"ts": "1800000002.000100", "user": "UMIRA", "text": "read elsewhere <@UME>",
+         "thread_ts": "1800000000.000100"}]}
+    })");
+    ctl("POST",
+        "/_ctl/script",
+        R"({"method": "subscriptions.thread.getView", "responses": [
+          {"ok": true, "total_unread_replies": 1, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+                          "user": "UME", "text": "root",
+                          "last_read": "1800000000.000100"},
+             "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA",
+                                 "text": "one",
+                                 "thread_ts": "1800000000.000100"}]}]},
+          {"ok": true, "total_unread_replies": 0, "threads": [
+            {"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+                          "user": "UME", "text": "root",
+                          "last_read": "1800000002.000100"},
+             "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA",
+                                 "text": "one",
+                                 "thread_ts": "1800000000.000100"},
+                                {"ts": "1800000002.000100", "user": "UMIRA",
+                                 "text": "read elsewhere <@UME>",
+                                 "thread_ts": "1800000000.000100"}]}]}]})");
+    REQUIRE(e.connect());
+    const ConvRef c    = e.conv("C1");
+    REQUIRE(c != kNoConv);
+    REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") >= 2; }, 5000));
+    pumpFor(250);
+    REQUIRE(e.store.unreadThreads() == 0);
+    const Ts root       = model::parseTs("1800000000.000100");
+    const Ts one        = model::parseTs("1800000001.000100");
+    const Ts remoteRead = model::parseTs("1800000002.000100");
+    const Ts newer      = model::parseTs("1800000003.000100");
+    const auto mira     = e.store.findUser("UMIRA");
+    model::Message rootMsg;
+    rootMsg.ts       = root;
+    rootMsg.threadTs = root;
+    rootMsg.user     = e.store.findUser("UME");
+    rootMsg.text     = "root";
+    std::vector<model::Message> page;
+    page.push_back(std::move(rootMsg));
+    e.store.addPage(c, std::move(page));
+    model::Message oneMsg;
+    oneMsg.ts       = one;
+    oneMsg.threadTs = root;
+    oneMsg.user     = mira;
+    oneMsg.text     = "one";
+    e.store.addMessage(c, std::move(oneMsg));
+    REQUIRE(e.store.replies(c, root) != nullptr);
+    const int repliesBefore = count("conversations.replies");
+    e.be->setActiveConversation(c, root);
+    // The open thread's live catch-up sees the remotely read reply at
+    // 1800000002.000100. It must not add channel unread/mentions.
+    REQUIRE(pumpUntil([&] {
+        return count("conversations.replies") > repliesBefore &&
+               e.store.findMessage(c, remoteRead) != nullptr;
+    }, 5000));
+    pumpFor(100);
+    CHECK(e.store.conversation(c).unread == 0);
+    CHECK(e.store.conversation(c).mentions == 0);
+    CHECK(e.store.unreadThreads() == 0);
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    // A reply past the feed's floor is new news and counts.
+    set(R"({"subscriptions.thread.getView": {"ok": true, "total_unread_replies": 1,
+      "threads": [{"root_msg": {"channel": "C1", "ts": "1800000000.000100",
+          "user": "UME", "text": "root", "last_read": "1800000002.000100"},
+        "latest_replies": [{"ts": "1800000001.000100", "user": "UMIRA", "text": "one",
+                            "thread_ts": "1800000000.000100"},
+                           {"ts": "1800000002.000100", "user": "UMIRA",
+                            "text": "read elsewhere <@UME>",
+                            "thread_ts": "1800000000.000100"},
+                           {"ts": "1800000003.000100", "user": "UMIRA",
+                            "text": "truly new <@UME>",
+                            "thread_ts": "1800000000.000100"}]}]}})");
+    REQUIRE(pumpUntil([&] { return e.store.conversation(c).unread == 1; }, 5000));
+    CHECK(e.store.conversation(c).mentions == 1);
+    CHECK(e.store.unreadThreads() == 1);
+    CHECK(e.store.findMessage(c, newer) != nullptr);
 }
 
 TEST("slack features: a followed thread's reply notifies even when the thread isn't loaded") {

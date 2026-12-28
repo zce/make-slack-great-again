@@ -154,6 +154,13 @@ void script(const char *method, const std::string &responses) {
         std::string("{\"method\":\"") + method + "\",\"responses\":" + responses + "}");
 }
 
+void release(const std::string &name) {
+    std::string body = "{\"name\":";
+    json::escapeString(body, name);
+    body += '}';
+    ctl("POST", "/_ctl/release", std::move(body));
+}
+
 Log::Log() {
     _doc.parse(ctl("GET", "/_ctl/log").body, nullptr);
 }

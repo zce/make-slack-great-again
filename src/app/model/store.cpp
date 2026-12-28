@@ -16,6 +16,12 @@
 
 namespace model {
 
+namespace {
+// Resolved channel names and linked authors are on-demand lookups, not
+// authoritative workspace data: keep them bounded for long sessions.
+constexpr size_t kMaxResolvedLookupCache = 4096;
+} // namespace
+
 // ── Ts ──────────────────────────────────────────────────────────────────────
 
 Ts parseTs(std::string_view s) {
@@ -319,16 +325,22 @@ void Store::clear() {
     _mutedThreads.clear();
     _hiddenThreads.clear();
     _reminders.clear();
+    _drafts.clear();
     _saved.clear();
     _scheduled.clear();
+    _arrived = nullptr;
     _sections.clear();
     _redactedSections.clear();
     _sectionsComplete = false;
     _sectionsDirty    = false; // the next confirmed snapshot is a new state
+    // _sectionsConfirmedRev stays monotonic across clears: observers compare
+    // it to avoid re-pruning a snapshot they already handled.
     ++_sectionsRev;
     _usergroups.clear();
     _channelNames.clear();
     _linkedAuthors.clear();
+    _channelNameOrder.clear();
+    _linkedAuthorOrder.clear();
     ++_localRev;
     ++_groupRev;
     _unreadThreads        = 0;
@@ -336,6 +348,8 @@ void Store::clear() {
     _unreadThreadLatest.clear();
 #ifdef MSGA_MULTIBACKEND
     _unreadThreadMentions = 0;
+    _directElsewhere      = false;
+    directScope.clear();
 #endif
     _unreadActivity       = 0;
     _keysAnyCase.clear();
@@ -1187,15 +1201,12 @@ void Store::addMessage(ConvRef ref, Message m) {
     // channel list as Slack returns it in conversations.history.
     const Ts   thread      = replyThread && !broadcast ? replyThread : 0;
 
-    // The author's typing indicator ends with their message, as in Slack —
-    // except an agent's mid-task update (subtype "progress"): it is still
-    // working.
+    // The author's typing indicator ends with their message, as in Slack.
     auto        &typers       = _typing[ref];
     const size_t typersBefore = typers.size();
-    if (m.subtype() != "progress")
-        std::erase_if(typers, [&](const Typing &t) {
-            return t.user == author && t.thread == replyThread;
-        });
+    std::erase_if(typers, [&](const Typing &t) {
+        return t.user == author && t.thread == replyThread;
+    });
     const bool typingChanged = typers.size() != typersBefore;
 
     // Move the logical message to its owning list before inserting it there.
@@ -1213,7 +1224,20 @@ void Store::addMessage(ConvRef ref, Message m) {
              atEnd ? 1u : 0u}
         );
     };
+    bool openedDirect = false;
     if (thread) {
+        // A thread reply in a closed DM/group DM reopens it like a top-level
+        // message: visible in the list, with the newer activity.
+        if (c.isDirect()) {
+            if (!c.member) {
+                c.member     = true;
+                openedDirect = true;
+            }
+            if (c.latest < ts) {
+                c.latest     = ts;
+                openedDirect = true;
+            }
+        }
         Message   *root       = findMessage(ref, thread);
         auto      &list       = *listFor(c, thread, true);
         const bool atEnd      = list.empty() || ts > list.back().ts;
@@ -1247,6 +1271,8 @@ void Store::addMessage(ConvRef ref, Message m) {
         if (removed.channel) {
             recountUnread(c);
             emit({ChangeKind::Remove, ref, 0, ts});
+            emit({ChangeKind::Meta, ref});
+        } else if (openedDirect) {
             emit({ChangeKind::Meta, ref});
         }
     } else {
@@ -1431,8 +1457,12 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
         if (Message *root = findMessage(ref, replyThread)) {
             if (root->replyCount)
                 --root->replyCount;
-            const auto timeline = threadTimeline(ref, replyThread);
-            root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            // Keep a newer reply the server reported even if its body was
+            // never loaded; only recompute when this was the latest one.
+            if (root->latestReply <= ts) {
+                const auto timeline = threadTimeline(ref, replyThread);
+                root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            }
             emit({ChangeKind::Update, ref, 0, replyThread});
         }
         recountUnread(c);
@@ -1454,8 +1484,10 @@ bool Store::removeMessage(ConvRef ref, Ts ts) {
         if (Message *root = findMessage(ref, thread)) {
             if (root->replyCount)
                 --root->replyCount;
-            const auto timeline = threadTimeline(ref, thread);
-            root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            if (root->latestReply <= ts) {
+                const auto timeline = threadTimeline(ref, thread);
+                root->latestReply   = timeline.empty() ? 0 : timeline.back()->ts;
+            }
             emit({ChangeKind::Remove, ref, thread, ts});
             emit({ChangeKind::Update, ref, 0, thread});
             return true;
@@ -1822,6 +1854,7 @@ bool Store::putSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt
         if (it == _saved.end())
             return false;
         _saved.erase(it);
+        ++_localRev;
         return true;
     }
     bool changed = it == _saved.end();
@@ -1844,8 +1877,10 @@ bool Store::putSavedItem(ConvRef c, Ts ts, bool on, int64_t due, int64_t savedAt
             takePreview(*it, *m);
             changed = true;
         }
-    if (changed)
+    if (changed) {
         sortSaved();
+        ++_localRev;
+    }
     return changed;
 }
 
@@ -1873,10 +1908,17 @@ void Store::setSavedPreview(ConvRef c, Ts ts, const Message *m) {
     const auto it = findMark(_saved, c, ts);
     if (it == _saved.end())
         return;
+    SavedItem next = *it;
     if (m)
-        takePreview(*it, *m);
+        takePreview(next, *m);
     else
-        it->previewed = true; // gone: "No preview available"
+        next.previewed = true; // gone: "No preview available"
+    if (next.thread == it->thread && next.text == it->text && next.author == it->author &&
+        next.botName == it->botName && next.botAvatar == it->botAvatar &&
+        next.previewed == it->previewed)
+        return;
+    *it = std::move(next);
+    ++_localRev;
     emit({ChangeKind::Update, c, 0, ts});
 }
 
@@ -1885,6 +1927,7 @@ void Store::setReminderFired(ConvRef c, Ts ts, bool fired) {
     if (it == _saved.end() || it->fired == fired)
         return;
     it->fired = fired;
+    ++_localRev;
     emit({ChangeKind::Update, c, 0, ts});
 }
 
@@ -1997,12 +2040,34 @@ UserRef Store::linkedAuthor(std::string_view conv, std::string_view ts) const {
 }
 
 void Store::setLinkedAuthor(std::string_view conv, std::string_view ts, UserRef u) {
-    if (!conv.empty() && !ts.empty() && u != kNoUser)
-        _linkedAuthors[str::concat({conv, "/", ts})] = u;
+    if (conv.empty() || ts.empty() || u == kNoUser)
+        return;
+    const std::string key = str::concat({conv, "/", ts});
+    if (_linkedAuthors.find(key) == _linkedAuthors.end()) {
+        while (_linkedAuthors.size() >= kMaxResolvedLookupCache && !_linkedAuthorOrder.empty()) {
+            std::string oldest = std::move(_linkedAuthorOrder.front());
+            _linkedAuthorOrder.pop_front();
+            _linkedAuthors.erase(oldest);
+        }
+        _linkedAuthorOrder.push_back(key);
+    }
+    _linkedAuthors[std::move(key)] = u;
 }
 
 void Store::setChannelName(std::string id, std::string name) {
+    std::vector<std::string> evicted;
+    if (_channelNames.find(id) == _channelNames.end()) {
+        while (_channelNames.size() >= kMaxResolvedLookupCache && !_channelNameOrder.empty()) {
+            std::string oldest = std::move(_channelNameOrder.front());
+            _channelNameOrder.pop_front();
+            _channelNames.erase(oldest);
+            evicted.push_back(std::move(oldest));
+        }
+        _channelNameOrder.push_back(id);
+    }
     ++_textRev;
+    for (const std::string &old : evicted)
+        logText(TextChange::Kind::Channel, old);
     logText(TextChange::Kind::Channel, id);
     _channelNames[std::move(id)] = std::move(name);
     emit({ChangeKind::Users});

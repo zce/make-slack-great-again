@@ -2,6 +2,7 @@
 // near the window edges, and how a menu is asked for (right click, long
 // press, the Menu key, Shift+F10).
 #include "harness.h"
+#include "ui/form_factor.h"
 
 using namespace uitest;
 
@@ -306,7 +307,7 @@ TEST("menu: table-driven items and separators") {
     CHECK_STR(v[2].label, "Star conversation");
     CHECK_FALSE(v[2].enabled);
     CHECK_STR(v[3].label, "Reply in thread"); // no alt label: the label
-    CHECK_STR(v[3].hint, "T");
+    CHECK_STR(v[3].hint, ui::kMobile ? "" : "T");
     CHECK(v[3].icon == 7 && v[3].checked && !v[3].danger);
 }
 

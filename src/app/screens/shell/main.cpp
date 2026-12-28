@@ -30,6 +30,7 @@
 #include "app/identity.h"
 #include "app/llm/service.h"
 #include "app/media/audio_player.h"
+#include "app/model/jobs.h"
 #include "app/model/null_backend.h"
 #ifdef MSGA_SELF_UPDATE
 #include "app/update/updater.h"
@@ -843,5 +844,8 @@ int main(int argc, char **argv) {
         app->addTimer(std::atoi(every) * 1000, true, [&] { printStats("periodic"); });
 #endif
     app->run();
+    // The loop is over: background results still to come have no UI thread to
+    // post to. Normal exit does not wait for their workers.
+    model::stopBackground();
     return exitCode;
 }

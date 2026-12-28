@@ -8,10 +8,9 @@
 //   Workspace icon the rail bubble preview, Choose image… / Use default, a
 //                hint, Cancel / Save; the icon lives in the data folder and
 //                only this app shows it.
-//   Rename       "Name conversation" /
-//                "Rename session": a Name field (80 characters, the derived
-//                name as its placeholder), a hint, Cancel / Save. Sets the
-//                conversation's local name ("" = back to the derived one).
+//   Rename       "Name conversation": a Name field (80 characters, the
+//                derived name as its placeholder), a hint, Cancel / Save. Sets
+//                the conversation's local name ("" = back to the derived one).
 //   Section      "Create a section" / "Rename section" / "Delete section":
 //                the sidebar's own sections.
 #pragma once
@@ -44,7 +43,8 @@ ui::Popup *showForwardDialog(
     model::Ts                                ts,
     const std::string                       &onlyFile,
     prim::Fn<void(const std::string &)>       onError,
-    std::vector<ForwardWorkspace>            workspaces      = {}
+    std::vector<ForwardWorkspace>            workspaces      = {},
+    ForwardWorkspace                         source          = {}
 );
 // Share the original Slack file link after the user picks a conversation.
 ui::Popup *showSlackFileShareDialog(
@@ -82,20 +82,6 @@ ui::Popup *showWorkspaceIconDialog(
 );
 
 ui::Popup *showRenameDialog(screens::Context &ctx, ui::Window &w, model::ConvRef conv);
-// A folder on `host` (another machine, where agent sessions run), typed:
-// done(path) on Choose. `title` as the folder dialog's would be.
-ui::Popup *showHostFolderDialog(
-    ui::Window                         &w,
-    const std::string                  &title,
-    const std::string                  &host,
-    const std::string                  &initial,
-    prim::Fn<void(const std::string &)> done
-);
-// A folder for agent sessions: this computer's folder dialog, or typed when
-// the sessions run on another machine (showHostFolderDialog).
-void pickAgentFolder(
-    screens::Context &ctx, ui::Window &w, plat::FileDialogDesc d, screens::PathsDone done
-);
 
 // "Create a section" (id "") / "Rename section": the emoji button and the
 // Name field (80 characters) in one box, a hint, Cancel / Create (Save). A

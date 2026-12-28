@@ -226,6 +226,7 @@ public:
         bool vips             = false; // the sidebar's "VIP unreads" section
         bool groupDms         = false; // People's "New group DM" (openDmGroup)
         bool workflows        = false; // featured/bookmarked workflows start (startWorkflow)
+        bool send             = true;  // can post messages (a read-only cached workspace cannot)
     };
     virtual Capabilities capabilities() const { return {}; }
 
@@ -736,8 +737,10 @@ public:
     // the shell's error banner. Set by whoever puts the backend on screen.
     prim::Fn<void(const std::string &message)> onError;
     // A message reminder went off: its saved item
-    // (Store::findSaved) carries the preview. Set like onError.
-    prim::Fn<void(ConvRef conv, Ts ts)> onReminderDue;
+    // (Store::findSaved) carries the preview. Set like onError. False when
+    // delivery is paused (DND, mute, notifications off): the backend keeps
+    // the reminder due and retries it.
+    prim::Fn<bool(ConvRef conv, Ts ts)> onReminderDue;
     // commands() answers differently now (a list asked for arrived): an open
     // "/" list follows. Set like onError.
     prim::Fn<void()>                    onCommandsChanged;

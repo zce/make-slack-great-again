@@ -86,6 +86,8 @@ public:
     int  oauthSlackWorkspaces() const;
 
     auth::WorkspaceStore &store() { return _store; }
+    // Tests: the session re-mint request is still in flight.
+    bool remintPending() const { return _remint != nullptr; }
 
 private:
     struct Running; // a signed-in workspace's backend and Store, open or not
@@ -108,7 +110,7 @@ private:
     void     drop(Running *r, bool keepCache);
     // Detaches a running workspace and stops its work: timers, requests,
     // its cache (written first with keepCache), its backend.
-    void     shutdown(Running &r, bool keepCache);
+    void     shutdown(Running &r, bool keepCache, bool keepNotifications = false);
     // A newly signed-in workspace: saved, made active, (re)started, opened.
     void     adoptRecord(auth::WorkspaceRecord rec);
     void     restart(const std::string &key); // new credentials: a fresh backend
@@ -127,11 +129,15 @@ private:
     // "Convert them to session": the OAuth workspaces, resolved to their
     // workspace URLs one by one, then their tokens derived from the cookie.
     struct Migration {
+        uint64_t                        gen = 0;
         std::string                     cookie, lastError;
         std::vector<slack::Credentials> items;
         size_t                          index = 0;
         std::vector<slack::TeamSession> resolved;
         net::RequestId                  req = 0;
+        std::unique_ptr<slack::TokenDeriver> deriver;
+        // Each saved Slack record's auth blob when conversion began.
+        std::vector<std::pair<std::string, std::string>> snapshots;
     };
     std::unique_ptr<Migration> _migration;
 
@@ -150,6 +156,7 @@ private:
     bool                                  _networkOffline = false;
     std::vector<std::string>              _pending; // not started yet (startNext)
     uint64_t                              _serial = 0, _staggerTimer = 0;
+    uint64_t                              _activateGen = 0; // cancels an activation a callback preempted
     // Deferred (next loop turn) owners: kept here too, so Accounts' own end
     // releases them while the client they use is still alive.
     using Dying = std::vector<std::shared_ptr<void>>;
@@ -160,6 +167,7 @@ private:
     std::string                           _signinHost; // a sign-in link's, waiting or in the prompt
     ui::Popup                            *_signinPrompt = nullptr;
     std::unique_ptr<slack::TokenDeriver>  _remint;
+    uint64_t                              _remintGen = 0, _migrationGen = 0;
     std::weak_ptr<slack::SocketMode>      _socketMode; // held by the Slack backends
     bool _socketEverConnected = false;
     void updateConnectionNotice();

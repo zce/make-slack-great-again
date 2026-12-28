@@ -13,6 +13,7 @@
 #include "app/model/types.h"
 
 #include "prim/fn.h"
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -101,7 +102,7 @@ public:
     std::string conversationLink(ConvRef c) const;
     std::string permalink(ConvRef c, Ts ts, Ts thread = 0) const;
 
-    void clear(); // drop everything (sign-out, workspace switch); fires Reset/Roster/Users
+    void clear(); // drop everything (conversations, drafts, marks, saved items); fires Roster/Users
 
     // ── Users ───────────────────────────────────────────────────────────────
     // Adds or merges (same id keeps its UserRef; a placeholder is filled in).
@@ -562,6 +563,7 @@ private:
     std::vector<Usergroup>                       _usergroups;
     std::unordered_map<std::string, std::string> _channelNames;
     std::unordered_map<std::string, UserRef>     _linkedAuthors; // "conv/ts"
+    std::deque<std::string>                      _channelNameOrder, _linkedAuthorOrder;
     const Message                      *_arrived        = nullptr;
     ConvRef                             _visibleConv       = kNoConv;
     Ts                                  _visibleFirstTs    = 0;

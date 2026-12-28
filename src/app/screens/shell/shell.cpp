@@ -91,6 +91,7 @@ constexpr float kRailW = 64;
 constexpr float kListW = 248, kListMinW = 180, kListMaxW = 400;
 constexpr float kResizeEdge          = 6;
 
+
 } // namespace
 
 // An attached workspace (attachWorkspace): its Store's observer and the
@@ -995,7 +996,9 @@ Shell::Shell(
     ctx.openUrl          = [this](const std::string &url) { _ctx.app.platform().openUrl(url); };
     ctx.openLink         = [this](const std::string &url) { return openLink(url); };
     // A channel we never joined is joined first.
-    ctx.openMessage      = [this](ConvRef c, Ts ts, Ts thread) {
+    ctx.openMessage      = [this, alive = std::weak_ptr<int>(_alive)](ConvRef c, Ts ts, Ts thread) {
+        if (alive.expired() || !_signedIn)
+            return;
         const model::Conversation *cv =
             c < _ctx.store().conversationCount() ? &_ctx.store().conversation(c) : nullptr;
         if (!cv || cv->member || cv->isDirect()) {
@@ -1004,10 +1007,12 @@ Shell::Shell(
         }
         cancelMessageJump();
         const uint64_t     request = _messageJump;
-        std::weak_ptr<int> alive   = _alive;
+        const model::Store *store  = &_ctx.store();
+        const std::string  key     = _activeKey;
         _ctx.backend().joinChannel(
-            c, [this, alive, request, ts, thread](ConvRef joined, const std::string &err) {
-                if (alive.expired() || request != _messageJump)
+            c, [this, alive, request, ts, thread, store, key](ConvRef joined, const std::string &err) {
+                if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                    key != _activeKey || !_signedIn)
                     return;
                 if (joined == kNoConv)
                     showError(err);
@@ -1163,24 +1168,46 @@ Shell::Shell(
     _sidebar->onCreateChannel = [this] { openCreateChannel(); };
     ctx.forwardMessage        = [this](ConvRef c, Ts ts, const std::string &file) {
         // With two or more workspaces signed in, a picker chooses
-        // where it goes (starting on this one).
-        std::vector<ForwardWorkspace> targets;
-        for (const LiveWorkspace &w : liveWorkspaces())
-            targets.push_back(
-                {w.key, w.name, w.store, w.backend, [this, key = w.key, st = w.store] {
-                     const Running *r = findRunning(key);
-                     return r && r->store == st;
-                 }}
-            );
-        trackForward(showForwardDialog(
-            _ctx,
-            _win,
-            c,
-            ts,
-            file,
-            [this](const std::string &message) { showError(message); },
-            std::move(targets)
-        ));
+        // where it goes (starting on this one). A read-only cached workspace
+        // can be read, but cannot receive a forward.
+        const std::vector<LiveWorkspace> live = liveWorkspaces();
+        std::vector<ForwardWorkspace>    targets;
+        ForwardWorkspace                 source;
+        for (const LiveWorkspace &w : live) {
+            if (!w.store || !w.backend)
+                continue;
+            ForwardWorkspace fw{w.key, w.name, w.store, w.backend,
+                [this, key = w.key, st = w.store] {
+                    const Running *r = findRunning(key);
+                    return r && r->store == st;
+                }};
+            if (w.key == _activeKey && w.store == &_ctx.store())
+                source = fw;
+            if (w.backend->capabilities().send)
+                targets.push_back(std::move(fw));
+        }
+        if (live.empty()) // the demo, or tests without attached workspaces
+            trackForward(showForwardDialog(
+                _ctx,
+                _win,
+                c,
+                ts,
+                file,
+                [this](const std::string &message) { showError(message); }
+            ));
+        else if (!targets.empty())
+            trackForward(showForwardDialog(
+                _ctx,
+                _win,
+                c,
+                ts,
+                file,
+                [this](const std::string &message) { showError(message); },
+                std::move(targets),
+                std::move(source)
+            ));
+        else // every running workspace is a read-only cache
+            showError(tr("You can't forward messages in a read-only workspace."));
     };
     ctx.openAiSettings = [this] { openAiSettings(); };
     // What the screens report through the backend they hold (main's proxy:
@@ -1199,8 +1226,10 @@ Shell::Shell(
         if (alive.expired())
             return;
         const model::Store *store = &_ctx.store();
-        _ctx.backend().openDm(u, [this, alive, store](ConvRef c) {
-            if (!alive.expired() && store == &_ctx.store() && c != kNoConv)
+        const std::string  key    = _activeKey;
+        _ctx.backend().openDm(u, [this, alive, store, key](ConvRef c) {
+            if (!alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn &&
+                c != kNoConv)
                 open(c);
         });
     };
@@ -1461,6 +1490,9 @@ Shell::~Shell() {
         _ctx.app.cancelTimer(id);
     _ctx.app.cancelTimer(_attentionTimer);
     _ctx.app.cancelTimer(_trayWaitTimer);
+    _ctx.app.cancelTimer(_pendingNotificationTimer);
+    _pendingNotificationTimer = 0;
+    _pendingNotifications.clear();
     for (const auto &r : _running)
         r->store->unobserve(r->observer);
     _ctx.app.cancelTimer(_visitedTimer);
@@ -2132,6 +2164,8 @@ void Shell::setSignedIn(bool on) {
     setWaiting(on && !_workspaceNeedsSignIn && _ctx.store().conversationCount() == 0);
     if constexpr (kMobile)
         syncPanes();
+    if (on)
+        applyPendingNotifications();
 }
 
 void Shell::setWorkspaceNeedsSignIn(bool on) {
@@ -2172,8 +2206,10 @@ void Shell::updatePageRefresh() {
 
 void Shell::setLive(bool on) {
     _live = on;
-    if (on)
+    if (on) {
         setWaiting(false); // connected: whatever arrived is all there is
+        applyPendingNotifications();
+    }
 }
 
 void Shell::setWorkspaceConnectionLost(bool lost) {
@@ -2318,7 +2354,7 @@ void Shell::sampleNotificationReady(const plat::Notification &n) {
 #endif
 }
 
-void Shell::notifySessionExpired(const std::string &workspace) {
+void Shell::notifySessionExpired(const std::string &workspace, const std::string &key) {
     plat::App &pa = _ctx.app.platform();
     if (!_hidden) {
         showError(
@@ -2337,10 +2373,27 @@ void Shell::notifySessionExpired(const std::string &workspace) {
                  : i18n::arg(tr("Your %1 session has expired. Click to sign in again."), workspace);
     n.timeoutMs = 10000;
     n.silent    = sounds::kSilentNotifications;
-    notificationImage({workspaceIconPath()}, [this, n = std::move(n)](plat::Image img) mutable {
-        n.image = std::move(img);
-        post(n);
-    });
+    Notified where;
+    where.key            = key;
+    where.sessionExpired = true;
+    where.postedAt       = base::nowSecs();
+    const uint64_t id    = nextNotifyId();
+    where.pending        = true;
+    _notified[id]        = std::move(where);
+    notificationImage(
+        {workspaceIconPath()}, [this, id, n = std::move(n)](plat::Image img) mutable {
+            n.image = std::move(img);
+            const auto it = _notified.find(id);
+            if (it == _notified.end())
+                return;
+            if (_ctx.app.platform().notify(id, n)) {
+                it->second.pending = false;
+                saveNotifiedSoon();
+            } else {
+                _notified.erase(it);
+            }
+        }
+    );
 }
 
 // Schedule-send is Slack's (chat.scheduleMessage): both composers' chevrons
@@ -2359,6 +2412,7 @@ void Shell::workspaceChanged() {
     updateHeader();
     loadSorts();
     loadCollapsed();
+    applyPendingNotifications();
 }
 
 // An expired workspace can be read from its cache, but not posted to; both
@@ -2438,6 +2492,7 @@ void Shell::open(ConvRef conv) {
 }
 
 void Shell::leaveWorkspace() {
+    ++_messageJump; // in-flight jumps/joins belong to the workspace being left
     leavePages();
     _ctx.unreadHolds.clear(); // they name the old workspace's conversations
     if constexpr (kMobile)
@@ -2559,6 +2614,8 @@ bool Shell::navigateHistory(bool back) {
     if constexpr (kMobile)
         if (back)
             return mobileBack();
+    if (blockingOverlay())
+        return false;
     // The open workspace's entries must still be listed (left since?), its
     // pages still offered; another workspace must still be running, its
     // entry is checked when its conversations are there.
@@ -2620,13 +2677,14 @@ bool Shell::navInput(const plat::Event &e) {
     using T = plat::EventType;
     // A press in a Threads card reads it (as opening the thread did); the
     // press goes on to whatever it is on.
-    if (e.type == T::PointerDown && _threadsPage && pageOpen(Page::Threads) && !topDialog())
+    if (e.type == T::PointerDown && _threadsPage && pageOpen(Page::Threads) &&
+        !blockingOverlay())
         _threadsPage->notePress({float(e.pos.x), float(e.pos.y)});
     if ((e.type == T::PointerDown || e.type == T::PointerUp) &&
         (e.button == plat::Button::Back || e.button == plat::Button::Forward)) {
-        if (e.type == T::PointerDown)
+        if (e.type == T::PointerDown && !blockingOverlay())
             navigateHistory(e.button == plat::Button::Back);
-        return true;
+        return true; // consumed even under a blocking overlay
     }
     if (e.type == T::Scroll)
         for (View *v = _win.viewAt({float(e.pos.x), float(e.pos.y)}); v; v = v->parent())
@@ -2653,6 +2711,11 @@ Popup *Shell::topDialog() const {
     return _win.topPopup([this](const Popup &p) {
         return &p == _switcher || (p.place() == Popup::Place::Fill && &p != _settingsDlg);
     });
+}
+
+bool Shell::blockingOverlay() const {
+    return settingsOverWindow() || topDialog() ||
+           _win.topPopup([](const Popup &p) { return p.modal(); });
 }
 
 void Shell::closeFrontmost() {
@@ -2943,11 +3006,11 @@ void Shell::buildThreadsPage(View *stack) {
         stack->add<ThreadsPage>(_ctx, _avatars, _drafts, [this](Composer &c) { setupComposer(c); });
     _threadsPage->setVisible(false);
     // The channel behind a card's thread or name at the thread's root.
-    const auto toRoot = [this](ConvRef c, Ts root) {
+    const auto toRoot = [this](ConvRef c, Ts root, bool quiet) {
 #ifdef MSGA_HAVE_MESSAGES
-        jumpToThreadRoot(c, root);
+        jumpToThreadRoot(c, root, quiet);
 #else
-        (void)c, (void)root;
+        (void)c, (void)root, (void)quiet;
 #endif
     };
     _threadsPage->onOpenThread = [this, toRoot](ConvRef c, Ts root, Ts message) {
@@ -2955,12 +3018,13 @@ void Shell::buildThreadsPage(View *stack) {
             jumpToMessage(c, message, root);
         else
             openThread(c, root);
-        toRoot(c, root);
+        // The thread is open: a root outside the loaded history simply stops.
+        toRoot(c, root, true);
     };
     // The channel's name: the channel alone, at the thread (as Slack does).
     _threadsPage->onOpenChannel = [this, toRoot](ConvRef c, Ts root) {
         open(c);
-        toRoot(c, root);
+        toRoot(c, root, false);
     };
     _sidebar->onThreads = [this] { showPage(Page::Threads); };
     _threadsPage->onRefreshStateChanged = [this] { updatePageRefresh(); };
@@ -3278,10 +3342,11 @@ bool Shell::openSlackLink(const std::string &url) {
         break;
     case Kind::User: {
         const std::string    key   = _activeKey;
+        const model::Store   *store = &_ctx.store();
         std::weak_ptr<int>   alive = _alive;
         const model::UserRef user  = _ctx.store().internUser(link.id);
-        _ctx.backend().openDm(user, [this, alive, key](ConvRef dest) {
-            if (alive.expired() || key != _activeKey)
+        _ctx.backend().openDm(user, [this, alive, key, store](ConvRef dest) {
+            if (alive.expired() || key != _activeKey || store != &_ctx.store() || !_signedIn)
                 return;
             if (dest == kNoConv)
                 showError(tr("Couldn't open the chat."));
@@ -3301,11 +3366,12 @@ bool Shell::openSlackLink(const std::string &url) {
 }
 
 void Shell::openSlackFile(const std::string &id, bool share) {
-    const std::string  key   = _activeKey;
-    std::weak_ptr<int> alive = _alive;
+    const std::string    key   = _activeKey;
+    const model::Store   *store = &_ctx.store();
+    std::weak_ptr<int>   alive = _alive;
     _ctx.backend().loadFile(
-        id, [this, alive, key, share](model::File file, const std::string &error) {
-            if (alive.expired() || key != _activeKey)
+        id, [this, alive, key, store, share](model::File file, const std::string &error) {
+            if (alive.expired() || key != _activeKey || store != &_ctx.store() || !_signedIn)
                 return;
             if (!error.empty() || file.id.empty()) {
                 showError(tr("Couldn't open the Slack file."));
@@ -3320,11 +3386,15 @@ void Shell::openSlackFile(const std::string &id, bool share) {
                     _ctx,
                     _win,
                     file.name,
-                    [this, alive, key, url = std::move(file.permalink)](
+                    [this, alive, key, store, url = std::move(file.permalink)](
                         ConvRef conv, model::UserRef user
                     ) {
-                        auto send = [this, alive, key, url](ConvRef dest) {
-                            if (alive.expired() || key != _activeKey)
+                        if (alive.expired() || key != _activeKey || store != &_ctx.store() ||
+                            !_signedIn)
+                            return;
+                        auto send = [this, alive, key, store, url](ConvRef dest) {
+                            if (alive.expired() || key != _activeKey ||
+                                store != &_ctx.store() || !_signedIn)
                                 return;
                             if (dest == kNoConv)
                                 showError(tr("Couldn't open the chat."));
@@ -3376,7 +3446,12 @@ void Shell::revealThreadMessage(ConvRef conv, Ts ts, Ts root) {
 }
 
 void Shell::pageBackTo(
-    ConvRef conv, Ts ts, std::string title, std::string question, prim::Fn<void(bool)> missing
+    ConvRef              conv,
+    Ts                   ts,
+    std::string          title,
+    std::string          question,
+    prim::Fn<void(bool)> missing,
+    bool                 quietMissing
 ) {
     // About 250 messages (Slack's pages are 50, Mattermost's 60).
     constexpr int  kLookBack = 5;
@@ -3388,9 +3463,11 @@ void Shell::pageBackTo(
     };
     static_cast<screens::MessageList *>(_messages)->jumpTo(
         ts,
-        [this, conv, ts, live, title = std::move(title), question = std::move(question),
-         missing = std::move(missing)]() mutable {
+        [this, conv, ts, live, quietMissing, title = std::move(title),
+         question = std::move(question), missing = std::move(missing)]() mutable {
             if (!live())
+                return;
+            if (quietMissing)
                 return;
             // The whole history is in, or `ts` falls inside what's loaded
             // (a reply, a gap): paging back can't reach it.
@@ -3426,7 +3503,7 @@ void Shell::pageBackTo(
     );
 }
 
-void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
+void Shell::jumpToThreadRoot(ConvRef conv, Ts root, bool quietMissing) {
     if (_current != conv)
         return;
     // Not there (deleted): the channel stays where it opened, unless the
@@ -3440,7 +3517,8 @@ void Shell::jumpToThreadRoot(ConvRef conv, Ts root) {
         [this](bool asked) {
             if (asked)
                 showError(tr("Couldn't find the thread's message in this channel."));
-        }
+        },
+        quietMissing
     );
 }
 #endif
@@ -3461,17 +3539,24 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
         revealThreadMessage(conv, ts, thread);
         return;
     }
-    auto          &messages = *static_cast<screens::MessageList *>(_messages);
-    const uint64_t request  = _messageJump;
-    messages.jumpTo(ts, [this, conv, ts, request] {
+    auto               &messages = *static_cast<screens::MessageList *>(_messages);
+    const uint64_t      request  = _messageJump;
+    const model::Store *store    = &_ctx.store();
+    const std::string   key      = _activeKey;
+    const std::weak_ptr<int> alive = _alive;
+    messages.jumpTo(ts, [this, alive, conv, ts, request, store, key] {
+        if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+            key != _activeKey || !_signedIn)
+            return;
         if (const model::Message *m = _ctx.store().findMessage(conv, ts); m && m->isReply()) {
             revealThreadMessage(conv, ts, m->threadTs);
             return;
         }
-        std::weak_ptr<int> alive = _alive;
         _ctx.backend().loadMessage(
-            conv, ts, [this, alive, request, conv, ts](bool ok, model::Message message) {
-                if (alive.expired() || request != _messageJump)
+            conv, ts,
+            [this, alive, request, conv, ts, store, key](bool ok, model::Message message) {
+                if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                    key != _activeKey || !_signedIn)
                     return;
                 if (_ctx.store().indexOf(conv, ts) != SIZE_MAX) {
                     static_cast<screens::MessageList *>(_messages)->jumpTo(ts);
@@ -3499,6 +3584,47 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
 #endif
 }
 
+void Shell::setPendingNotificationMaxAgeSecsForTest(int64_t secs) {
+    _pendingNotificationMaxAgeSecs = std::max<int64_t>(secs, 0);
+    schedulePendingNotificationTimer();
+}
+
+void Shell::dropPendingNotification(uint64_t id, bool restoreWindow) {
+    const auto it = _pendingNotifications.find(id);
+    if (it == _pendingNotifications.end())
+        return;
+    const bool        shouldRestore = restoreWindow && !it->second.restored;
+    const std::string token         = it->second.token;
+    _pendingNotifications.erase(it);
+    if (shouldRestore)
+        restore(token, _settings.notifyKeepInPlace);
+    if (!_resolvingNotification)
+        schedulePendingNotificationTimer();
+}
+
+void Shell::schedulePendingNotificationTimer() {
+    if (_pendingNotificationTimer) {
+        _ctx.app.cancelTimer(_pendingNotificationTimer);
+        _pendingNotificationTimer = 0;
+    }
+    if (_pendingNotifications.empty())
+        return;
+    const int64_t now = base::nowSecs();
+    int64_t       deadline = 0;
+    for (const auto &[id, p] : _pendingNotifications) {
+        const int64_t at = p.at + _pendingNotificationMaxAgeSecs;
+        if (!deadline || at < deadline)
+            deadline = at;
+    }
+    const int64_t waitMs = std::max<int64_t>(deadline - now, 0) * 1000;
+    _pendingNotificationTimer = _ctx.app.addTimer(
+        int(std::clamp<int64_t>(waitMs, 0, INT32_MAX)), false, [this] {
+            _pendingNotificationTimer = 0;
+            applyPendingNotifications();
+        }
+    );
+}
+
 void Shell::activateNotification(uint64_t id, const std::string &action, const std::string &token) {
     if (id && id == _sampleNotification && action == "join") {
         // The sample huddle's "Join": the open conversation's huddle link.
@@ -3510,34 +3636,202 @@ void Shell::activateNotification(uint64_t id, const std::string &action, const s
     }
     const auto it = _notified.find(id);
     if (it == _notified.end()) {
+        dropPendingNotification(id, false);
         restore(token, _settings.notifyKeepInPlace);
         return;
     }
     const Notified to = it->second;
-    _notified.erase(it);
-    saveNotifiedSoon();
     // A huddle's "Join": the browser, the window left where it is.
     if (action == "join" && !to.join.empty()) {
+        dropPendingNotification(id, false);
+        _notified.erase(it);
+        saveNotifiedSoon();
         if (_ctx.openUrl)
             _ctx.openUrl(to.join);
         else
             _ctx.app.platform().openUrl(to.join);
         return;
     }
-    // Another workspace's: switch to it first, then the chat if it is the one shown —
-    // a reply's thread with it, a reminder's message flashed.
-    if (!to.key.empty() && !(to.key == _activeKey && _signedIn) && onSwitchWorkspace)
-        onSwitchWorkspace(to.key);
-    const Running *r = to.key.empty() ? nullptr : findRunning(to.key);
+    auto [pending, inserted] = _pendingNotifications.try_emplace(id);
+    pending->second.action = action;
+    pending->second.token  = token;
+    pending->second.at     = base::nowSecs();
+    (void)inserted;
+    applyPendingNotifications();
+}
+
+// Retry pending notification clicks: each keeps its route in _notified until
+// the target workspace/conversation resolves, the route is read/detached, or
+// the target is confirmed stale. Re-entrant Store/window events only set flags.
+void Shell::applyPendingNotifications() {
+    if (_resolvingNotification)
+        return;
+    if (_pendingNotifications.empty()) {
+        schedulePendingNotificationTimer();
+        return;
+    }
+    _resolvingNotification = true;
+    std::vector<uint64_t> ids;
+    ids.reserve(_pendingNotifications.size());
+    for (const auto &[id, p] : _pendingNotifications)
+        ids.push_back(id);
+    for (const uint64_t id : ids)
+        resolvePendingNotification(id);
+    _resolvingNotification = false;
+    schedulePendingNotificationTimer();
+}
+
+void Shell::resolvePendingNotification(uint64_t id) {
+    auto pit = _pendingNotifications.find(id);
+    if (pit == _pendingNotifications.end())
+        return;
+    auto nit = _notified.find(id);
+    if (nit == _notified.end()) { // read/detached/pruned meanwhile
+        dropPendingNotification(id);
+        return;
+    }
+    const Notified to = nit->second;
+
+    const auto restoreOnce = [&] {
+        auto p = _pendingNotifications.find(id);
+        if (p == _pendingNotifications.end() || p->second.restored)
+            return;
+        p->second.restored = true;
+        restore(p->second.token, _settings.notifyKeepInPlace);
+    };
+    const auto finishRoute = [&] {
+        _pendingNotifications.erase(id);
+        if (_notified.erase(id))
+            saveNotifiedSoon();
+    };
+    const auto promptSignIn = [&] {
+        if (onReconnectWorkspace) {
+            std::weak_ptr<int> alive = _alive;
+            _ctx.app.platform().post([this, alive] {
+                if (!alive.expired() && onReconnectWorkspace)
+                    onReconnectWorkspace();
+            });
+        } else {
+            showError(tr("Your session has expired. Sign in again."));
+        }
+    };
+    const auto finishStale = [&] {
+        restoreOnce();
+        finishRoute();
+        if (to.sessionExpired)
+            promptSignIn();
+    };
+
+    if (pit->second.action == "join" && !to.join.empty()) {
+        const std::string join = to.join;
+        finishRoute();
+        if (_ctx.openUrl)
+            _ctx.openUrl(join);
+        else
+            _ctx.app.platform().openUrl(join);
+        return;
+    }
+    if (base::nowSecs() - pit->second.at >= _pendingNotificationMaxAgeSecs) {
+        // A pending click cannot wait forever (e.g. an empty dead workspace).
+        restoreOnce();
+        finishRoute();
+        if (to.sessionExpired)
+            promptSignIn();
+        return;
+    }
+
+    // Another workspace's: switch to it first (posted, never re-entered from
+    // inside the Shell/Accounts activation callbacks), then resolve against
+    // its Store.
+    if (!to.key.empty() && !(to.key == _activeKey && _signedIn)) {
+        if (onSwitchWorkspace && !pit->second.switchTried) {
+            if (pit->second.switchQueued)
+                return;
+            pit->second.switchQueued = true;
+            std::weak_ptr<int> alive   = _alive;
+            const uint64_t     pendingId = id;
+            const std::string  targetKey = to.key;
+            _ctx.app.platform().post([this, alive, pendingId, targetKey] {
+                if (alive.expired())
+                    return;
+                auto p = _pendingNotifications.find(pendingId);
+                if (p == _pendingNotifications.end())
+                    return;
+                if (_notified.find(pendingId) == _notified.end()) {
+                    dropPendingNotification(pendingId);
+                    return;
+                }
+                p->second.switchQueued = false;
+                p->second.switchTried  = true;
+                const bool wasResolving = _resolvingNotification;
+                _resolvingNotification  = true;
+                if (onSwitchWorkspace)
+                    onSwitchWorkspace(targetKey);
+                _resolvingNotification = wasResolving;
+                applyPendingNotifications();
+                if (auto q = _pendingNotifications.find(pendingId);
+                    q != _pendingNotifications.end())
+                    q->second.switchTried = false;
+            });
+            return;
+        }
+        const bool activeTarget = to.key == _activeKey && _signedIn;
+        Running   *r            = findRunning(to.key);
+        if (!activeTarget && !r) {
+            bool listed = false;
+            for (const Workspace &w : _workspaces)
+                if (w.key == to.key) {
+                    listed = true;
+                    break;
+                }
+            // A workspace that cannot be opened (gone/unsupported) must not
+            // hang the pending click; a not-yet-attached listed one waits.
+            if (!onSwitchWorkspace || (!listed && !_workspaces.empty())) {
+                finishStale();
+                return;
+            }
+            restoreOnce();
+            return;
+        }
+        if (!activeTarget) {
+            restoreOnce();
+            return;
+        }
+    }
+    if (to.key.empty() ? !_signedIn : !(to.key == _activeKey && _signedIn)) {
+        restoreOnce();
+        return;
+    }
+    Running *r = to.key.empty() ? nullptr : findRunning(to.key);
     if (!to.key.empty() && !(r && r->store == &_ctx.store() && _signedIn)) {
-        restore(token, _settings.notifyKeepInPlace);
+        restoreOnce();
+        return;
+    }
+    if (to.sessionExpired) {
+        if (r && !r->backend->capabilities().send)
+            setWorkspaceNeedsSignIn(true);
+        restoreOnce();
+        finishRoute();
         return;
     }
     model::Store &st   = to.key.empty() ? _ctx.store() : *r->store;
     const ConvRef conv = to.convId.empty() ? kNoConv : st.findConversation(to.convId);
-    restore(token, _settings.notifyKeepInPlace);
-    if (conv == kNoConv) // gone/left/stale (e.g. a restart-old click): just focus
+    if (conv == kNoConv) {
+        const bool live =
+            to.key.empty() ? _live : (r ? (r->live || (to.key == _activeKey && _live)) : _live);
+        // Live and with a loaded roster that lacks the conversation:
+        // confirmed stale. An empty Store can be a cold start still waiting
+        // for its roster, so keep that (and a non-live one) pending.
+        if (live && st.conversationCount() > 0) {
+            finishStale();
+            return;
+        }
+        restoreOnce();
         return;
+    }
+    // Resolved: consume the route, focus the window and navigate.
+    restoreOnce();
+    finishRoute();
     if (to.ts)
         jumpToMessage(conv, to.ts, to.root);
     else {
@@ -3645,27 +3939,44 @@ const std::vector<model::Bookmark> &Shell::bookmarks() const {
 // Read as a conversation opens; again only once they are 5 minutes old, so
 // going back and forth between conversations asks nothing.
 void Shell::lookUpBookmarks(ConvRef conv) {
-    const auto &c   = _ctx.store().conversation(conv);
-    const bool  app = c.kind == model::ConvKind::Dm && _ctx.store().user(c.dmUser).bot;
-    if (!_ctx.backend().capabilities().bookmarks || app)
+    model::Store   &st  = _ctx.store();
+    model::Backend &be  = _ctx.backend();
+    const auto     &c   = st.conversation(conv);
+    const bool      app = c.kind == model::ConvKind::Dm && st.user(c.dmUser).bot;
+    if (!be.capabilities().bookmarks || app)
         return;
     const std::string key = bookmarkKey(conv);
     const int64_t     now = base::nowSecs();
     if (const auto it = _bookmarks.find(key); it != _bookmarks.end() && now - it->second.at < 300)
         return;
-    _bookmarks[key].at       = now; // asked: not again while this one runs
-    // The backend can outlive this shell (a test's restart): the answer
-    // checks it is still here.
+    _bookmarks[key].at = now; // asked: not again while this one runs
+    // Bind the answer to the Store and Backend that issued it: the backend
+    // can outlive this shell (a test's restart), and another workspace may be
+    // open by the time it answers. Its late answer is dropped and left
+    // retryable when that Store is still alive, never applied to the current
+    // workspace's backend or cache.
     std::weak_ptr<int> life = _alive;
-    _ctx.backend().loadBookmarks(
-        conv, [this, life, key](bool ok, std::vector<model::Bookmark> items) {
+    const std::string  ws   = st.workspaceId;
+    be.loadBookmarks(
+        conv,
+        [this, life, key, ws, st = &st, be = &be, conv](
+            bool ok, std::vector<model::Bookmark> items
+        ) {
             if (life.expired())
                 return;
+            const bool current =
+                st == &_ctx.store() && be == &_ctx.backend() && st->workspaceId == ws;
+            if (!current) {
+                if (storeAlive(st))
+                    if (const auto it = _bookmarks.find(key); it != _bookmarks.end())
+                        it->second.at = 0; // unknown: ask again when it is current
+                return;
+            }
             if (!ok) {
                 _bookmarks[key].at = 0; // unknown: ask again on the next open
                 return;
             }
-            lookUpWorkflowTitles(items);
+            lookUpWorkflowTitles(ws, st, be, conv, items);
             _bookmarks[key].items = std::move(items);
             if (_current != kNoConv && bookmarkKey(_current) == key)
                 updateHeader();
@@ -3805,11 +4116,34 @@ void Shell::showWorkflowsMenu() {
 
 // A bookmark keeps the title it had when it was made: the workflows' titles
 // (and descriptions, the menu's hints) as they are now, once per workspace.
-void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
-    if (!_ctx.backend().capabilities().workflows)
+void Shell::lookUpWorkflowTitles(
+    const std::string &ws, model::Store *st, model::Backend *be, model::ConvRef conv,
+    const std::vector<model::Bookmark> &items
+) {
+    if (!st || !be || !be->capabilities().workflows)
         return;
-    const std::string   ws   = _ctx.store().workspaceId;
     std::weak_ptr<int> life = _alive;
+    const auto         drop = [this, life, ws, st, be](const std::string &key) {
+        if (life.expired())
+            return;
+        if (st != &_ctx.store() || be != &_ctx.backend() || st->workspaceId != ws) {
+            if (storeAlive(st)) {
+                bool dropped = false;
+                if (const auto it = _workflowInfo.find(key);
+                    it != _workflowInfo.end() && it->second.title.empty()) {
+                    _workflowInfo.erase(it); // unknown: ask again when it is current
+                    dropped = true;
+                }
+                if (dropped) {
+                    const std::string prefix = ws + "/";
+                    for (auto &[k, b] : _bookmarks)
+                        if (k.starts_with(prefix))
+                            b.at = 0; // reopen reloads the bookmarks/titles
+                }
+            }
+            return;
+        }
+    };
     for (const model::Bookmark &b : items) {
         if (b.workflow.empty())
             continue;
@@ -3817,9 +4151,12 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
         if (_workflowInfo.count(key))
             continue;
         _workflowInfo[key] = {b.workflow, {}, {}}; // asked: not again
-        _ctx.backend().lookUpWorkflow(b.workflow, [this, life, key](model::WorkflowLink w) {
-            if (life.expired())
+        be->lookUpWorkflow(b.workflow, [this, life, key, ws, st, be, drop](model::WorkflowLink w) {
+            if (life.expired() || st != &_ctx.store() || be != &_ctx.backend() ||
+                st->workspaceId != ws) {
+                drop(key);
                 return;
+            }
             if (w.title.empty()) {
                 _workflowInfo.erase(key); // unknown: ask again another time
                 return;
@@ -3829,20 +4166,26 @@ void Shell::lookUpWorkflowTitles(const std::vector<model::Bookmark> &items) {
         });
     }
     // The featured ones' descriptions.
-    if (_current != kNoConv && _current < _ctx.store().conversationCount())
-        for (const model::WorkflowLink &w : _ctx.store().conversation(_current).featuredWorkflows) {
+    if (conv != kNoConv && conv < st->conversationCount())
+        for (const model::WorkflowLink &w : st->conversation(conv).featuredWorkflows) {
             const std::string key = ws + "/" + w.trigger;
             if (_workflowInfo.count(key))
                 continue;
             _workflowInfo[key] = {w.trigger, {}, {}};
-            _ctx.backend().lookUpWorkflow(w.trigger, [this, life, key](model::WorkflowLink x) {
-                if (life.expired())
-                    return;
-                if (x.title.empty())
-                    _workflowInfo.erase(key);
-                else
-                    _workflowInfo[key] = std::move(x);
-            });
+            be->lookUpWorkflow(
+                w.trigger,
+                [this, life, key, ws, st, be, drop](model::WorkflowLink x) {
+                    if (life.expired() || st != &_ctx.store() || be != &_ctx.backend() ||
+                        st->workspaceId != ws) {
+                        drop(key);
+                        return;
+                    }
+                    if (x.title.empty())
+                        _workflowInfo.erase(key);
+                    else
+                        _workflowInfo[key] = std::move(x);
+                }
+            );
         }
 }
 
@@ -3894,7 +4237,8 @@ void Shell::onChange(const model::Change &ch) {
         rebuildTrayMenu();
         if (_waiting && _ctx.store().conversationCount() > 0)
             setWaiting(false); // the column shows the moment real data arrives
-        applyPendingNav(); // a back/forward jump waiting for these conversations
+        applyPendingNav();     // a back/forward jump waiting for these conversations
+        applyPendingNotifications();
     }
     bool attached = false;
     for (const auto &r : _running)
@@ -4291,8 +4635,9 @@ void Shell::handleAppEvent(const plat::Event &e) {
         activateNotification(e.id, e.action, e.activationToken);
         break;
     case T::NotificationClosed:
-        if (_notified.erase(e.id))
-            saveNotifiedSoon();
+        // OSes with a notification history (Plasma, Windows Action Centre)
+        // may deliver NotificationActivated after Closed. Keep the route
+        // until read/detach or the existing age/count pruning drops it.
         break;
     case T::InstanceActivated: {
         // A second launch: show this one, unless it asked to start hidden
@@ -4611,7 +4956,7 @@ void Shell::setWorkspaces(std::vector<Workspace> list, std::string activeKey) {
     _drafts.setScope(_activeKey); // its drafts, not another workspace's
     refreshRail();
     rebuildTrayMenu();
-    rebuildAppMenu(); // Claude Code greys out once added
+    rebuildAppMenu();
 }
 
 std::vector<std::string> Shell::railOrder() const {
@@ -4752,7 +5097,9 @@ bool Shell::showWorkspaceOf(const model::Store *st) {
 }
 
 void Shell::attachWorkspace(const std::string &key, model::Store &store, model::Backend &backend) {
-    detachWorkspace(key);
+    // A first attach or a re-attach (session loss) keeps routes restored from
+    // disk or shown for this workspace: only a real removal withdraws them.
+    detachWorkspace(key, true);
     auto r      = std::make_unique<Running>();
     r->key      = key;
     r->store    = &store;
@@ -4766,22 +5113,66 @@ void Shell::attachWorkspace(const std::string &key, model::Store &store, model::
     _running.push_back(std::move(r));
     attentionSoon();
     trimHistoryBudget();
+    applyPendingNotifications();
 }
 
-void Shell::detachWorkspace(const std::string &key) {
+void Shell::detachWorkspace(const std::string &key, bool keepNotifications) {
+    // Routes may belong to a workspace not currently running (loaded from
+    // disk, or left read-only): a real removal must still withdraw them.
+    if (!keepNotifications) {
+        std::vector<uint64_t> gone;
+        for (const auto &[id, n] : _notified)
+            if (n.key == key)
+                gone.push_back(id);
+        if (!gone.empty()) {
+            plat::App &pa = _ctx.app.platform();
+            for (const uint64_t id : gone) {
+                dropPendingNotification(id);
+                const auto n = _notified.find(id);
+                if (n == _notified.end())
+                    continue;
+                if (!n->second.pending)
+                    pa.withdrawNotification(id);
+                _notified.erase(n);
+            }
+            saveNotifiedSoon();
+        }
+    } else {
+        // App shutdown keeps shown notifications clickable after restart,
+        // but a pending one was never posted and its picture callback must
+        // not show it from a dead Shell.
+        for (auto it = _notified.begin(); it != _notified.end();) {
+            if (it->second.key == key && it->second.pending) {
+                _pendingNotifications.erase(it->first);
+                it = _notified.erase(it);
+            } else
+                ++it;
+        }
+        if (!_resolvingNotification)
+            schedulePendingNotificationTimer();
+    }
     const auto it = std::find_if(_running.begin(), _running.end(), [&](const auto &r) {
         return r->key == key;
     });
     if (it == _running.end())
         return;
+    const std::string workspaceId = (*it)->store->workspaceId;
     (*it)->store->unobserve((*it)->observer);
     _running.erase(it);
+    // Cached bookmarks and workflow titles belong to that workspace's Store
+    // and must not leak into a later sign-in or another workspace.
+    const std::string prefix = workspaceId + "/";
+    std::erase_if(_bookmarks, [&](const auto &e) { return e.first.starts_with(prefix); });
+    std::erase_if(_workflowInfo, [&](const auto &e) { return e.first.starts_with(prefix); });
     // A Store attached again for it is new: its collapsed sections load anew.
     if (_collapsedFor == key) {
         _collapsedFor.reset();
         _sidebar->forgetStore();
     }
-    std::erase_if(_notified, [&](const auto &n) { return n.second.key == key; });
+    const std::string threadPrefix = str::concat({key, "\x1F"});
+    std::erase_if(_threadReadFloors, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
+    std::erase_if(_alertedUnread, [&](const auto &e) { return e.first.starts_with(threadPrefix); });
+    std::erase_if(_notifiedHuddles, [&](const std::string &k) { return k.starts_with(threadPrefix); });
     // Dialogs that reach every workspace let it go.
     if (_forward)
         _forward->close();
@@ -4823,6 +5214,8 @@ void Shell::setWorkspaceLive(const std::string &key, bool live) {
         if (!openSlackLink(url) && _ctx.openUrl)
             _ctx.openUrl(url);
     }
+    if (live)
+        applyPendingNotifications();
 }
 
 std::vector<Shell::LiveWorkspace> Shell::liveWorkspaces() const {
@@ -4859,8 +5252,10 @@ void Shell::onWorkspaceChange(const std::string &key, const model::Change &ch) {
             huddleChanged(*r->store, key, ch.conv);
         if (ch.kind == K::Meta && ch.conv != kNoConv)
             maybeTrimHistoryBudget();
-        else if (ch.kind == K::Roster)
+        else if (ch.kind == K::Roster) {
             maybeTrimHistoryBudget(); // a roster may restore cached message pages
+            applyPendingNotifications();
+        }
         return;
     }
     if (ch.kind != K::Typing && ch.kind != K::Users)
@@ -5041,41 +5436,63 @@ void Shell::renameConversation(ConvRef c) {
 }
 
 void Shell::openJoining(ConvRef c) {
+    if (!_signedIn)
+        return;
+    cancelMessageJump();
     // Already a member: just open it (even if the sidebar hides it).
     if (c >= _ctx.store().conversationCount() || _ctx.store().conversation(c).member ||
         _ctx.store().conversation(c).isDirect()) {
         open(c);
         return;
     }
-    std::weak_ptr<int> alive = _alive;
-    _ctx.backend().joinChannel(c, [this, alive](ConvRef joined, const std::string &err) {
-        if (alive.expired())
-            return;
-        if (joined == kNoConv)
-            showError(err);
-        else
-            open(joined);
-    });
+    const uint64_t      request = _messageJump;
+    const model::Store *store   = &_ctx.store();
+    const std::string   key     = _activeKey;
+    std::weak_ptr<int>  alive   = _alive;
+    _ctx.backend().joinChannel(
+        c, [this, alive, request, store, key](ConvRef joined, const std::string &err) {
+            if (alive.expired() || request != _messageJump || store != &_ctx.store() ||
+                key != _activeKey || !_signedIn)
+                return;
+            if (joined == kNoConv)
+                showError(err);
+            else
+                open(joined);
+        }
+    );
 }
 
 void Shell::openBrowseDialog(int tab) {
-    std::weak_ptr<int> alive = _alive;
+    std::weak_ptr<int>  alive = _alive;
+    const model::Store *store = &_ctx.store();
+    const std::string   key   = _activeKey;
+    const auto live = [this, alive, store, key] {
+        return !alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn;
+    };
     showFindChannel(
         _ctx,
         _win,
         _avatars,
         tab,
-        [this](ConvRef c) { openJoining(c); },
-        [this, alive](model::UserRef u) {
+        [this, live](ConvRef c) {
+            if (live())
+                openJoining(c);
+        },
+        [this, live, alive, store, key](model::UserRef u) {
+            if (!live())
+                return;
             // The DM, created by conversations.open if never messaged.
-            _ctx.backend().openDm(u, [this, alive](ConvRef c) {
-                if (!alive.expired() && c != kNoConv)
+            _ctx.backend().openDm(u, [this, alive, store, key](ConvRef c) {
+                if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
+                    _signedIn && c != kNoConv)
                     open(c);
             });
         },
-        [this, alive] {
-            _ctx.app.platform().post([this, alive] {
-                if (!alive.expired())
+        [this, live, alive, store, key] {
+            if (!live())
+                return;
+            _ctx.app.platform().post([this, alive, store, key] {
+                if (!alive.expired() && store == &_ctx.store() && key == _activeKey && _signedIn)
                     openCreateChannel();
             });
         },
@@ -5083,11 +5500,16 @@ void Shell::openBrowseDialog(int tab) {
         // backend without group DMs gets no "New group DM" button.
         _ctx.backend().capabilities().groupDms
             ? prim::Fn<void(const std::vector<model::UserRef> &)>(
-                  [this, alive](const std::vector<model::UserRef> &people) {
-                      _ctx.backend().openDmGroup(people, [this, alive](ConvRef c) {
-                          if (!alive.expired() && c != kNoConv)
-                              open(c);
-                      });
+                  [this, live, alive, store, key](const std::vector<model::UserRef> &people) {
+                      if (!live())
+                          return;
+                      _ctx.backend().openDmGroup(
+                          people, [this, alive, store, key](ConvRef c) {
+                              if (!alive.expired() && store == &_ctx.store() &&
+                                  key == _activeKey && _signedIn && c != kNoConv)
+                                  open(c);
+                          }
+                      );
                   }
               )
             : nullptr
@@ -5095,14 +5517,23 @@ void Shell::openBrowseDialog(int tab) {
 }
 
 void Shell::openCreateChannel() {
-    std::weak_ptr<int> alive = _alive;
+    std::weak_ptr<int>  alive = _alive;
+    const model::Store *store = &_ctx.store();
+    const std::string   key   = _activeKey;
     showCreateChannel(
-        _win, _ctx.store().workspaceName, [this, alive](const std::string &name, bool priv) {
+        _win, _ctx.store().workspaceName,
+        [this, alive, store, key](const std::string &name, bool priv) {
+            if (alive.expired() || store != &_ctx.store() || key != _activeKey || !_signedIn)
+                return;
             // Created, and the list shows it; nothing opens.
-            _ctx.backend().createChannel(name, priv, [this, alive](ConvRef, const std::string &err) {
-                if (!alive.expired() && !err.empty())
-                    showError(err);
-            });
+            _ctx.backend().createChannel(
+                name, priv,
+                [this, alive, store, key](ConvRef, const std::string &err) {
+                    if (!alive.expired() && store == &_ctx.store() && key == _activeKey &&
+                        _signedIn && !err.empty())
+                        showError(err);
+                }
+            );
         }
     );
 }

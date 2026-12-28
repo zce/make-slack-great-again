@@ -2395,12 +2395,24 @@ void MessageRow::buildInlineThread(ui::View *col, const model::Message &root) {
     box->style().spacing(0).margins(0, 8, 0, 0);
     const auto replies = st.threadTimeline(_list.conversation(), root.ts);
     if (replies.empty()) {
-        auto *l = ui::styledLabel(
-            box,
-            tr("Loading replies\xE2\x80\xA6"),
-            ui::pxFont(15 * 0.9f, text::Weight::Regular, ui::themed(C::TextMuted))
-        );
-        l->style().height(28);
+        if (_list.inlineFailed(root.ts)) {
+            auto *l = ui::styledLabel(
+                box,
+                tr("Couldn't load messages"),
+                ui::pxFont(15 * 0.9f, text::Weight::Regular, ui::themed(C::TextMuted))
+            );
+            l->style().height(28);
+            auto    *retry = box->add<FooterLink>(tr("Retry"));
+            const Ts ts    = root.ts;
+            retry->onClick = [this, ts] { _list.retryInline(ts); };
+        } else if (!_list.inlineLoaded(root.ts)) {
+            auto *l = ui::styledLabel(
+                box,
+                tr("Loading replies\xE2\x80\xA6"),
+                ui::pxFont(15 * 0.9f, text::Weight::Regular, ui::themed(C::TextMuted))
+            );
+            l->style().height(28);
+        }
     } else {
         const model::Message *prev = nullptr;
         for (const model::Message *r : replies) {

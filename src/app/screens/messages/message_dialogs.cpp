@@ -109,7 +109,13 @@ ui::Popup *showDeleteMessageDialog(Context &ctx, ui::Window &w, ConvRef conv, Ts
         [&](ui::View *content) { addMessagePreview(ctx, content, *m, 160, false); }
     );
     ui::Dialog *raw = d.get();
-    d->onAccepted   = [&ctx, conv, ts] { ctx.backend().remove(conv, ts); };
+    Backend    *be  = &ctx.backend();
+    Store      *st  = &ctx.store();
+    d->onAccepted   = [&ctx, conv, ts, be, st] {
+        if (&ctx.backend() != be || &ctx.store() != st)
+            return; // the dialog belongs to a workspace that was left
+        ctx.backend().remove(conv, ts);
+    };
     w.showPopup(std::move(d));
     return raw;
 }
@@ -289,10 +295,16 @@ private:
         Context          &ctx  = _ctx;
         const ConvRef     conv = _conv;
         const Ts          ts   = _ts;
-        // The original goes only once the copy is in the thread.
-        ctx.backend().send(conv, text, root, [&ctx, conv, ts](bool ok, const std::string &) {
+        Backend          *be   = &ctx.backend();
+        Store            *st   = &ctx.store();
+        // The original goes only once the copy is in the thread. The answer
+        // belongs to the workspace that sent it: after a switch or teardown
+        // it must not delete/report against whichever workspace is current.
+        ctx.backend().send(conv, text, root, [&ctx, conv, ts, be, st](bool ok, const std::string &) {
+            if (&ctx.backend() != be || &ctx.store() != st)
+                return;
             if (ok) {
-                ctx.backend().remove(conv, ts);
+                be->remove(conv, ts);
                 return;
             }
             // The send path has said why; this says what it means for the move.
@@ -355,8 +367,12 @@ ui::Popup *showReminderDialog(Context &ctx, ui::Window &w, ConvRef conv, Ts ts) 
     auto *save = d->makeButton(tr("Save"), V::Primary);
     d->addButtonRow(save, d->makeButton(tr("Cancel"), V::Secondary));
     ui::Dialog *raw = d.get();
+    Backend    *be  = &ctx.backend();
+    Store      *st  = &ctx.store();
     save->onClick   = [raw] { raw->accept(); };
-    d->onAccepted   = [&ctx, conv, ts, date, time] {
+    d->onAccepted   = [&ctx, conv, ts, date, time, be, st] {
+        if (&ctx.backend() != be || &ctx.store() != st)
+            return; // the dialog belongs to a workspace that was left
         // Due never earlier than a minute from now.
         const int64_t due =
             base::fromLocal(date->year(), date->month(), date->day(), time->hour(), time->minute());

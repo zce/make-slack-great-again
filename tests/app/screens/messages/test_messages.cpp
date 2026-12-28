@@ -36,6 +36,7 @@
 #include "plat/audio.h"
 #include "plat/testing.h"
 #include "ui/controls.h"
+#include "ui/form_factor.h"
 
 #include <algorithm>
 #include <climits>
@@ -151,6 +152,32 @@ struct DownloadingBackend : fake::FakeBackend {
     std::vector<std::string> resolved; // resolveChannel ids
     bool                     immediateThreadLoads = false;
     bool                     reminders            = true; // Capabilities::messageReminders
+    int                      removes              = 0;
+    int                      remindersSet         = 0;
+    prim::Fn<void(ConvRef, std::string, Ts, prim::Fn<void(bool, const std::string &)>)> onSend;
+    prim::Fn<void(ConvRef, Ts)> onRemove;
+    prim::Fn<void(ConvRef, Ts, int64_t)> onReminder;
+    void send(ConvRef conv, std::string text, Ts threadTs, Done done) override {
+        if (onSend) {
+            onSend(conv, std::move(text), threadTs, std::move(done));
+            return;
+        }
+        fake::FakeBackend::send(conv, std::move(text), threadTs, std::move(done));
+    }
+    void remove(ConvRef conv, Ts ts) override {
+        ++removes;
+        if (onRemove)
+            onRemove(conv, ts);
+        else
+            fake::FakeBackend::remove(conv, ts);
+    }
+    void setReminder(ConvRef conv, Ts ts, int64_t due) override {
+        ++remindersSet;
+        if (onReminder)
+            onReminder(conv, ts, due);
+        else
+            fake::FakeBackend::setReminder(conv, ts, due);
+    }
     void         resolveChannel(const std::string &id) override { resolved.push_back(id); }
     void         loadThread(ConvRef conv, Ts root, Done done) override {
         if (!immediateThreadLoads) {
@@ -269,6 +296,8 @@ ui::View *findByTooltip(ui::View *v, std::string_view needle) {
 }
 
 ui::View *findLeaf(ui::View *v, std::string_view needle);
+ui::View *findNamed(ui::View *v, std::string_view needle);
+bool       tabTo(ui::Window &w, ui::View *target);
 
 } // namespace
 
@@ -722,6 +751,18 @@ TEST("grouping: the rules — system lines, bots, authors, GIF paths") {
     model::Message pin   = msg(u, 100, "pinned");
     pin.extras().subtype = "pinned_item";
     CHECK(isSystem(pin) && !isSystem(byBot) && !isSystem(msg(u, 1, "x")));
+    for (const char *s :
+         {"group_topic", "group_purpose", "group_name", "channel_archive", "channel_unarchive",
+          "group_archive", "group_unarchive", "bot_add", "bot_remove"}) {
+        model::Message m = msg(u, 100, "system line");
+        m.extras().subtype = s;
+        CHECK(isSystem(m));
+    }
+    for (const char *s : {"bot_message", "file_share", "me_message", "thread_broadcast"}) {
+        model::Message m = msg(u, 100, "real message");
+        m.extras().subtype = s;
+        CHECK_FALSE(isSystem(m));
+    }
     // Grouping: one author (and bot name), within five minutes.
     CHECK(groupable(msg(u, 100, "a"), msg(u, 399, "b")));
     CHECK_FALSE(groupable(msg(u, 100, "a"), msg(u, 400, "b")));
@@ -1366,6 +1407,8 @@ TEST("actions: a reaction pill toggles mine; the newest message on screen marks 
 }
 
 TEST("actions: the hover toolbar on the list's top message comes down to stay whole") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.list->showConversation(design);
@@ -1392,6 +1435,8 @@ TEST("actions: the hover toolbar on the list's top message comes down to stay wh
 }
 
 TEST("actions: the toolbar's one-click reactions add mine, and a second click takes it back") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.ctx.quickReactions = [] { return std::vector<std::string>{"tada", "eyes", "+1"}; };
@@ -1440,6 +1485,8 @@ TEST("actions: the toolbar's one-click reactions add mine, and a second click ta
 }
 
 TEST("actions: one-click reactions go in my skin tone and find mine under any tone or name") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.ctx.quickReactions = [] {
@@ -1847,12 +1894,12 @@ TEST("actions: the message menu, item for item, acts through the backend") {
         "Pin to channel|Get notified about new replies|-|Summarize down"
     );
     const auto items = e.list->menuItems(linked);
-    CHECK_STR(items[0].hint, "T");
-    CHECK_STR(items[1].hint, "R");
-    CHECK_STR(items[4].hint, "L");
+    CHECK_STR(items[0].hint, ui::kMobile ? "" : "T");
+    CHECK_STR(items[1].hint, ui::kMobile ? "" : "R");
+    CHECK_STR(items[4].hint, ui::kMobile ? "" : "L");
     CHECK_STR(items[5].hint, "Ctrl+C");
-    CHECK_STR(items[7].hint, "U");
-    CHECK_STR(items[11].hint, "P");
+    CHECK_STR(items[7].hint, ui::kMobile ? "" : "U");
+    CHECK_STR(items[11].hint, ui::kMobile ? "" : "P");
     CHECK_STR(items[12].hint, ""); // follow/unfollow has no shortcut
     CHECK(items[0].icon == uint16_t(gfx::Icon::MessageSquareReply));
     CHECK(items[1].icon == uint16_t(gfx::Icon::Smile));
@@ -3111,6 +3158,8 @@ TEST("actions: right clicking a link keeps the message menu and offers the click
 }
 
 TEST("actions: the hover toolbar — react, reply, forward, save, more; save toggles") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design  = e.conv("C0DESIGN");
     ConvRef       fwdConv = model::kNoConv;
@@ -3180,6 +3229,8 @@ TEST("actions: the hover toolbar — react, reply, forward, save, more; save tog
 }
 
 TEST("actions: Up/Down choose a message; Enter replies, Shift+F10 opens its menu") {
+    if constexpr (ui::kMobile)
+        return; // no hover toolbar to open a reply from the keyboard
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.list->showConversation(design);
@@ -3277,6 +3328,8 @@ TEST("actions: after a click Up/Down scroll the list, and Enter does nothing") {
 }
 
 TEST("actions: the toolbar's bookmark follows the menu's Save for later") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv   e;
     const Ts ts = e.nth(1);
     e.move(e.on(ts));
@@ -3312,6 +3365,8 @@ TEST("actions: moving the mouse takes over from the keys, on the row it was rest
 }
 
 TEST("actions: the mouse in the menu of the message the keys chose keeps it chosen") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv e;
     e.move(e.on(e.nth(1)));
     e.tabIn();
@@ -3387,6 +3442,8 @@ TEST("actions: keys faster than the frames each move the choice") {
 }
 
 TEST("actions: the chosen message scrolled out of view has no toolbar and takes no keys") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv e;
     e.tabIn();
     const ui::RectF view = e.list->list().windowRect();
@@ -3408,6 +3465,8 @@ TEST("actions: the chosen message scrolled out of view has no toolbar and takes 
 }
 
 TEST("actions: the toolbar of a message the keys chose goes with the focus, and comes back") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv    e;
     ui::View *other = e.win->root().add<ui::View>();
     other->setFocusable(true);
@@ -3846,7 +3905,205 @@ TEST("actions: the delete, move to thread and reminder dialogs and the CSV viewe
     CHECK(e.win->topPopup() == nullptr);
 }
 
+TEST("actions: a failed move to thread keeps the original and reports it") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    e.list->showConversation(eng);
+    pump(10);
+    bool sent = false;
+    e.backend.send(eng, "move me", 0, [&](bool ok, const std::string &) { sent = ok; });
+    REQUIRE(until([&] { return sent; }));
+    const Ts mine = sentTs(e.store, eng, "move me");
+    std::vector<std::string> errors;
+    e.ctx.backend.onError     = [&](const std::string &m) { errors.push_back(m); };
+    e.ctx.openThread          = [](ConvRef, Ts) {};
+    std::optional<prim::Fn<void(bool, const std::string &)>> pending;
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        pending.emplace(std::move(done));
+    };
+    e.list->runMenuAction(mine, MessageList::kMoveToThread);
+    REQUIRE(e.win->topPopup() != nullptr);
+    auto *hooks = app().platform().testHooks();
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    (*pending)(false, "channel_not_found");
+    pending.reset();
+    pump(2);
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].find("Couldn't move the message") != std::string::npos);
+    CHECK(e.store.findMessage(eng, mine) != nullptr);
+    // Same-workspace success still removes the original.
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        app().platform().post([done = std::move(done)]() mutable { done(true, ""); });
+    };
+    e.list->runMenuAction(mine, MessageList::kMoveToThread);
+    REQUIRE(e.win->topPopup() != nullptr);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    REQUIRE(until([&] { return e.store.findMessage(eng, mine) == nullptr; }));
+}
+
+TEST("actions: a stale move-to-thread send result does not touch another workspace") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    e.list->showConversation(eng);
+    pump(10);
+    bool sentOne = false, sentTwo = false;
+    e.backend.send(eng, "move one", 0, [&](bool ok, const std::string &) { sentOne = ok; });
+    e.backend.send(eng, "move two", 0, [&](bool ok, const std::string &) { sentTwo = ok; });
+    REQUIRE(until([&] { return sentOne && sentTwo; }));
+    const Ts one = sentTs(e.store, eng, "move one");
+    const Ts two = sentTs(e.store, eng, "move two");
+    std::vector<std::string> errors;
+    e.ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    e.ctx.openThread      = [](ConvRef, Ts) {};
+    std::optional<prim::Fn<void(bool, const std::string &)>> pendingOne, pendingTwo;
+    e.backend.onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        if (!pendingOne)
+            pendingOne.emplace(std::move(done));
+        else
+            pendingTwo.emplace(std::move(done));
+    };
+    auto *hooks = app().platform().testHooks();
+    const auto openMove = [&](Ts ts) {
+        e.list->runMenuAction(ts, MessageList::kMoveToThread);
+        REQUIRE(e.win->topPopup() != nullptr);
+        hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+        hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    };
+    openMove(one);
+    openMove(two);
+    REQUIRE(until([&] { return pendingOne.has_value() && pendingTwo.has_value(); }));
+    model::Store       otherStore;
+    otherStore.workspaceId = "T0OTHER";
+    DownloadingBackend otherBackend(otherStore, app().platform());
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    (*pendingOne)(true, "");
+    (*pendingTwo)(false, "channel_not_found");
+    pendingOne.reset();
+    pendingTwo.reset();
+    pump(4);
+    CHECK(otherBackend.removes == 0);
+    CHECK(errors.empty());
+    CHECK(e.store.findMessage(eng, one) != nullptr);
+    CHECK(e.store.findMessage(eng, two) != nullptr);
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+}
+
+TEST("actions: a move-to-thread callback after teardown is dropped") {
+    model::Store       a, b;
+    auto               backendA = std::make_unique<DownloadingBackend>(a, app().platform());
+    DownloadingBackend backendB(b, app().platform());
+    ImageCache         images{app().platform()};
+    Context            ctx{app(), a, *backendA, images};
+    model::User        me;
+    me.id          = "U1";
+    me.displayName = "Me";
+    a.me           = a.addUser(me);
+    model::Conversation conv;
+    conv.id   = "C1";
+    conv.name = "general";
+    const ConvRef c = a.addConversation(std::move(conv));
+    const Ts      rootTs  = model::Ts(100) * 1000000;
+    const Ts      mineTs  = model::Ts(200) * 1000000;
+    const Ts      mine2Ts = model::Ts(300) * 1000000;
+    std::vector<model::Message> page;
+    model::Message root;
+    root.ts   = rootTs;
+    root.user = a.me;
+    root.text = "root";
+    model::Message mine;
+    mine.ts   = mineTs;
+    mine.user = a.me;
+    mine.text = "mine";
+    model::Message mine2;
+    mine2.ts   = mine2Ts;
+    mine2.user = a.me;
+    mine2.text = "mine two";
+    page.push_back(std::move(root));
+    page.push_back(std::move(mine));
+    page.push_back(std::move(mine2));
+    a.addPage(c, std::move(page));
+    plat::WindowDesc d;
+    d.size        = {800, 600};
+    auto win      = std::make_unique<ui::Window>(d);
+    std::optional<prim::Fn<void(bool, const std::string &)>> pending;
+    backendA->onSend = [&](ConvRef, std::string, Ts,
+                           prim::Fn<void(bool, const std::string &)> done) {
+        pending.emplace(std::move(done));
+    };
+    std::vector<std::string> errors;
+    ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    auto *hooks = app().platform().testHooks();
+    const auto openMove = [&](Ts ts) {
+        showMoveToThreadDialog(ctx, *win, c, ts, {rootTs});
+        REQUIRE(win->topPopup() != nullptr);
+        hooks->injectKey(win->native(), plat::Key::Enter, true);
+        hooks->injectKey(win->native(), plat::Key::Enter, false);
+    };
+    openMove(mineTs);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    auto first = std::move(*pending);
+    pending.reset();
+    openMove(mine2Ts);
+    REQUIRE(until([&] { return pending.has_value(); }));
+    auto second = std::move(*pending);
+    pending.reset();
+    // The originating backend is gone and the slots point at another one:
+    // its late settlements must be dropped without touching anything.
+    ctx.backend.setTarget(backendB);
+    ctx.store.setTarget(b);
+    backendA.reset();
+    first(false, "cancelled");
+    second(true, "");
+    pump(2);
+    CHECK(backendB.removes == 0);
+    CHECK(errors.empty());
+    CHECK(a.findMessage(c, mineTs) != nullptr);
+    CHECK(a.findMessage(c, mine2Ts) != nullptr);
+}
+
+TEST("actions: delete and reminder dialogs stay with the workspace they opened in") {
+    Env           e(true);
+    const ConvRef eng = e.conv("C0DESIGN");
+    bool          sent = false;
+    e.backend.send(eng, "delete me", 0, [&](bool ok, const std::string &) { sent = ok; });
+    REQUIRE(until([&] { return sent; }));
+    const Ts mine = sentTs(e.store, eng, "delete me");
+    model::Store       otherStore;
+    DownloadingBackend otherBackend(otherStore, app().platform());
+
+    auto *del = static_cast<ui::Dialog *>(showDeleteMessageDialog(e.ctx, *e.win, eng, mine));
+    REQUIRE(del != nullptr);
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    del->accept();
+    pump(2);
+    CHECK(otherBackend.removes == 0);
+    CHECK(e.store.findMessage(eng, mine) != nullptr);
+
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+    auto *rem = static_cast<ui::Dialog *>(showReminderDialog(e.ctx, *e.win, eng, mine));
+    REQUIRE(rem != nullptr);
+    e.ctx.backend.setTarget(otherBackend);
+    e.ctx.store.setTarget(otherStore);
+    rem->accept();
+    pump(2);
+    CHECK(otherBackend.remindersSet == 0);
+    CHECK(e.store.reminderAt(eng, mine) == 0);
+    e.ctx.backend.setTarget(e.backend);
+    e.ctx.store.setTarget(e.store);
+}
+
 // ── Remote images ───────────────────────────────────────────────────────────
+
 
 namespace {
 
@@ -4476,9 +4733,144 @@ TEST("loading: a failed thread page reports the error without staying loading") 
     REQUIRE(e.backend.threads.size() == 1);
     e.backend.threads.front()(false, "thread_not_found");
     pump();
-    CHECK(e.list->state() != State::Loading);
+    CHECK(e.list->state() == State::Error);
+    CHECK_STR(e.list->stateText(), "Couldn't load messages");
     REQUIRE(errors.size() == 1);
     CHECK_STR(errors.front(), "Couldn't load messages: thread_not_found");
+
+    // Retry from the error state asks again and shows the replies on success.
+    ui::View *error = findLeaf(e.list, "Couldn't load messages");
+    REQUIRE(error != nullptr);
+    const ui::RectF er = error->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {er.x + er.w / 2, er.y + er.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump();
+    REQUIRE(e.backend.threads.size() == 2);
+    CHECK(e.list->state() == State::Loading);
+    model::Message reply = msgAt(e.mira, rootTs + 1000000, "retried reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads.back()(true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    bool shown = false;
+    for (const auto &it : e.list->items())
+        shown = shown || (it.kind == Kind::Message && it.ts == rootTs + 1000000);
+    CHECK(shown);
+}
+
+TEST("loading: a cached thread refresh failure keeps its replies readable and retries") {
+    using State = MessageList::State;
+    HoldEnv                  e;
+    std::vector<std::string> errors;
+    e.ctx.backend.onError                  = [&](const std::string &m) { errors.push_back(m); };
+    const ConvRef  c      = e.conv("C8");
+    model::Message root   = msg(e.mira, 3000, "root");
+    root.replyCount       = 1;
+    const Ts rootTs       = root.ts;
+    e.store.addMessage(c, std::move(root));
+    model::Message reply = msg(e.mira, 3100, "cached reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    REQUIRE(e.store.replies(c, rootTs) != nullptr);
+
+    e.list->showThread(c, rootTs);
+    REQUIRE(e.backend.threads.size() == 1);
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    // A failed refresh does not wipe what was already readable.
+    e.backend.threads[0](false, "network_error");
+    pump(4);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") == nullptr);
+    // Retrying refreshes it and shows the newer reply.
+    e.list->retry();
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message fresh = msg(e.mira, 3200, "refreshed reply");
+    fresh.threadTs       = rootTs;
+    std::vector<model::Message> more;
+    more.push_back(std::move(fresh));
+    e.store.addPage(c, std::move(more));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
+    CHECK(findLeaf(e.list, "refreshed reply") != nullptr);
+}
+
+TEST("loading: a cancelled first thread load is retryable without an error banner") {
+    using State = MessageList::State;
+    HoldEnv                  e;
+    std::vector<std::string> errors;
+    e.ctx.backend.onError                  = [&](const std::string &m) { errors.push_back(m); };
+    const ConvRef  c    = e.conv("C9");
+    model::Message root = msg(e.mira, 3000, "root");
+    const Ts      rootTs = root.ts;
+    e.store.addMessage(c, std::move(root));
+    e.list->showThread(c, rootTs);
+    REQUIRE(e.backend.threads.size() == 1);
+    CHECK(e.list->state() == State::Loading);
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(e.list->state() == State::Error);
+    CHECK(findLeaf(e.list, "Couldn't load messages") != nullptr);
+    CHECK(errors.empty());
+    e.list->retry();
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message reply = msg(e.mira, 3100, "retried reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(e.list->state() == State::None);
+    CHECK(findLeaf(e.list, "retried reply") != nullptr);
+}
+
+TEST("loading: a cancelled cached-thread refresh keeps content and scroll position") {
+    using State = MessageList::State;
+    HoldEnv       e;
+    const ConvRef  c    = e.conv("C10");
+    const int64_t  t0   = sameDayStart(7200);
+    model::Message root = msg(e.mira, t0, "thread root");
+    root.replyCount     = 40;
+    const Ts rootTs     = root.ts;
+    e.store.addMessage(c, std::move(root));
+    std::vector<model::Message> replies;
+    for (int i = 0; i < 40; ++i) {
+        model::Message reply = msg(e.mira, t0 + 60 * (i + 1), "cached reply");
+        reply.threadTs       = rootTs;
+        replies.push_back(std::move(reply));
+    }
+    e.store.addPage(c, std::move(replies));
+    REQUIRE(e.store.replies(c, rootTs) != nullptr);
+    const Ts target = model::Ts(t0 + 60 * 30) * 1000000;
+    e.list->showThread(c, rootTs, target);
+    REQUIRE(e.backend.threads.size() == 1);
+    pump(8);
+    REQUIRE(e.list->flashing(target));
+    const int   first  = e.list->list().firstVisible();
+    const float offset = e.list->list().scrollOffset();
+    REQUIRE(first > 0);
+    std::vector<std::string> errors;
+    e.ctx.backend.onError = [&](const std::string &m) { errors.push_back(m); };
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(e.list->state() == State::None);
+    CHECK(e.list->flashing(target));
+    CHECK(e.list->list().firstVisible() == first);
+    CHECK(e.list->list().scrollOffset() == offset);
+    CHECK(errors.empty());
+    CHECK(findLeaf(e.list, "cached reply") != nullptr);
 }
 
 TEST("loading: reopening a channel keeps its new jump when the old request finishes") {
@@ -4600,6 +4992,36 @@ TEST("loading: a permalink finds an old thread parent and highlights the late re
     CHECK(e.list->flashing(target));
     CHECK(e.store.indexOf(c, root) == SIZE_MAX); // did not splice channel history
 }
+TEST("loading: the error Retry is keyboard focusable and activates with Enter and Space") {
+    using State = MessageList::State;
+    HoldEnv e;
+    e.list->showConversation(e.conv("C1"));
+    REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+    e.backend.history[0](false, "channel_not_found");
+    pump(200);
+    CHECK(e.list->state() == State::Error);
+    ui::View *retry = findNamed(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    CHECK(retry->visible());
+    CHECK(retry->focusable());
+    auto *hooks = app().platform().testHooks();
+    REQUIRE(tabTo(*e.win, retry));
+    hooks->injectKey(e.win->native(), plat::Key::Enter, true);
+    hooks->injectKey(e.win->native(), plat::Key::Enter, false);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.history.size() == 2; }));
+    e.backend.history[1](false, "network_error");
+    pump(200);
+    CHECK(e.list->state() == State::Error);
+    retry = findNamed(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    REQUIRE(tabTo(*e.win, retry));
+    hooks->injectKey(e.win->native(), plat::Key::Space, true);
+    hooks->injectKey(e.win->native(), plat::Key::Space, false);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.history.size() == 3; }));
+}
+
 TEST("loading: a channel permalink pages back contiguously until the exact message is found") {
     HoldEnv       e;
     const ConvRef c = e.conv("C3");
@@ -4686,16 +5108,21 @@ TEST("loading: a thread jump is discarded after a failed refresh") {
     const Ts root = model::parseTs("1792674458.384049");
     const Ts target = model::parseTs("1793818271.076489");
     e.store.addMessage(c, msgAt(e.mira, root, "root"));
-    e.list->showThread(c, root, target);
+    bool missing = false;
+    e.list->showThread(c, root);
+    e.list->jumpTo(target, [&] { missing = true; });
     REQUIRE(e.backend.threads.size() == 1);
     e.backend.threads[0](false, "network_error");
     pump(8);
+    CHECK_FALSE(missing); // a failed load is not a missing message
+    CHECK(e.list->state() == MessageList::State::Error);
 
     model::Message late = msgAt(e.mira, target, "late reply");
     late.threadTs = root;
     e.store.addMessage(c, std::move(late));
     pump(8);
     CHECK_FALSE(e.list->flashing(target));
+    CHECK_FALSE(missing);
 }
 
 TEST("loading: an older same-thread callback cannot finish a newer request") {
@@ -4907,6 +5334,25 @@ ui::View *findLeaf(ui::View *v, std::string_view needle) {
     return nullptr;
 }
 
+bool tabTo(ui::Window &w, ui::View *target) {
+    if (w.focusView() == target)
+        return true;
+    ui::View *first = nullptr;
+    for (int i = 0; i < 1000; ++i) {
+        w.focusNext(false);
+        ui::View *f = w.focusView();
+        if (!f)
+            return false;
+        if (f == target)
+            return true;
+        if (!first)
+            first = f;
+        else if (f == first)
+            return false;
+    }
+    return false;
+}
+
 // $MSGA_TEST_DUMP=<dir>: the window as a PPM (for looking at the rows).
 void dump(Env &e, const char *name) {
     if (const char *dir = std::getenv("MSGA_TEST_DUMP"))
@@ -4959,7 +5405,7 @@ TEST("selection: the message menu adds Copy only on highlighted text") {
     auto items = e.list->menuItems(a, selected);
     CHECK(menuLabels(items).starts_with("Copy|-|Reply in thread|"));
     CHECK(items.front().id == MessageList::kCopySelection);
-    CHECK_STR(items.front().hint, "Ctrl+C");
+    CHECK_STR(items.front().hint, ui::kMobile ? "" : "Ctrl+C");
     for (const ui::MenuItem &item : items)
         if (item.id == MessageList::kCopyText)
             CHECK_STR(item.hint, "");
@@ -5033,6 +5479,45 @@ TEST("selection: drag positions, across messages, Ctrl+C copies, Escape clears")
     CHECK(lab->selectionTo() == 0);
     ui::Event copy2 = key(plat::Key::C, plat::primaryMod());
     CHECK_FALSE(e.list->onEvent(copy2)); // nothing selected: not ours
+}
+
+TEST("selection: removing a selected message clears it and an empty copy keeps the clipboard") {
+    Env           e(false);
+    const int64_t t0 = sameDayStart(3600);
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, "first keep"));
+    ms.push_back(msg(1, t0 + 60, "second remove"));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    e.list->showConversation(c);
+    pump(8);
+    const Ts a = t0 * 1000000, b = (t0 + 60) * 1000000;
+    e.list->select({a, 0}, {b, 7});
+    REQUIRE(e.list->hasSelection());
+    app().platform().setClipboardText("marker");
+    e.store.removeMessage(c, b);
+    pump(4);
+    CHECK_FALSE(e.list->hasSelection());
+    ui::Event copy = key(plat::Key::C, plat::primaryMod());
+    CHECK_FALSE(e.list->onEvent(copy));
+    CHECK_STR(clipboard(), "marker");
+
+    // Two messages with no selectable text: Ctrl+C must not clear the clipboard.
+    Env                         empty(false);
+    const int64_t               t1 = sameDayStart(3600);
+    std::vector<model::Message> none;
+    none.push_back(msg(0, t1, ""));
+    none.push_back(msg(1, t1 + 60, ""));
+    const ConvRef ec = addConv(empty.store, std::move(none));
+    empty.list->showConversation(ec);
+    pump(8);
+    const Ts ea = t1 * 1000000, eb = (t1 + 60) * 1000000;
+    empty.list->select({ea, 0}, {eb, 0});
+    REQUIRE(empty.list->hasSelection());
+    CHECK_STR(empty.list->selectedText(), "");
+    app().platform().setClipboardText("marker");
+    ui::Event copyEmpty = key(plat::Key::C, plat::primaryMod());
+    CHECK(empty.list->onEvent(copyEmpty));
+    CHECK_STR(clipboard(), "marker");
 }
 
 TEST("selection: attachment cards join the message text selection") {
@@ -6411,6 +6896,68 @@ TEST("blocks: a remove preview on my own message goes to the backend") {
     win.reset();
 }
 
+TEST("blocks: a failed preview removal puts that preview back and keeps other dismissals") {
+    struct FailingBackend : DownloadingBackend {
+        using DownloadingBackend::DownloadingBackend;
+        struct Asked {
+            int  id;
+            Done done;
+        };
+        std::vector<Asked> asked;
+        Capabilities capabilities() const override {
+            Capabilities c  = DownloadingBackend::capabilities();
+            c.removePreview = true;
+            return c;
+        }
+        void deleteAttachment(ConvRef, Ts, int id, Done done) override {
+            asked.push_back({id, std::move(done)});
+        }
+    };
+    model::Store    store;
+    FailingBackend  backend{store, app().platform()};
+    ImageCache      images{app().platform()};
+    Context         ctx{app(), store, backend, images};
+    plat::WindowDesc d;
+    d.size                 = {800, 600};
+    auto              win  = std::make_unique<ui::Window>(d);
+    auto             *list = win->root().add<MessageList>(ctx);
+    model::Message    m    = msg(0, base::nowSecs() - 60, "https://example.com");
+    model::Attachment first;
+    first.linkPreview = true;
+    first.title       = "First preview";
+    first.link        = "https://example.com";
+    model::Attachment second;
+    second.linkPreview = true;
+    second.title       = "Second preview";
+    second.link        = "https://two.example.com";
+    m.extras().attachments.push_back(first);
+    m.extras().attachments.push_back(second);
+    const Ts ts = m.ts;
+    const ConvRef c = addConv(store, {});
+    std::vector<model::Message> page;
+    page.push_back(std::move(m));
+    store.addPage(c, std::move(page));
+    list->showConversation(c);
+    pump(6);
+    REQUIRE(findLeaf(list, "First preview") != nullptr);
+    REQUIRE(findLeaf(list, "Second preview") != nullptr);
+    list->dismissAttachment(ts, 0);
+    list->dismissAttachment(ts, 1);
+    pump(4);
+    REQUIRE(backend.asked.size() == 2);
+    CHECK(findLeaf(list, "First preview") == nullptr);
+    CHECK(findLeaf(list, "Second preview") == nullptr);
+    backend.asked[0].done(false, "no_permission");
+    pump(4);
+    const model::Message *stored = store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(list->attachmentHidden(*stored, 0));
+    CHECK(list->attachmentHidden(*stored, 1));
+    CHECK(findLeaf(list, "First preview") != nullptr);
+    CHECK(findLeaf(list, "Second preview") == nullptr);
+    win.reset();
+}
+
 TEST("threads: Hide thread drops the reply bar, the message stays; Show thread brings it back") {
     using M = MessageList;
     Env                         e(false);
@@ -6512,6 +7059,184 @@ TEST("threads: inline, the reply bar opens the replies under the message, and cl
     row = e.row(root);
     REQUIRE(row != nullptr);
     CHECK(findLeaf(row, "Reply to thread") == nullptr);
+}
+
+TEST("threads: inline load failure says so and Retry loads the replies") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C1");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](false, "network_error");
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") != nullptr);
+    ui::View *retry = findLeaf(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    const ui::RectF rr = retry->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {rr.x + rr.w / 2, rr.y + rr.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump(4);
+    REQUIRE(e.backend.threads.size() == 2);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    model::Message reply = msg(e.mira, 4100, "inline reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(findLeaf(e.list, "inline reply") != nullptr);
+    CHECK(findLeaf(e.list, "Couldn't load messages") == nullptr);
+}
+
+TEST("threads: a cancelled inline load is retryable instead of loading forever") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C11");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](false, "cancelled");
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    ui::View *retry = findLeaf(e.list, "Retry");
+    REQUIRE(retry != nullptr);
+    const ui::RectF rr = retry->windowRect();
+    auto           *h  = app().platform().testHooks();
+    h->injectPointerMove(e.win->native(), {rr.x + rr.w / 2, rr.y + rr.h / 2});
+    h->injectButton(e.win->native(), plat::Button::Left, true);
+    h->injectButton(e.win->native(), plat::Button::Left, false);
+    pump(4);
+    REQUIRE(e.backend.threads.size() == 2);
+    model::Message reply = msg(e.mira, 4100, "inline reply");
+    reply.threadTs       = rootTs;
+    std::vector<model::Message> replies;
+    replies.push_back(std::move(reply));
+    e.store.addPage(c, std::move(replies));
+    e.backend.threads[1](true, {});
+    pump(6);
+    CHECK(findLeaf(e.list, "inline reply") != nullptr);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+}
+
+TEST("threads: an empty inline thread stops loading once the request succeeds") {
+    HoldEnv       e;
+    const ConvRef c     = e.conv("C2");
+    model::Message root = msg(e.mira, 4000, "root");
+    root.replyCount     = 1;
+    const Ts rootTs     = root.ts;
+    std::vector<model::Message> page;
+    page.push_back(std::move(root));
+    e.store.addPage(c, std::move(page));
+    e.list->setThreadsInline(true);
+    e.list->showConversation(c);
+    pump(8);
+    e.list->scrollToMessage(rootTs, false, false);
+    pump(6);
+    e.list->replyBarClicked(rootTs);
+    pump(4);
+    REQUIRE(until([&] { return e.backend.threads.size() == 1; }));
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") != nullptr);
+    e.backend.threads[0](true, {});
+    pump(4);
+    CHECK(findLeaf(e.list, "Loading replies\xE2\x80\xA6") == nullptr);
+    CHECK(findLeaf(e.list, "Reply to thread") != nullptr);
+}
+
+TEST("threads: inline and panel for the same root do not show two copies") {
+    Env e(true);
+    e.ctx.threadsInline = true;
+    e.list->setThreadsInline(true);
+    int            closes = 0;
+    e.ctx.closeThread = [&] {
+        ++closes;
+        e.list->setOpenThreadRoot(0);
+    };
+    const ConvRef c = e.conv("C0DESIGN");
+    e.list->showConversation(c);
+    pump(8);
+    Ts root = 0;
+    for (const model::Message &m : e.store.conversation(c).messages)
+        if (m.replyCount > 1)
+            root = m.ts;
+    REQUIRE(root != 0);
+    e.list->scrollToMessage(root, false, false);
+    pump(6);
+    e.list->replyBarClicked(root);
+    CHECK(e.list->inlineOpen(root) && e.list->threadOpen(root));
+    pump(8);
+    ui::View *row = e.row(root);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Reply to thread") != nullptr);
+
+    // The panel opens the same root: its inline copy goes, the bar says Close thread.
+    e.list->setOpenThreadRoot(root);
+    pump(6);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK(e.list->threadOpen(root));
+    row = e.row(root);
+    REQUIRE(row != nullptr);
+    CHECK(findLeaf(row, "Reply to thread") == nullptr);
+    CHECK(findLeaf(row, "Close thread") != nullptr);
+
+    // The bar with the panel open closes the panel once and expands no inline copy.
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK(closes == 1);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK_FALSE(e.list->threadOpen(root));
+
+    // Inline open, panel on another root: the bar collapses only the inline copy.
+    e.list->replyBarClicked(root);
+    pump(8);
+    CHECK(e.list->inlineOpen(root));
+    const Ts otherRoot = root + 12345;
+    e.list->setOpenThreadRoot(otherRoot);
+    pump(4);
+    CHECK(e.list->inlineOpen(root));
+    CHECK(e.list->threadOpen(root));
+    CHECK(e.list->threadOpen(otherRoot));
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK(closes == 1); // the unrelated panel stays and was not asked to close
+    CHECK(e.list->threadOpen(otherRoot));
+
+    // Switching modes drops inline expansions and keeps the panel.
+    e.list->replyBarClicked(root);
+    pump(4);
+    CHECK(e.list->inlineOpen(root));
+    e.list->setThreadsInline(false);
+    pump(4);
+    CHECK_FALSE(e.list->inlineOpen(root));
+    CHECK_FALSE(e.list->threadOpen(root));
+    CHECK(e.list->threadOpen(otherRoot));
 }
 
 TEST("threads: in a narrow column the reply bar keeps its count on one line") {
@@ -7186,6 +7911,82 @@ TEST(
     CHECK(menuLabels(oldTs).find("Save for later") != std::string::npos);
 }
 
+TEST("thread: deleting a clicked fixed message cancels its delayed open") {
+    Env                         e(false);
+    const int64_t               t0 = sameDayStart(3600);
+    std::vector<model::Message> ms;
+    ms.push_back(msg(0, t0, "delete me"));
+    const ConvRef c  = addConv(e.store, std::move(ms));
+    const Ts      ts = model::Ts(t0) * 1000000;
+    std::vector<model::Message> copies;
+    copies.push_back(e.store.findMessage(c, ts)->clone());
+    int opens = 0;
+    e.list->onOpenThread = [&](Ts) { ++opens; };
+    e.list->showFixed(c, std::move(copies));
+    pump(4);
+    ui::View *row = e.list->list().viewFor(0);
+    REQUIRE(row != nullptr);
+    const ui::RectF  r  = row->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, e.list->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    e.list->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, e.list->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    e.list->onEvent(up);
+    // The message is deleted before the double-click window elapses.
+    REQUIRE(e.store.removeMessage(c, ts));
+    pump(4);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
+    );
+    pump(10);
+    CHECK(opens == 0);
+}
+
+TEST("thread: scrolling a clicked fixed message out of view cancels its delayed open") {
+    Env                         e(false);
+    const int64_t               t0 = sameDayStart(7200);
+    std::vector<model::Message> ms;
+    for (int i = 0; i < 60; ++i)
+        ms.push_back(msg(0, t0 + i * 60, "fixed row"));
+    const ConvRef c = addConv(e.store, std::move(ms));
+    std::vector<model::Message> copies;
+    for (const model::Message &m : e.store.conversation(c).messages)
+        copies.push_back(m.clone());
+    e.win->root().clearChildren();
+    auto *sv = e.win->root().add<ui::ScrollView>();
+    sv->style().flex(1);
+    auto *list          = sv->content()->add<MessageList>(e.ctx);
+    int   opens         = 0;
+    list->onOpenThread  = [&](Ts) { ++opens; };
+    list->showFixed(c, std::move(copies));
+    pump(8);
+    REQUIRE(sv->canScroll());
+    REQUIRE(list->list().viewFor(0) != nullptr);
+    const ui::RectF  r  = list->list().viewFor(0)->windowRect();
+    const ui::PointF at = {r.x + r.w - 10, r.y + r.h / 2};
+    ui::Event down{ui::EventType::PointerDown, list->mapFromWindow(at), at};
+    down.button = plat::Button::Left;
+    down.clicks = 1;
+    list->onEvent(down);
+    ui::Event up{ui::EventType::PointerUp, list->mapFromWindow(at), at};
+    up.button = plat::Button::Left;
+    list->onEvent(up);
+    // The card's row scrolls out of the viewport before the timer fires.
+    sv->scrollTo(10000, false);
+    pump(4);
+    ui::View *row = list->list().viewFor(0);
+    REQUIRE(row != nullptr);
+    CHECK(ui::empty(row->windowRect()));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
+    );
+    pump(10);
+    CHECK(opens == 0);
+}
+
 namespace {
 // Older history a page at a time, one request each (newest page first).
 struct PagedBackend : DownloadingBackend {
@@ -7249,4 +8050,177 @@ TEST("loading: a jump looks back as many history pages as it is given, then give
     CHECK_FALSE(missing);
     CHECK(backend.asked == 3);
     win.reset();
+}
+
+TEST("messages: saved scroll anchors are scoped to the workspace's conversation ids") {
+    Env e(false);
+    const int64_t start = sameDayStart(7200);
+    e.store.workspaceId = "T1";
+    std::vector<model::Message> first;
+    for (int i = 0; i < 60; ++i)
+        first.push_back(msg(0, start + i * 60, "first workspace message"));
+    const ConvRef c = addConv(e.store, std::move(first));
+    e.list->showConversation(c);
+    pump(8);
+    REQUIRE(e.list->list().canScroll());
+    const Ts anchorTs = model::Ts(start + 20 * 60) * 1000000;
+    int anchorIndex = -1;
+    for (size_t i = 0; i < e.list->items().size(); ++i)
+        if (e.list->items()[i].ts == anchorTs && e.list->items()[i].kind == Kind::Message)
+            anchorIndex = int(i);
+    REQUIRE(anchorIndex >= 0);
+    e.list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!e.list->list().pinned());
+
+    // The workspace goes away; a new workspace happens to reuse the same
+    // conversation id and message timestamps (the fixture ids).
+    e.list->clear();
+    e.store.clear();
+    e.store.workspaceId = "T2";
+    std::vector<model::Message> second;
+    for (int i = 0; i < 80; ++i)
+        second.push_back(msg(0, start + i * 60, "second workspace message"));
+    const ConvRef c2 = addConv(e.store, std::move(second));
+    e.store.updateConversation(c2, [](model::Conversation &x) { x.lastRead = x.latest; });
+    e.list->showConversation(c2);
+    pump(10);
+    // No anchor from T1 may pull this conversation away from the bottom.
+    CHECK(e.list->list().pinned());
+    CHECK(e.list->list().lastVisible() == int(e.list->items().size()) - 1);
+}
+
+
+TEST("messages: clearing a fixed snapshot does not overwrite the conversation's reading anchor") {
+    Env e(false);
+    const int64_t start = sameDayStart(7200);
+    std::vector<model::Message> first;
+    for (int i = 0; i < 60; ++i)
+        first.push_back(msg(0, start + i * 60, "first workspace message"));
+    const ConvRef c = addConv(e.store, std::move(first));
+    model::Conversation other;
+    other.id            = "C2";
+    other.name          = "other";
+    other.hasMoreBefore = false;
+    const ConvRef c2    = e.store.addConversation(std::move(other));
+    e.list->showConversation(c);
+    pump(8);
+    REQUIRE(e.list->list().canScroll());
+    const Ts anchorTs = model::Ts(start + 20 * 60) * 1000000;
+    int      anchorIndex = -1;
+    for (size_t i = 0; i < e.list->items().size(); ++i)
+        if (e.list->items()[i].ts == anchorTs && e.list->items()[i].kind == Kind::Message)
+            anchorIndex = int(i);
+    REQUIRE(anchorIndex >= 0);
+    e.list->list().scrollToItem(anchorIndex, ui::VirtualList::ItemAlign::Start, false);
+    pump(6);
+    REQUIRE(!e.list->list().pinned());
+    e.list->showConversation(c2);
+    pump(4);
+    const model::Message *otherMsg = e.store.findMessage(c, model::Ts(start + 55 * 60) * 1000000);
+    REQUIRE(otherMsg != nullptr);
+    // What OverviewPage::closeMenu() does to its hidden fixed MessageList.
+    std::vector<model::Message> copies;
+    copies.push_back(otherMsg->clone());
+    e.list->showFixed(c, std::move(copies));
+    pump(2);
+    e.list->clear();
+    e.list->showConversation(c);
+    pump(10);
+    CHECK_FALSE(e.list->list().pinned());
+    const int after = e.list->list().firstVisible();
+    REQUIRE(after >= 0 && size_t(after) < e.list->items().size());
+    CHECK(e.list->items()[size_t(after)].ts == anchorTs);
+    CHECK(after == anchorIndex);
+
+    // A fixed list switched straight to a conversation must not save the
+    // hidden snapshot position as that conversation's anchor either.
+    copies.clear();
+    copies.push_back(otherMsg->clone());
+    e.list->showFixed(c, std::move(copies));
+    pump(2);
+    e.list->showConversation(c);
+    pump(10);
+    CHECK_FALSE(e.list->list().pinned());
+    const int after2 = e.list->list().firstVisible();
+    REQUIRE(after2 >= 0 && size_t(after2) < e.list->items().size());
+    CHECK(e.list->items()[size_t(after2)].ts == anchorTs);
+    CHECK(after2 == anchorIndex);
+}
+
+TEST("messages: dismissed previews, folded images and expanded cards clear on switch, clear and remove") {
+    Env e(false);
+    const int64_t t0 = sameDayStart(3600);
+    const Ts ts = model::Ts(t0) * 1000000;
+    model::Message m = msg(0, t0, "https://example.com");
+    model::Attachment preview;
+    preview.linkPreview = true;
+    preview.title       = "Preview";
+    preview.link        = "https://example.com";
+    m.extras().attachments.push_back(preview);
+    std::vector<model::Message> messages;
+    messages.push_back(std::move(m));
+    const ConvRef c = addConv(e.store, std::move(messages));
+    model::Conversation other;
+    other.id            = "C2";
+    other.name          = "other";
+    other.hasMoreBefore = false;
+    const ConvRef c2    = e.store.addConversation(std::move(other));
+    e.list->showConversation(c);
+    pump(8);
+    const auto arm = [&] {
+        e.list->dismissAttachment(ts, 0);
+        e.list->toggleImage(ts, 0, 0);
+        e.list->toggleUnfurl(ts, 0);
+        CHECK(e.list->imageCollapsed(ts, 0, 0));
+        CHECK(e.list->unfurlExpanded(ts, 0));
+        const model::Message *stored = e.store.findMessage(c, ts);
+        REQUIRE(stored != nullptr);
+        CHECK(e.list->attachmentHidden(*stored, 0));
+    };
+    arm();
+
+    // Switching conversations drops the old conversation's local UI state.
+    e.list->showConversation(c2);
+    pump(4);
+    e.list->showConversation(c);
+    pump(8);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    const model::Message *stored = e.store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(e.list->attachmentHidden(*stored, 0));
+
+    // clear() drops it too.
+    arm();
+    e.list->clear();
+    e.list->showConversation(c);
+    pump(8);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    stored = e.store.findMessage(c, ts);
+    REQUIRE(stored != nullptr);
+    CHECK_FALSE(e.list->attachmentHidden(*stored, 0));
+
+    // Removing the message drops its keys.
+    arm();
+    const model::Message copy = e.store.findMessage(c, ts)->clone();
+    REQUIRE(e.store.removeMessage(c, ts));
+    pump(4);
+    CHECK_FALSE(e.list->imageCollapsed(ts, 0, 0));
+    CHECK_FALSE(e.list->unfurlExpanded(ts, 0));
+    CHECK_FALSE(e.list->attachmentHidden(copy, 0));
+
+    // The key sets stay bounded: adding past the cap drops the oldest,
+    // keeping the recent entries rather than clearing everything.
+    for (int i = 1; i <= 5000; ++i)
+        e.list->toggleImage(model::Ts(i), 0, 0);
+    CHECK_FALSE(e.list->imageCollapsed(model::Ts(1), 0, 0));
+    CHECK(e.list->imageCollapsed(model::Ts(4000), 0, 0));
+    CHECK(e.list->imageCollapsed(model::Ts(5000), 0, 0));
+    for (int i = 1; i <= 5000; ++i)
+        e.list->toggleUnfurl(model::Ts(i), 0);
+    CHECK_FALSE(e.list->unfurlExpanded(model::Ts(1), 0));
+    CHECK(e.list->unfurlExpanded(model::Ts(4000), 0));
+    CHECK(e.list->unfurlExpanded(model::Ts(5000), 0));
 }

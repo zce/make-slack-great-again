@@ -8,19 +8,51 @@
 #include "support/fake_slack_server.h"
 #include "base/file.h"
 #include "base/json.h"
+#include "base/time.h"
 #include "support/test.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+
+namespace {
+
+// The write-queue tests below need only a platform and a temp directory, not
+// the fake Slack server: keep them buildable on every platform.
+plat::App &plainApp() {
+#ifndef _WIN32
+    return fakeslack::app();
+#else
+    static std::unique_ptr<plat::App> a = plat::App::create();
+    return *a;
+#endif
+}
+
+std::string plainCacheDir() {
+    return cache::WorkspaceCache::dirFor(plainApp(), "slack:T1");
+}
+
+void plainWipe() {
+    cache::WorkspaceCache::remove(plainApp(), "slack:T1");
+}
+
+} // namespace
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
 using fakeslack::app;
 using fakeslack::count;
 using fakeslack::ctl;
+using fakeslack::pumpFor;
 using fakeslack::pumpUntil;
 using fakeslack::script;
 using fakeslack::set;
@@ -65,7 +97,10 @@ struct Env {
     model::Store                         store;
     net::Client                          client{app()};
     std::unique_ptr<slack::SlackBackend> be;
+    std::vector<std::pair<ConvRef, Ts>>  due;
     bool                                 warm = false;
+    bool                                 reminderPaused = false;
+    int                                  reminderAttempts = 0;
 
     explicit Env(bool reset = true) {
         base::test::setEnv("MSGA_SLACK_TEST_SPEEDUP", "100");
@@ -77,8 +112,15 @@ struct Env {
         cr.token  = "xoxc-test";
         cr.cookie = "xoxd-test";
         cr.teamId = "T1";
-        be        = std::make_unique<slack::SlackBackend>(store, app(), client, cr);
-        warm      = be->openCache(cacheDir());
+        be                = std::make_unique<slack::SlackBackend>(store, app(), client, cr);
+        be->onReminderDue = [this](ConvRef c, Ts ts) {
+            ++reminderAttempts;
+            if (reminderPaused)
+                return false;
+            due.emplace_back(c, ts);
+            return true;
+        };
+        warm              = be->openCache(cacheDir());
     }
     ~Env() {
         be.reset(); // the last write happens here
@@ -1047,4 +1089,683 @@ TEST("slack read: connect is done once the conversations are in, users may follo
     wipe();
 }
 
+TEST("slack cache: an empty cached conversation with more=false restores that state") {
+    wipe();
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(app(), s, cacheDir());
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        s.addConversation(std::move(c));
+        wc.flush();
+        model::waitBackground();
+        wc.close(false);
+    }
+    const std::string msgPath = file::join(cacheDir(), "messages/C1.json");
+    REQUIRE(file::writeAtomic(msgPath, R"({"v":1,"more":false,"m":[],"r":[]})"));
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(app(), s, cacheDir());
+        REQUIRE(wc.load(nullptr));
+        const ConvRef c = s.findConversation("C1");
+        REQUIRE(c != kNoConv);
+        CHECK(s.conversation(c).hasMoreBefore);
+        wc.loadMessages(c);
+        CHECK_FALSE(s.conversation(c).hasMoreBefore);
+        wc.close(false);
+    }
+    wipe();
+}
+
+TEST("slack cache: an opened empty conversation persists and stays empty") {
+    if (!haveServer())
+        return;
+    wipe();
+    {
+        Env e;
+        set(R"({"conversations.history": {"ok": true, "has_more": false, "messages": []}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        e.be->setActiveConversation(c, 0);
+        bool done = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { done = true; });
+        REQUIRE(pumpUntil([&] { return done; }));
+        CHECK(!e.c("C1").hasMoreBefore);
+    }
+    const std::string msgPath = file::join(cacheDir(), "messages/C1.json");
+    REQUIRE(file::exists(msgPath));
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        again.be->setActiveConversation(c, 0);
+        CHECK(!again.c("C1").hasMoreBefore);
+    }
+    wipe();
+}
+
+TEST("slack cache: optimistic saved items and reminders persist before saved.list refreshes") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts      bookmark = model::parseTs("1700000001.000000");
+    const Ts      reminder = model::parseTs("1700000002.000000");
+    const int64_t due      = base::nowSecs() + 3600;
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": []}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        e.be->setSaved(c, bookmark, true);
+        e.be->setReminder(c, reminder, due);
+        REQUIRE(e.store.findSaved(c, bookmark));
+        REQUIRE(e.store.findSaved(c, reminder));
+        CHECK(e.store.findSaved(c, reminder)->due == due);
+        REQUIRE(pumpUntil([&] { return count("saved.add") >= 2; }));
+        fakeslack::pumpFor(100);
+        CHECK(e.store.savedList().size() == 2);
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *bm = again.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        CHECK(bm->savedAt > 0);
+        CHECK(!bm->fired);
+        const model::Store::SavedItem *rm = again.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->due == due);
+        CHECK(again.store.reminderAt(c, reminder) == due);
+        CHECK(!rm->fired);
+    }
+    wipe();
+}
+
+TEST("slack cache: optimistic saved items survive the first saved.list after a warm start") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts      confirmed = model::parseTs("1800000000.000100");
+    const Ts      bookmark  = model::parseTs("1700000001.000000");
+    const Ts      reminder  = model::parseTs("1700000002.000000");
+    const int64_t duePast   = base::nowSecs() - 1;
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 0, "date_created": 1}]}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, confirmed) != nullptr; }, 5000));
+        bool loaded = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { loaded = true; });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        e.be->setSaved(c, bookmark, true);
+        e.be->setReminder(c, reminder, duePast);
+        REQUIRE(e.store.findSaved(c, bookmark));
+        REQUIRE(e.store.findSaved(c, reminder));
+        REQUIRE(pumpUntil([&] { return count("saved.add") >= 2; }));
+        REQUIRE(pumpUntil([&] {
+            const auto *it = e.store.findSaved(c, reminder);
+            return it && it->fired;
+        }, 3000));
+        CHECK(!e.due.empty());
+        fakeslack::pumpFor(100);
+        CHECK(e.store.savedList().size() == 3);
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        const auto *bm = again.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        const auto *rm = again.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+        CHECK(again.store.findSaved(c, confirmed) != nullptr);
+        // First saved.list after the warm start lacks both optimistic items
+        // and updates the server-confirmed item authoritatively.
+        const int before = count("saved.list");
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 1900000000, "date_created": 2}]}})");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil(
+            [&] {
+                const auto *it = again.store.findSaved(c, confirmed);
+                return count("saved.list") > before && it && it->due == 1900000000;
+            },
+            5000
+        ));
+        fakeslack::pumpFor(150);
+        bm = again.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        rm = again.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+        CHECK(again.store.reminderAt(c, reminder) == duePast);
+        CHECK(again.due.empty());
+    }
+    {
+        Env third(false);
+        REQUIRE(third.warm);
+        const ConvRef c = third.conv("C1");
+        REQUIRE(c != kNoConv);
+        const auto *bm = third.store.findSaved(c, bookmark);
+        REQUIRE(bm);
+        CHECK(bm->due == 0);
+        const auto *rm = third.store.findSaved(c, reminder);
+        REQUIRE(rm);
+        CHECK(rm->fired);
+    }
+    wipe();
+}
+
+TEST("slack cache: unsaving a server-listed item does not resurrect it") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts ts = model::parseTs("1800000000.000100");
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 0, "date_created": 1}]}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) != nullptr; }, 5000));
+        e.be->setSaved(c, ts, false);
+        CHECK(e.store.findSaved(c, ts) == nullptr);
+        REQUIRE(pumpUntil([&] { return count("saved.delete") >= 1; }));
+        fakeslack::pumpFor(100);
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
+        // Even if the server still lists it on the first refresh after the
+        // warm start, a locally unsaved item must not come back.
+        const int before = count("saved.list");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil([&] { return count("saved.list") > before; }, 5000));
+        fakeslack::pumpFor(150);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
+    }
+    wipe();
+}
+
+TEST("slack cache: a rejected save rolls back and persists no ghost") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts ts = model::parseTs("1700000002.000000");
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": []}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        bool loaded = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { loaded = true; });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        script("saved.add", R"([{"ok":false,"error":"not_allowed"}])");
+        e.be->setReminder(c, ts, 1900000000);
+        REQUIRE(e.store.findSaved(c, ts) != nullptr);
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) == nullptr; }));
+        CHECK(e.store.reminderAt(c, ts) == 0);
+        REQUIRE(e.store.findMessage(c, ts));
+        CHECK_FALSE(e.store.findMessage(c, ts)->saved);
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
+    }
+    wipe();
+}
+
+TEST("slack cache: a paused reminder stays unfired across a restart and fires once after resume") {
+    if (!haveServer())
+        return;
+    wipe();
+    const int64_t now = base::nowSecs();
+    const std::string answers = str::concat(
+        {R"({"saved.list": {"ok": true, "saved_items": [
+            {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100", "date_due": )",
+         str::number(now - 1),
+         R"(, "date_created": 1}]},
+          "conversations.replies?ts=1800000000.000100": {"ok": true, "messages": [
+            {"type": "message", "ts": "1800000000.000100", "user": "UMIRA",
+             "text": "paused report"}]}})"}
+    );
+    const Ts ts = model::parseTs("1800000000.000100");
+    {
+        Env e;
+        set(answers);
+        e.reminderPaused = true;
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.reminderAttempts > 0; }, 3000));
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) != nullptr; }, 3000));
+        pumpFor(100);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(!it->fired);
+        CHECK(it->due == now - 1);
+        CHECK(e.due.empty());
+    }
+    {
+        Env e;
+        e.reminderPaused = true;
+        REQUIRE(e.warm);
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(!it->fired);
+        set(answers);
+        e.reminderPaused = false;
+        REQUIRE(e.connect());
+        REQUIRE(pumpUntil([&] { return e.due.size() == 1; }, 3000));
+        CHECK(e.due[0].first == c);
+        CHECK(e.due[0].second == ts);
+        it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
+        pumpFor(150);
+        CHECK(e.due.size() == 1);
+    }
+    {
+        Env e(false);
+        REQUIRE(e.warm);
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
+    }
+    wipe();
+}
+
+TEST("slack cache: a quietly fired overdue reminder stays fired after a restart") {
+    if (!haveServer())
+        return;
+    wipe();
+    const std::string dir = cacheDir();
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        s.addConversation(std::move(c));
+        wc.flush();
+        model::waitBackground();
+        wc.close(false);
+    }
+    const Ts      ts  = model::parseTs("1800000000.000200");
+    const int64_t due = base::nowSecs() - 8 * 86400;
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "meta.json"),
+        R"({"v":1,"me":"","last":"","groups":[],"muted":[],"rem":[],"hidden":[],"drafts":[],
+            "x":{"saved":[["C1",)" +
+            std::to_string(ts) + "," + std::to_string(due) + R"(,1,false]]}})"
+    ));
+    {
+        Env e(false);
+        REQUIRE(e.warm);
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil(
+            [&] {
+                const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+                return it && it->fired;
+            },
+            3000
+        ));
+    }
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        const model::Store::SavedItem *it = again.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
+    }
+    wipe();
+}
+
+TEST("slack cache: a reminder set here arms without waiting for saved.list") {
+    if (!haveServer())
+        return;
+    wipe();
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": []}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        bool loaded = false;
+        e.be->loadHistory(c, 0, [&](bool, const std::string &) { loaded = true; });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        const Ts ts = model::parseTs("1700000003.000000");
+        REQUIRE(e.store.findMessage(c, ts));
+        e.be->setReminder(c, ts, base::nowSecs() - 1);
+        REQUIRE(pumpUntil([&] { return !e.due.empty(); }, 3000));
+        CHECK(e.due[0].first == c);
+        CHECK(e.due[0].second == ts);
+        const model::Store::SavedItem *it = e.store.findSaved(c, ts);
+        REQUIRE(it);
+        CHECK(it->fired);
+    }
+    wipe();
+}
+
 #endif
+
+TEST("slack cache: failed file writes are retried on flush and close(true)") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    const std::string msgPath  = file::join(dir, "messages/C1.json");
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr));
+        model::User me;
+        me.id   = "UME";
+        me.name = "me";
+        s.me    = s.addUser(me);
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "first draft", {});
+        wc.loadMessages(ref); // opens/tracks C1
+        model::Message m;
+        m.ts   = model::parseTs("1700000001.000000");
+        m.user = s.me;
+        m.text = "hello";
+        std::vector<model::Message> page;
+        page.push_back(std::move(m));
+        s.addPage(ref, std::move(page));
+        REQUIRE(file::makeDirs(metaPath));
+        REQUIRE(file::makeDirs(msgPath));
+        wc.flush();
+        model::waitBackground();
+        CHECK(file::isDir(metaPath));
+        CHECK(file::isDir(msgPath));
+        REQUIRE(file::remove(metaPath));
+        wc.flush(); // no new dirty bits: the failed meta is retried
+        model::waitBackground();
+        std::string text;
+        REQUIRE(file::readAll(metaPath, &text));
+        CHECK(text.find("first draft") != std::string::npos);
+        CHECK(file::isDir(msgPath)); // still blocked: kept for the next try
+        REQUIRE(file::remove(msgPath));
+        wc.close(true);
+    }
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("first draft") != std::string::npos);
+    REQUIRE(file::readAll(msgPath, &text));
+    CHECK(text.find("hello") != std::string::npos);
+    plainWipe();
+
+    // Newer bytes for a path whose earlier write failed replace the failed ones.
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, plainCacheDir());
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "stale-draft", {});
+        REQUIRE(file::makeDirs(metaPath));
+        wc.flush();
+        model::waitBackground();
+        REQUIRE(file::isDir(metaPath));
+        s.setDraft(ref, 0, "fresh-draft", {});
+        REQUIRE(file::remove(metaPath));
+        wc.flush();
+        model::waitBackground();
+        std::string meta;
+        REQUIRE(file::readAll(metaPath, &meta));
+        CHECK(meta.find("fresh-draft") != std::string::npos);
+        CHECK(meta.find("stale-draft") == std::string::npos);
+        wc.close(false);
+    }
+    plainWipe();
+}
+
+TEST("slack cache: close(true) retries a failed final write once") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    {
+        model::Store          s;
+        model::Conversation   c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        s.addConversation(std::move(c));
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr)); // observe, then only meta is dirty
+        wc.extrasChanged();
+        struct ResetFailures {
+            ~ResetFailures() { cache::WorkspaceCache::setFailWritesForTest(0); }
+        } reset;
+        cache::WorkspaceCache::setFailWritesForTest(1);
+        wc.close(true);
+    }
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("\"v\"") != std::string::npos);
+    plainWipe();
+}
+
+TEST("slack cache: a stale failed write cannot overwrite newer bytes") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    struct Gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     calls     = 0;
+        bool                    release1  = false;
+        bool                    release2  = false;
+        bool waitFor(int n, int ms = 5000) {
+            std::unique_lock lock(mutex);
+            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return calls >= n; });
+        }
+        void enter(std::string_view name) {
+            if (name != "meta.json")
+                return;
+            std::unique_lock lock(mutex);
+            const int        n = ++calls;
+            cv.notify_all();
+            if (n == 1)
+                cv.wait(lock, [&] { return release1; });
+            else if (n == 2)
+                cv.wait(lock, [&] { return release2; });
+        }
+        void releaseFirst() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseSecond() {
+            {
+                std::lock_guard lock(mutex);
+                release2 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseAll() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = release2 = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    model::Store          s;
+    cache::WorkspaceCache wc(plainApp(), s, dir);
+    struct Cleanup {
+        std::shared_ptr<Gate> gate;
+        ~Cleanup() {
+            if (gate)
+                gate->releaseAll();
+            cache::WorkspaceCache::setWriteHookForTest(nullptr);
+            cache::WorkspaceCache::setFailWritesForTest(0);
+            model::waitBackground();
+        }
+    } cleanup{gate};
+    REQUIRE(!wc.load(nullptr));
+    cache::WorkspaceCache::setWriteHookForTest(
+        [gate](std::string_view name) { gate->enter(name); }
+    );
+    model::Conversation c;
+    c.id     = "C1";
+    c.name   = "general";
+    c.member = true;
+    const model::ConvRef ref = s.addConversation(std::move(c));
+    s.setDraft(ref, 0, "stale-draft", {});
+    wc.flush(); // queues roster and meta; meta v1 blocks in the write hook
+    REQUIRE(gate->waitFor(1));
+    // v1 is in flight; queue v2 for the same file while it is out of the queue.
+    s.setDraft(ref, 0, "fresh-draft", {});
+    wc.flush();
+    // Let v1 fail; the worker then pops v2 and blocks in the write hook.
+    cache::WorkspaceCache::setFailWritesForTest(1);
+    gate->releaseFirst();
+    REQUIRE(gate->waitFor(2));
+    // Flushing while v2 is in flight must not put the stale v1 failure back.
+    wc.flush();
+    gate->releaseSecond();
+    // close(true) waits out the worker and drains anything still queued.
+    wc.close(true);
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("fresh-draft") != std::string::npos);
+    CHECK(text.find("stale-draft") == std::string::npos);
+    plainWipe();
+}
+
+TEST("slack cache: close(false) drops queued writes and stops the writer") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    REQUIRE(file::makeDirs(dir));
+    struct Gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     writes     = 0;
+        bool                    released   = false;
+        bool                    atCloseWait = false;
+        bool waitForWrite(int n, int ms = 5000) {
+            std::unique_lock lock(mutex);
+            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return writes >= n; });
+        }
+        void enter(std::string_view name) {
+            (void)name;
+            std::unique_lock lock(mutex);
+            ++writes;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(10), [&] { return released; });
+        }
+        void atClose() {
+            {
+                std::lock_guard lock(mutex);
+                atCloseWait = true;
+                released    = true;
+            }
+            cv.notify_all();
+        }
+        void releaseAll() {
+            {
+                std::lock_guard lock(mutex);
+                released = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    struct Cleanup {
+        std::shared_ptr<Gate> gate;
+        ~Cleanup() {
+            if (gate)
+                gate->releaseAll();
+            cache::WorkspaceCache::setWriteHookForTest(nullptr);
+            cache::WorkspaceCache::setCloseHookForTest(nullptr);
+            cache::WorkspaceCache::setFailWritesForTest(0);
+            model::waitBackground();
+        }
+    } cleanup{gate};
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "must not be written", {});
+        cache::WorkspaceCache::setWriteHookForTest(
+            [gate](std::string_view name) { gate->enter(name); }
+        );
+        cache::WorkspaceCache::setCloseHookForTest([gate] { gate->atClose(); });
+        wc.flush(); // queues roster and meta; roster blocks in the write hook
+        REQUIRE(gate->waitForWrite(1));
+        wc.close(false); // marks closed, drops meta, releases and waits for roster
+        {
+            std::lock_guard lock(gate->mutex);
+            CHECK(gate->atCloseWait);
+            CHECK(gate->writes == 1); // only the in-flight roster write reached the hook
+        }
+        // close(false) returned only after the in-flight writer retired.
+        CHECK(file::exists(file::join(dir, "roster.json")));
+        CHECK_FALSE(file::exists(metaPath));
+        model::waitBackground();
+    }
+    model::waitBackground();
+    {
+        std::lock_guard lock(gate->mutex);
+        CHECK(gate->writes == 1); // no hook (or write) happened after close returned
+    }
+    CHECK_FALSE(file::exists(metaPath));
+    plainWipe();
+}

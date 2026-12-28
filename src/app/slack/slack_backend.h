@@ -285,6 +285,9 @@ public:
     void reloadConversationsForTest() { reloadConversations(); }
     // A users.info lookup as a sweep (background) or the screen asks for it.
     void resolveUserForTest(model::UserRef u, bool background);
+    // The read half's self DND poll, directly for tests.
+    void pollDndForTest();
+    bool dndInFlightForTest() const;
 
     // ── Shared request and model helpers ────────────────────────────────────
     // A Web API call with this workspace's auth; tracked so the destructor
@@ -393,6 +396,9 @@ private:
     void                 setHuddle(
         model::ConvRef c, bool active, std::string link, std::vector<model::UserRef> participants
     );
+    // A local /dnd or realtime DND update moved state: an older dnd.teamInfo
+    // answer must not overwrite it (slack_backend.cpp).
+    void        noteDndChanged();
     // A local "Mark unread" holds the conversation cursor until the write is
     // confirmed and a counts answer taken afterwards can replace it.
     void        noteUnreadMark(model::ConvRef c, model::Ts target);
@@ -460,6 +466,11 @@ private:
     );
     // A reminder was set or moved here: the alarm re-arms (slack_backend.cpp).
     void rearmReminders();
+    // A local saved/reminder change: meta.json's extras and the alarm follow.
+    void savedChanged();
+    // A local optimistic saved/reminder state change (or rollback), for the
+    // saved.list diff's local-cancellation tracking.
+    void savedChangedLocal(model::ConvRef conv, model::Ts ts, bool saved);
     // cancelScheduled's calls (slack_actions.cpp): a session's draft (retry:
     // once more on draft_has_conflict), a token's scheduled message, and
     // what either answer does to the Store's list.

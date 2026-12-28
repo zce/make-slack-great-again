@@ -25,7 +25,10 @@ bool ownIdentity(const model::Store &st, const model::Message &m) {
 bool isSystem(const model::Message &m) {
     const std::string &s = m.subtype();
     return str::endsWith(s, "_join") || str::endsWith(s, "_leave") || s == "channel_topic" ||
-           s == "channel_purpose" || s == "channel_name" || s == "pinned_item";
+           s == "channel_purpose" || s == "channel_name" || s == "group_topic" ||
+           s == "group_purpose" || s == "group_name" || s == "channel_archive" ||
+           s == "channel_unarchive" || s == "group_archive" || s == "group_unarchive" ||
+           s == "bot_add" || s == "bot_remove" || s == "pinned_item";
 }
 
 bool isConversational(const model::Message &m) {

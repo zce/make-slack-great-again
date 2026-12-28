@@ -62,6 +62,15 @@ bool writeNotified(const std::string &path, const std::string &text, uint64_t n)
     return file::writeAtomic(path, text, 0600);
 }
 
+// Thread read floors are policy memory only: once the map passes this many
+// entries (many threads read in one run), the oldest are dropped.
+constexpr size_t kMaxThreadReadFloors = 4096;
+constexpr size_t kMaxAlertedUnread    = 4096;
+
+std::string threadReadKey(const std::string &key, const std::string &convId, Ts root) {
+    return str::concat({key, "\x1F", convId, "\x1F", std::to_string(root)});
+}
+
 // The body's cap: 97 characters and "…".
 std::string capped(std::string_view s) {
     return utf8::ellipsize(s, kMaxBody, kMaxBody - 3);
@@ -134,6 +143,8 @@ void Shell::loadNotified() {
         n.join                                 = json::owned(e["join"]);
         n.postedAt                             = e["postedAt"].integer();
         n.onRead                               = e["onRead"].boolean();
+        n.onChannel                            = e["onChannel"].boolean();
+        n.sessionExpired                       = e["sessionExpired"].boolean();
         _notified[uint64_t(e["id"].integer())] = std::move(n);
     }
     pruneNotified();
@@ -142,18 +153,25 @@ void Shell::loadNotified() {
 void Shell::pruneNotified() {
     const int64_t horizon = base::nowSecs() - kNotifyMaxAgeSecs;
     std::erase_if(_notified, [&](const auto &e) { return e.second.postedAt < horizon; });
-    if (_notified.size() <= kNotifyMaxEntries)
-        return;
-    // The newest kNotifyMaxEntries stay; ids grow with time, so the oldest
-    // are the smallest.
-    std::vector<uint64_t> ids;
-    ids.reserve(_notified.size());
-    for (const auto &[id, n] : _notified)
-        ids.push_back(id);
-    const auto cut = ids.end() - ptrdiff_t(kNotifyMaxEntries);
-    std::nth_element(ids.begin(), cut, ids.end());
-    for (auto it = ids.begin(); it != cut; ++it)
-        _notified.erase(*it);
+    if (_notified.size() > kNotifyMaxEntries) {
+        // The newest kNotifyMaxEntries stay; ids grow with time, so the oldest
+        // are the smallest.
+        std::vector<uint64_t> ids;
+        ids.reserve(_notified.size());
+        for (const auto &[id, n] : _notified)
+            ids.push_back(id);
+        const auto cut = ids.end() - ptrdiff_t(kNotifyMaxEntries);
+        std::nth_element(ids.begin(), cut, ids.end());
+        for (auto it = ids.begin(); it != cut; ++it)
+            _notified.erase(*it);
+    }
+    // A pending click needs its route; pruning one invalidates it.
+    std::vector<uint64_t> orphaned;
+    for (const auto &[id, p] : _pendingNotifications)
+        if (!_notified.count(id))
+            orphaned.push_back(id);
+    for (const uint64_t id : orphaned)
+        dropPendingNotification(id);
 }
 
 void Shell::saveNotifiedSoon() {
@@ -187,6 +205,8 @@ std::string Shell::notifiedFileText() {
     w.key("nextId").value(int64_t(_nextNotifyId));
     w.key("entries").beginArray();
     for (const auto &[id, n] : _notified) {
+        if (n.pending)
+            continue; // not posted yet; nothing to click after a restart
         w.beginObject();
         w.key("id").value(int64_t(id));
         w.key("key").value(n.key);
@@ -200,6 +220,10 @@ std::string Shell::notifiedFileText() {
         w.key("postedAt").value(n.postedAt);
         if (n.onRead)
             w.key("onRead").value(true);
+        if (n.onChannel)
+            w.key("onChannel").value(true);
+        if (n.sessionExpired)
+            w.key("sessionExpired").value(true);
         w.endObject();
     }
     w.endArray();
@@ -276,18 +300,31 @@ void Shell::postNotification(plat::Notification n, std::vector<std::string> pics
     // sounds.h's call.
     n.silent       = sounds::kSilentNotifications;
     where.postedAt = base::nowSecs();
-    notificationImage(
-        std::move(pics),
-        [this, n = std::move(n), where = std::move(where)](plat::Image img) mutable {
-            n.image = std::move(img);
-            if (const uint64_t id = post(n)) {
-                _notified[id] = std::move(where);
+    plat::App &pa  = _ctx.app.platform();
+    // Reserve the id and record the click route before the picture decodes:
+    // a message read (or a workspace leaving) during that worker turn must
+    // be able to take this notification back before it ever appears.
+    const uint64_t id = pa.notificationsAvailable() ? nextNotifyId() : 0;
+    if (id) {
+        where.pending = true;
+        _notified[id] = std::move(where);
+    }
+    notificationImage(std::move(pics), [this, id, n = std::move(n)](plat::Image img) mutable {
+        n.image = std::move(img);
+        if (id) {
+            const auto it = _notified.find(id);
+            if (it == _notified.end())
+                return; // read or detached while the picture was on its way
+            if (_ctx.app.platform().notify(id, n)) {
+                it->second.pending = false;
                 saveNotifiedSoon();
+            } else {
+                _notified.erase(it);
             }
-            if (_settings.notifySound)
-                sounds::play(_ctx.app.platform(), _settings.soundId);
         }
-    );
+        if (_settings.notifySound)
+            sounds::play(_ctx.app.platform(), _settings.soundId);
+    });
 }
 
 model::NotifyLevel Shell::defaultLevel() const {
@@ -344,17 +381,19 @@ void Shell::maybeNotify(
     if ((st.me != kNoUser && m.user == st.me) || m.pending)
 #endif
         return;
-    // An agent's mid-task updates (tool calls, interim remarks) are shown
-    // but never announced.
-    if (m.subtype() == "progress")
+    // System lines (joins, leaves, topic changes) are shown but never
+    // announced.
+    if (screens::isSystem(m))
         return;
     // On screen: this workspace, this conversation, the window focused.
     if (&st == &_ctx.store() && _signedIn && reading() && conv == _current)
         return;
     const model::Conversation &c = st.conversation(conv);
     // A live delivery may already have been read on another client.
-    // Channel lastRead is NOT a thread read cursor.
-    if (!m.isReply() && m.ts <= c.lastRead)
+    // A broadcast reply is a channel row too, so the channel cursor covers
+    // it; an independent thread reply has its own read cursor.
+    const bool channelVisible = !m.isReply() || m.isBroadcast();
+    if (channelVisible && m.ts <= c.lastRead)
         return;
     if (!c.member || effectiveLevel(c) == model::NotifyLevel::Nothing)
         return;
@@ -364,6 +403,10 @@ void Shell::maybeNotify(
     const bool mention = st.mentionsMe(m.text);
     if (root && st.threadMuted(conv, root) && !mention)
         return;
+    // Read on some client: a late event or a deferred name lookup must not
+    // alert once the thread cursor has reached this reply.
+    if (root && m.ts <= threadReadFloor(key, c.id, root))
+        return;
     const bool followed  = root && be.threadFollowed(conv, root);
     const bool important = c.isDirect() || mention || followed;
     if (effectiveLevel(c) != model::NotifyLevel::All && !important)
@@ -372,41 +415,77 @@ void Shell::maybeNotify(
     // Settings → Ask for attention: its own switch, so before the
     // notifications' master one. allowDefer: once a message, not again when
     // the names below resolve.
-    if (important && allowDefer && _settings.requestAttention && !_win.isActive()) {
 #ifndef __APPLE__ // in the tray there is nothing to flag; a Dock icon stays
-        if (!_hidden)
+    const bool bounce = important && allowDefer && _settings.requestAttention &&
+                        !_win.isActive() && !_hidden;
+#else
+    const bool bounce = important && allowDefer && _settings.requestAttention && !_win.isActive();
 #endif
-            _win.native().requestAttention();
+
+    // Once until read: the first message alerts, the rest wait for the
+    // read. Claimed before the names resolve and before requestAttention, so
+    // a suppressed repeat neither bounces the window nor notifies. Only when
+    // this message has a delivery or attention path: a silent message must
+    // not consume the hold. A deferred claim stays provisional until its
+    // delivery path really runs; a paused re-entry rolls it back.
+    // Huddles own their notification path and keep their behavior.
+    const bool canPost = _settings.notifications &&
+                         ((_settings.notifyPopups &&
+                           _ctx.app.platform().notificationsAvailable()) ||
+                          _settings.notifySound);
+    const bool claimPath = !m.isHuddle() && (bounce || canPost);
+    std::string alertTag;
+    if (!m.isHuddle()) {
+        if (!_settings.notifyOnceUntilRead) {
+            if (_settings.notifications || bounce)
+                _alertedUnread.clear();
+        } else if (claimPath) {
+            alertTag = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
+            const int64_t now = base::nowSecs();
+            pruneAlertedUnread(now);
+            const auto it       = _alertedUnread.find(alertTag);
+            const bool hasEntry = it != _alertedUnread.end();
+            // Same claim re-entering (e.g. a deferred re-notify): neither a
+            // repeat to suppress nor a new claim to record.
+            const bool sameMsg  = hasEntry && it->second.ts == m.ts;
+            if (!sameMsg && shouldSuppressRepeatAlert(
+                                hasEntry,
+                                hasEntry ? it->second.ts : 0,
+                                hasEntry ? it->second.at : 0,
+                                now,
+                                c.lastRead,
+                                !channelVisible
+                            ))
+                return;
+            if (!sameMsg) {
+                _alertedUnread[alertTag] = {m.ts, now, channelVisible, false};
+                if (_alertedUnread.size() > kMaxAlertedUnread)
+                    pruneAlertedUnread(now);
+            }
+        }
+    }
+    const auto commitAlert = [&] {
+        if (alertTag.empty() || !_settings.notifyOnceUntilRead)
+            return;
+        const auto it = _alertedUnread.find(alertTag);
+        if (it != _alertedUnread.end() && it->second.ts == m.ts)
+            it->second.delivered = true;
+    };
+    const auto dropUndeliveredAlert = [&] {
+        if (alertTag.empty() || !_settings.notifyOnceUntilRead)
+            return;
+        const auto it = _alertedUnread.find(alertTag);
+        if (it != _alertedUnread.end() && it->second.ts == m.ts && !it->second.delivered)
+            _alertedUnread.erase(it);
+    };
+
+    if (bounce) {
+        _win.native().requestAttention();
+        commitAlert();
     }
     // Huddles notify on their own.
     if (!_settings.notifications || m.isHuddle())
         return;
-
-    // Once until read: the first message alerts, the rest wait for the
-    // read. Claimed before the names resolve, so a burst that defers
-    // still alerts once; the deferred re-entry finds its own claim.
-    if (!_settings.notifyOnceUntilRead) {
-        _alertedUnread.clear();
-    } else {
-        const std::string tag      = str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)});
-        const int64_t     now      = base::nowSecs();
-        const auto        it       = _alertedUnread.find(tag);
-        const bool        hasEntry = it != _alertedUnread.end();
-        // Same claim re-entering (e.g. a deferred re-notify): neither a
-        // repeat to suppress nor a new claim to record.
-        const bool        sameMsg  = hasEntry && it->second.ts == m.ts;
-        if (!sameMsg && shouldSuppressRepeatAlert(
-                            hasEntry,
-                            hasEntry ? it->second.ts : 0,
-                            hasEntry ? it->second.at : 0,
-                            now,
-                            c.lastRead,
-                            root != 0
-                        ))
-            return;
-        if (!sameMsg)
-            _alertedUnread[tag] = {m.ts, now};
-    }
 
     // The author and raw mentions resolved
     // first (at most ~1.5 s), so the text names people.
@@ -434,6 +513,13 @@ void Shell::maybeNotify(
         }
     }
 
+    // Settings may have changed while the names were resolving: still no
+    // real popup or sound means no delivery and no consumed claim.
+    if (!((_settings.notifyPopups && _ctx.app.platform().notificationsAvailable()) ||
+          _settings.notifySound)) {
+        dropUndeliveredAlert();
+        return;
+    }
     const std::string  sender = senderName(st, m);
     plat::Notification n;
     std::string        body = preview(st, m);
@@ -452,7 +538,65 @@ void Shell::maybeNotify(
         pics = {screens::authorAvatar(st, m), m.extra ? m.extra->botAvatar : std::string()};
     else
         pics = {workspaceIconFor(st)};
-    postNotification(std::move(n), std::move(pics), {key, c.id, root, m.ts, {}, 0, true});
+    postNotification(
+        std::move(n), std::move(pics), {key, c.id, root, m.ts, {}, 0, true, channelVisible}
+    );
+    commitAlert();
+}
+
+void Shell::pruneAlertedUnread(int64_t now) {
+    if (_alertedUnread.empty())
+        return;
+    std::erase_if(_alertedUnread, [now](const auto &e) {
+        return now - e.second.at >= kNotifyOnceExpirySecs;
+    });
+    if (_alertedUnread.size() <= kMaxAlertedUnread)
+        return;
+    // Full of live claims: keep the newer half, like the thread floors.
+    std::vector<std::pair<int64_t, std::string>> order;
+    order.reserve(_alertedUnread.size());
+    for (const auto &e : _alertedUnread)
+        order.emplace_back(e.second.at, e.first);
+    const size_t cut = order.size() / 2;
+    std::nth_element(order.begin(), order.begin() + ptrdiff_t(cut), order.end());
+    for (size_t i = 0; i < cut; ++i)
+        _alertedUnread.erase(order[i].second);
+}
+
+void Shell::noteThreadRead(
+    const std::string &key, const std::string &convId, Ts root, Ts upTo
+) {
+    if (!root || !upTo)
+        return;
+    ThreadReadFloor &f = _threadReadFloors[threadReadKey(key, convId, root)];
+    // The cursor can move back when another client marks the thread unread;
+    // a late reply past the new cursor is news again.
+    f.ts               = upTo;
+    f.at               = base::nowSecs();
+    if (_threadReadFloors.size() <= kMaxThreadReadFloors)
+        return;
+    const int64_t horizon = base::nowSecs() - 24 * 3600;
+    std::erase_if(_threadReadFloors, [horizon](const auto &e) { return e.second.at < horizon; });
+    if (_threadReadFloors.size() <= kMaxThreadReadFloors)
+        return;
+    // Still full (thousands of threads read within a day): drop the oldest
+    // half. A floor only matters for a pending timer or a late event, which
+    // are seconds old, so this is well beyond their useful life.
+    std::vector<std::pair<int64_t, std::string>> order;
+    order.reserve(_threadReadFloors.size());
+    for (const auto &e : _threadReadFloors)
+        order.emplace_back(e.second.at, e.first);
+    const size_t cut = order.size() / 2;
+    std::nth_element(order.begin(), order.begin() + ptrdiff_t(cut), order.end());
+    for (size_t i = 0; i < cut; ++i)
+        _threadReadFloors.erase(order[i].second);
+}
+
+Ts Shell::threadReadFloor(const std::string &key, const std::string &convId, Ts root) const {
+    if (!root)
+        return 0;
+    const auto it = _threadReadFloors.find(threadReadKey(key, convId, root));
+    return it == _threadReadFloors.end() ? 0 : it->second.ts;
 }
 
 // Read on any client: the conversation's top-level messages up to its read
@@ -466,26 +610,58 @@ void Shell::withdrawRead(const model::Store &st, const std::string &key, const m
     const Ts                   upTo   = thread ? ch.ts : c.lastRead;
     if (!upTo)
         return;
-    // A thread's read lifts its "once until read" hold (a conversation's is
-    // checked against lastRead as it alerts).
-    if (thread && !_alertedUnread.empty()) {
-        const auto it =
-            _alertedUnread.find(str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)}));
-        if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
-            _alertedUnread.erase(it);
+    // Remember the thread cursor even when there is no notification to take
+    // back yet: a delayed live event or a deferred name resolution may arrive
+    // after the gate check that preceded this read. A lower ThreadRead is a
+    // remote Mark unread: move the floor back but do not treat it as a new
+    // read to withdraw notifications.
+    bool threadRollback = false;
+    if (thread) {
+        threadRollback = upTo < threadReadFloor(key, c.id, root);
+        noteThreadRead(key, c.id, root, upTo);
+        if (threadRollback)
+            return;
+    }
+    // A thread's read lifts its "once until read" hold; a channel read drops
+    // its channel-visible claims (top-level and broadcast replies), never a
+    // thread-only reply's claim.
+    if (!_alertedUnread.empty()) {
+        if (thread) {
+            const auto it = _alertedUnread.find(
+                str::concat({key, "\x1F", c.id, "\x1F", std::to_string(root)})
+            );
+            if (it != _alertedUnread.end() && isAlertCoveredByRead(it->second.ts, upTo))
+                _alertedUnread.erase(it);
+        } else {
+            const std::string prefix = str::concat({key, "\x1F", c.id, "\x1F"});
+            for (auto it = _alertedUnread.begin(); it != _alertedUnread.end();) {
+                if (it->first.starts_with(prefix) && it->second.onChannel &&
+                    isAlertCoveredByRead(it->second.ts, upTo))
+                    it = _alertedUnread.erase(it);
+                else
+                    ++it;
+            }
+        }
     }
     if (_notified.empty())
         return;
     std::vector<uint64_t> gone;
-    for (const auto &[id, n] : _notified)
-        if (n.onRead && n.ts <= upTo && n.root == root && n.convId == c.id && n.key == key)
+    for (const auto &[id, n] : _notified) {
+        const bool match = thread ? n.root == root : (n.root == 0 || n.onChannel);
+        if (n.onRead && n.ts <= upTo && match && n.convId == c.id && n.key == key)
             gone.push_back(id);
+    }
     if (gone.empty())
         return;
     plat::App &pa = _ctx.app.platform();
     for (const uint64_t id : gone) {
-        pa.withdrawNotification(id);
-        _notified.erase(id);
+        dropPendingNotification(id);
+        const auto it = _notified.find(id);
+        if (it == _notified.end())
+            continue;
+        if (!it->second.pending)
+            pa.withdrawNotification(id);
+        _notified.erase(it);
     }
     saveNotifiedSoon();
 }
@@ -510,9 +686,22 @@ void Shell::notifyWhenUsersResolve(
             std::erase_if(pending, [st](model::UserRef u) {
                 return u >= st->userCount() || !st->user(u).placeholder;
             });
-            if (pending.empty() || tries + 1 >= kNotifyResolveTries)
+            if (pending.empty() || tries + 1 >= kNotifyResolveTries) {
                 maybeNotify(*st, key, conv, *m, false);
-            else
+                // The alert may have stopped at a gate (DND, mute, window
+                // focus, notifications off): a provisional claim must not
+                // silence a later message in the same spot.
+                if (!_alertedUnread.empty()) {
+                    const Ts          root = m->isReply() ? m->threadTs : 0;
+                    const std::string tag  = str::concat(
+                        {key, "\x1F", st->conversation(conv).id, "\x1F", std::to_string(root)}
+                    );
+                    const auto it = _alertedUnread.find(tag);
+                    if (it != _alertedUnread.end() && it->second.ts == m->ts &&
+                        !it->second.delivered)
+                        _alertedUnread.erase(it);
+                }
+            } else
                 notifyWhenUsersResolve(st, key, conv, std::move(m), std::move(pending), tries + 1);
         }
     );
@@ -569,14 +758,17 @@ void Shell::huddleChanged(model::Store &st, const std::string &key, ConvRef conv
     postNotification(std::move(n), {std::move(pic)}, {key, c.id, 0, 0, std::move(join)});
 }
 
-// Only the master switch gates it; the click opens
-// the message itself (its thread for a reply) and flashes it.
-void Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef conv, Ts ts) {
-    if (!_settings.notifications || notificationsPaused(st) || conv >= st.conversationCount())
-        return;
+// Only the master switch, DND and workspace mute gate it; the click opens
+// the message itself (its thread for a reply) and flashes it. False leaves
+// the reminder due in the backend until delivery is possible.
+bool Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef conv, Ts ts) {
+    if (!_settings.notifications || notificationsPaused(st) || st.workspaceMuted)
+        return false;
+    if (conv >= st.conversationCount())
+        return true;
     const model::Store::SavedItem *it = st.findSaved(conv, ts);
     if (!it)
-        return;
+        return true;
     const model::Conversation &c = st.conversation(conv);
     std::string                where;
     if (c.kind == model::ConvKind::Dm) {
@@ -619,6 +811,7 @@ void Shell::notifyReminderDue(const std::string &key, model::Store &st, ConvRef 
         pics.push_back(st.user(c.dmUser).avatar);
     pics.push_back(workspaceIconFor(st));
     postNotification(std::move(n), std::move(pics), {key, c.id, it->thread, ts, {}});
+    return true;
 }
 
 } // namespace shell

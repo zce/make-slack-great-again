@@ -1024,9 +1024,15 @@ void QuickSwitcher::choose(int index) {
     const bool here = tab.store == &_ctx.store();
     if (size_t(index) < conversations) {
         const ConvRef c = _results[size_t(index)];
-    const auto            open = here ? _ctx.openConversation : prim::Fn<void(ConvRef)>();
-        const auto in = onChooseIn;
+        const bool    valid =
+            tab.store && c < tab.store->conversationCount() &&
+            tab.store->conversation(c).member &&
+            !deadDm(*tab.store, tab.store->conversation(c));
+        const auto open = here ? _ctx.openConversation : prim::Fn<void(ConvRef)>();
+        const auto in   = onChooseIn;
         close();
+        if (!valid)
+            return;
         if (open) open(c);
         else if (!here && in) in(key, c);
     } else if (size_t(index) < messageStart) {

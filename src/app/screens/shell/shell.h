@@ -127,7 +127,9 @@ public:
     // reach it. With none attached (the demo, tests) the open Store counts
     // alone.
     void attachWorkspace(const std::string &key, model::Store &store, model::Backend &backend);
-    void detachWorkspace(const std::string &key);
+    // keepNotifications: app restart/shutdown keeps OS notification routes
+    // for the next launch; a real workspace removal withdraws and drops them.
+    void detachWorkspace(const std::string &key, bool keepNotifications = false);
     // After its first load: from then on its new messages notify.
     void setWorkspaceLive(const std::string &key, bool live);
     struct LiveWorkspace {
@@ -138,11 +140,13 @@ public:
     // The attached workspaces in the rail's order.
     std::vector<LiveWorkspace> liveWorkspaces() const;
     // A message reminder went off in workspace `key` (Backend::onReminderDue).
-    void                       notifyReminderDue(
+    // False when notifications are paused/disabled: the backend keeps it due.
+    bool                       notifyReminderDue(
         const std::string &key, model::Store &store, model::ConvRef conv, model::Ts ts
     );
     // "Session expired": the visible banner, or a notification when hidden.
-    void notifySessionExpired(const std::string &workspace);
+    // `key` gives the notification route back to the workspace and reconnect.
+    void notifySessionExpired(const std::string &workspace, const std::string &key = {});
     // Workspace `key`'s slash commands changed (Backend::onCommandsChanged):
     // a "/" list open in its composers follows.
     void commandsChanged(const std::string &key);
@@ -251,6 +255,8 @@ public:
     void           activateNotification(
         uint64_t id, const std::string &action = {}, const std::string &token = {}
     );
+    // Tests: shorten pending notification expiry so its timer can be checked.
+    void setPendingNotificationMaxAgeSecsForTest(int64_t secs);
 
     // The Settings dialog (the rail's gear, the tray menu); a second call
     // while it is open does nothing.
@@ -409,15 +415,18 @@ private:
     // paging on to the channel's start. `missing(asked)` runs when it isn't
     // found: the start reached (asked: after the dialog), or `ts` inside
     // what's loaded. Another conversation or a newer jump drops it.
+    // quietMissing: still missing after the bounded lookback stops silently
+    // (no dialog, no further paging); an already-open thread stays usable.
     void pageBackTo(
         model::ConvRef       conv,
         model::Ts            ts,
         std::string          title,
         std::string          question,
-        prim::Fn<void(bool)> missing
+        prim::Fn<void(bool)> missing,
+        bool                 quietMissing = false
     );
     // The open channel at a Threads card's thread root (pageBackTo).
-    void jumpToThreadRoot(model::ConvRef conv, model::Ts root);
+    void jumpToThreadRoot(model::ConvRef conv, model::Ts root, bool quietMissing = false);
 #endif
     void        openSettingsAt(uint8_t page); // a settings::SettingsDialog::Page
     // Settings on that page: an open one turns to it (and comes forward).
@@ -496,6 +505,11 @@ private:
     // the message notifications it read up to leave the OS's notification
     // centre (issue #151).
     void withdrawRead(const model::Store &st, const std::string &key, const model::Change &ch);
+    // Thread reads seen here or on another client, as notification policy
+    // state: a reply at or before its floor must not alert even if a delayed
+    // event or deferred name resolution reaches the gates afterwards.
+    void     noteThreadRead(const std::string &key, const std::string &convId, model::Ts root, model::Ts upTo);
+    model::Ts threadReadFloor(const std::string &key, const std::string &convId, model::Ts root) const;
 
     struct Running; // an attached workspace
     Running   *findRunning(const std::string &key);
@@ -506,6 +520,9 @@ private:
     void       resetWindowGeometry();
     uint64_t   _fitMonitor = 0; // the monitor the window was last fitted on
     ui::Popup *topDialog() const;
+    // A dialog, the Settings panel over the window, or a modal popup/modal
+    // preview (e.g. an image viewer) blocks history/swipe navigation.
+    bool       blockingOverlay() const;
     bool       moveInSidebar(const ui::Event &e);     // the key filter too
     void       typeIntoComposer(const ui::Event &e);  // the key filter too
     bool       navInput(const plat::Event &e);        // the window's input filter
@@ -567,6 +584,15 @@ private:
     std::string   notifiedFileText(); // prunes first
     void          saveNotifiedSoon();
     void          saveNotifiedNow();
+    // A click whose workspace/roster is not ready yet stays pending, retried
+    // when the target arrives; the route itself lives in _notified until
+    // resolution or confirmed staleness.
+    void          applyPendingNotifications();
+    void          resolvePendingNotification(uint64_t id);
+    // A pending click's route is going away (read/detached/pruned): bring
+    // the window forward once before forgetting it.
+    void dropPendingNotification(uint64_t id, bool restoreWindow = true);
+    void schedulePendingNotificationTimer();
     // The id for the next plat::App::notify() call: persisted (same file as
     // _notified) so it's never reused across a restart -- a backend only
     // knows about requests from its own run, so we own uniqueness instead.
@@ -660,8 +686,12 @@ private:
     // (a bookmark keeps the title it was made with).
     std::unordered_map<std::string, model::WorkflowLink> _workflowInfo;
     bool                                                 _workflowStarting = false;
-    void                  lookUpWorkflowTitles(const std::vector<model::Bookmark> &items);
+    void                  lookUpWorkflowTitles(
+        const std::string &ws, model::Store *st, model::Backend *be, model::ConvRef conv,
+        const std::vector<model::Bookmark> &items
+    );
     std::string           bookmarkKey(model::ConvRef conv) const;
+    void                  pruneAlertedUnread(int64_t now);
 
     model::ConvRef              _current = model::kNoConv;
     NavHistory                  _nav;
@@ -694,18 +724,43 @@ private:
         std::string join;             // a huddle's link (its "Join" action)
         int64_t     postedAt = 0;     // base::nowSecs(), set by postNotification -- pruning
         bool        onRead   = false; // a new message's: taken back once read (withdrawRead)
+        bool        onChannel = false; // a broadcast reply: also a channel row for read withdrawal
+        bool        sessionExpired = false; // click opens the workspace's reconnect state
+        bool        pending  = false; // waiting for its picture; not persisted
     };
     // Notification id -> where it opens. Persisted to _notifyPath: macOS
     // and Windows keep delivered notifications around across launches, so
     // a click after a restart needs this to still resolve.
     std::unordered_map<uint64_t, Notified> _notified;
+    struct PendingNotification {
+        std::string action;
+        std::string token;
+        int64_t     at       = 0; // base::nowSecs(), for stale cleanup
+        bool        restored = false; // window already brought forward once
+        bool        switchQueued = false; // a workspace switch is posted
+        bool        switchTried  = false; // resolving just after that switch
+    };
+    std::unordered_map<uint64_t, PendingNotification> _pendingNotifications;
+    bool                                              _resolvingNotification = false;
+    static constexpr int64_t                          kPendingNotificationMaxAgeSecs = 30;
+    int64_t                                           _pendingNotificationMaxAgeSecs =
+        kPendingNotificationMaxAgeSecs;
+    plat::TimerId _pendingNotificationTimer = 0;
+    struct ThreadReadFloor {
+        model::Ts ts = 0;
+        int64_t   at = 0; // base::nowSecs(), for bounding the map
+    };
+    std::unordered_map<std::string, ThreadReadFloor> _threadReadFloors; // "key\x1Fconv\x1Froot"
     std::unordered_set<std::string>        _notifiedHuddles; // "key\x1Fconv": announced, still live
     // Settings::notifyOnceUntilRead: "key\x1Fconv\x1Froot" -> the message
     // that alerted, and when. Cleared once read (the conversation's lastRead,
-    // a thread's ThreadRead) or after kNotifyOnceExpirySecs; not persisted.
+    // a thread's ThreadRead), after kNotifyOnceExpirySecs, and bounded; not
+    // persisted.
     struct Alerted {
         model::Ts ts = 0;
         int64_t   at = 0; // base::nowSecs()
+        bool      onChannel = false; // a broadcast/top-level channel row
+        bool      delivered = false; // an alert/bounce actually went out
     };
     std::unordered_map<std::string, Alerted> _alertedUnread;
     plat::TimerId                            _notifySaveTimer = 0; // saveNotifiedSoon's

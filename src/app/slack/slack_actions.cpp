@@ -40,6 +40,9 @@ namespace {
 constexpr int kUploadScans     = 6; // history scans for a finished upload
 constexpr int kSendScans       = 2; // bounded confirmation probes, no re-post
 constexpr int kUploadTimeoutMs = 300000;
+// An in-flight post whose answer will never arrive (backend teardown).
+constexpr const char *kDeliveryUnconfirmed =
+    "Message delivery unconfirmed. Check Slack before sending again.";
 
 // The request may have reached Slack or not: a transport failure or a rate
 // limit. Anything else is Slack's own verdict.
@@ -151,6 +154,30 @@ int parseDndMinutes(std::string_view args) {
 
 struct SlackBackend::Write {
     explicit Write(SlackBackend &b) : b(b) {}
+    ~Write() {
+        // Backend teardown with sends still in flight: settle the optimistic
+        // copy so it is not left Sending forever, end upload jobs, and deliver
+        // each callback on a later turn (never inside the destructor). A
+        // confirmed or failed send was removed from `sends` already.
+        for (const SendPtr &st : sends) {
+            uploads.stopped(st->job);
+            if (!st->undone) {
+                if (const model::Message *m = store().findMessage(st->conv, st->local);
+                    m && m->delivery == model::DeliveryState::Sending) {
+                    store().updateMessage(st->conv, st->local, [](model::Message &x) {
+                        if (x.delivery != model::DeliveryState::Sending)
+                            return;
+                        x.pending   = false;
+                        x.delivery  = model::DeliveryState::Uncertain;
+                        x.sendError = kDeliveryUnconfirmed;
+                    });
+                }
+            }
+            if (Done fn = std::exchange(st->done, nullptr))
+                b._app.post([fn = std::move(fn)] { fn(false, "cancelled"); });
+        }
+        sends.clear();
+    }
 
     struct Batch;
     // One send from the pending copy to the confirmed message.
@@ -873,11 +900,7 @@ struct SlackBackend::Write {
             return;
         }
         const std::string why = friendlySendError(err);
-        uploads.failed(
-            st->job,
-            uncertain ? std::string("Message delivery unconfirmed. Check Slack before sending again.")
-                      : why
-        );
+        uploads.failed(st->job, uncertain ? std::string(kDeliveryUnconfirmed) : why);
         store().updateMessage(st->conv, st->local, [&](model::Message &m) {
             m.pending   = false;
             m.delivery  = uncertain ? model::DeliveryState::Uncertain
@@ -887,7 +910,7 @@ struct SlackBackend::Write {
         if (b.onError)
             b.onError(
                 uncertain
-                    ? "Message delivery unconfirmed. Check Slack before sending again."
+                    ? kDeliveryUnconfirmed
                     : st->withFiles
                           ? i18n::arg(i18n::tr("Upload failed: %1"), why)
                           : i18n::arg(i18n::tr("Couldn't send message: %1"), why)
@@ -1229,11 +1252,24 @@ struct SlackBackend::Write {
     }
 
     // ── Deleting ────────────────────────────────────────────────────────────
+    // What a refused delete needs to put back exactly: the message and the
+    // root/conversation state from before the optimistic removal, including
+    // reply fields the server knew but whose replies were never loaded.
+    struct Restore {
+        model::Message              message;
+        Ts                          root        = 0;
+        uint32_t                    replyCount  = 0;
+        Ts                          latestReply = 0;
+        std::vector<model::UserRef> replyUsers;
+        uint32_t                    unread      = 0;
+        uint32_t                    mentions    = 0;
+        bool                        hasConv     = false;
+    };
     // chat.delete is idempotent (a repeat answers message_not_found), so it
     // goes as a read does: an ambiguous failure is sent again, a bounded
     // number of times. `restore` is the removed copy, put back if Slack
     // refuses.
-    void deleteMessage(ConvRef conv, Ts ts, std::shared_ptr<model::Message> restore) {
+    void deleteMessage(ConvRef conv, Ts ts, std::shared_ptr<Restore> restore) {
         b.readCall(
             "chat.delete",
             net::formEncode({{"channel", b.convId(conv)}, {"ts", model::formatTs(ts)}}),
@@ -1253,13 +1289,22 @@ struct SlackBackend::Write {
         );
     }
 
-    void putBack(ConvRef conv, model::Message m) {
-        const Ts                    root = m.isReply() ? m.threadTs : 0;
+    void putBack(ConvRef conv, Restore restore) {
+        const Ts                    root = restore.message.isReply() ? restore.message.threadTs : 0;
         std::vector<model::Message> page;
-        page.push_back(std::move(m));
+        page.push_back(std::move(restore.message));
         store().addPage(conv, std::move(page)); // a page: no unread bump
-        if (root)                               // addPage leaves the root's counter alone
-            store().updateMessage(conv, root, [](model::Message &r) { ++r.replyCount; });
+        if (root && restore.root) // addPage leaves the root's derived fields alone
+            store().updateMessage(conv, restore.root, [&restore](model::Message &r) {
+                r.replyCount  = restore.replyCount;
+                r.latestReply = restore.latestReply;
+                r.replyUsers  = restore.replyUsers;
+            });
+        if (restore.hasConv)
+            store().updateConversation(conv, [&restore](model::Conversation &c) {
+                c.unread   = restore.unread;
+                c.mentions = restore.mentions;
+            });
     }
 
     // ── Saved items (saved.*: "Save for later" and "Remind me") ─────────────
@@ -1275,6 +1320,8 @@ struct SlackBackend::Write {
         const bool                     wasListed = item != nullptr;
         const int64_t wasAt = item ? item->savedAt : 0, wasItemDue = item ? item->due : 0;
         store().setSaved(conv, ts, on, due);
+        b.savedChangedLocal(conv, ts, on);
+        b.savedChanged();
         std::string form = net::formEncode(
             {{"item_type", "message"}, {"item_id", b.convId(conv)}, {"ts", model::formatTs(ts)}}
         );
@@ -1306,13 +1353,14 @@ struct SlackBackend::Write {
                     store().reminderAt(conv, ts) != (on ? due : 0))
                     return;
                 store().setSavedItem(conv, ts, wasListed, wasItemDue, wasAt);
-                const model::Message *x = store().findMessage(conv, ts);
-                if (!x || x->saved != on)
-                    return;
-                store().updateMessage(conv, ts, [wasSaved](model::Message &y) {
-                    y.saved = wasSaved;
-                });
+                if (const model::Message *x = store().findMessage(conv, ts);
+                    x && x->saved == on)
+                    store().updateMessage(conv, ts, [wasSaved](model::Message &y) {
+                        y.saved = wasSaved;
+                    });
                 store().setReminderAt(conv, ts, wasDue);
+                b.savedChangedLocal(conv, ts, wasListed);
+                b.savedChanged();
             }
         );
     }
@@ -1583,9 +1631,25 @@ void SlackBackend::remove(ConvRef conv, Ts ts) {
     std::erase_if(_write->confirmed, [&](const Write::Confirmed &c) {
         return c.conv == conv && c.server == ts;
     });
-    std::shared_ptr<model::Message> restore;
-    if (const model::Message *m = _store.findMessage(conv, ts))
-        restore = std::make_shared<model::Message>(m->clone());
+    std::shared_ptr<Write::Restore> restore;
+    if (const model::Message *m = _store.findMessage(conv, ts)) {
+        restore          = std::make_shared<Write::Restore>();
+        restore->message = m->clone();
+        const Ts replyRoot = m->isReply() ? m->threadTs : 0;
+        if (replyRoot && replyRoot != ts)
+            if (const model::Message *r = _store.findMessage(conv, replyRoot)) {
+                restore->root        = replyRoot;
+                restore->replyCount  = r->replyCount;
+                restore->latestReply = r->latestReply;
+                restore->replyUsers  = r->replyUsers;
+            }
+        if (conv < _store.conversationCount()) {
+            const model::Conversation &cv = _store.conversation(conv);
+            restore->unread               = cv.unread;
+            restore->mentions             = cv.mentions;
+            restore->hasConv              = true;
+        }
+    }
     _store.removeMessage(conv, ts);
     _write->deleteMessage(conv, ts, std::move(restore));
 }
@@ -1741,7 +1805,6 @@ void SlackBackend::setSaved(ConvRef conv, Ts ts, bool saved) {
 
 void SlackBackend::setReminder(ConvRef conv, Ts ts, int64_t dueSecs) {
     _write->saved(conv, ts, dueSecs > 0, dueSecs);
-    rearmReminders();
 }
 
 void SlackBackend::scheduleMessage(
@@ -1897,7 +1960,10 @@ void SlackBackend::markRead(ConvRef conv, Ts ts) {
     if (conv >= _store.conversationCount() || ts <= 0)
         return;
     const model::Message *m = _store.findMessage(conv, ts);
-    if (m && m->isReply()) {
+    // A broadcast reply is a row in the channel (and counts in its unread
+    // cursor), so marking it from the channel timeline advances the channel,
+    // not only its thread. An explicit thread read uses markThreadRead.
+    if (m && m->isReply() && !m->isBroadcast()) {
         markThreadRead(conv, m->threadTs, ts);
         return;
     }
@@ -2985,6 +3051,7 @@ void SlackBackend::setDndSnooze(int minutes, Done done) {
         [this, minutes](const json::Document &) {
             if (_store.me != model::kNoUser) {
                 _store.user(_store.me).dnd = minutes > 0;
+                noteDndChanged();
                 _store.usersChanged(_store.me);
             }
         },
