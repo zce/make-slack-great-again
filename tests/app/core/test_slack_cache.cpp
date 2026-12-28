@@ -354,6 +354,79 @@ TEST("slack cache: files from an older cache still open their Slack page") {
     wipe();
 }
 
+TEST("slack cache: reads upstream positional records and legacy fork records") {
+    wipe();
+    const std::string dir = cacheDir();
+    const Ts          root = 1700000100000000;
+    const Ts          bcast = 1700000200000000;
+    // Upstream roster record: extShared in flags bit 4, workflows last.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C1","general","",0,"",[],1,0,0,0,0,12,0,"","","",[["evt","Workflow title"]]]]})"
+    ));
+    // Upstream message: call fields, then broadcastRoot, no fork trailer.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "messages/C1.json"),
+        R"({"v":1,"more":false,"m":[[1700000200000000,0,0,"UMIRA","",0,"hi",0,[],[],["thread_broadcast","","",[],[],[],"",[],[],0,0,0,"call-1","Zoom","555","",[],0,0,1,1700000100000000]]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef c = s.findConversation("C1");
+        REQUIRE(c != kNoConv);
+        CHECK(s.conversation(c).extShared.has_value());
+        CHECK(s.conversation(c).extShared.value_or(false));
+        REQUIRE(s.conversation(c).featuredWorkflows.size() == 1);
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].trigger, "evt");
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].title, "Workflow title");
+        REQUIRE(wc.loadMessages(c) != 0);
+        REQUIRE(s.conversation(c).messages.size() == 1);
+        const model::Message &m = s.conversation(c).messages[0];
+        CHECK(m.ts == bcast);
+        CHECK(m.threadTs == root);
+        CHECK(m.isBroadcast());
+        REQUIRE(m.extra);
+        CHECK_STR(m.extra->call.id, "call-1");
+        CHECK_STR(m.extra->call.name, "Zoom");
+        wc.close(false);
+    }
+    wipe();
+    // Legacy fork record: shared byte before workflows; fork fields before call.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C2","random","",0,"",[],1,0,0,0,0,4,0,"","","",2,[["evt2","Second"]]]]})"
+    ));
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "messages/C2.json"),
+        R"({"v":1,"more":false,"m":[[1700000300000000,0,0,"UMIRA","",0,"old",0,[],[],["","","",[],[],[],"",[],[],0,0,0,"[]",1,"parent","UMIRA","oldcall","Old call","id","",[],0,0,0],2,"req","err"]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef c = s.findConversation("C2");
+        REQUIRE(c != kNoConv);
+        CHECK(s.conversation(c).extShared.has_value());
+        CHECK(s.conversation(c).extShared.value_or(false));
+        REQUIRE(s.conversation(c).featuredWorkflows.size() == 1);
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].title, "Second");
+        REQUIRE(wc.loadMessages(c) != 0);
+        REQUIRE(s.conversation(c).messages.size() == 1);
+        const model::Message &m = s.conversation(c).messages[0];
+        CHECK(m.delivery == model::DeliveryState::Failed);
+        CHECK_STR(m.sendId, "req");
+        CHECK_STR(m.sendError, "err");
+        REQUIRE(m.extra);
+        CHECK_STR(m.extra->sendBlocks, "[]");
+        CHECK(m.extra->sendBroadcast);
+        CHECK_STR(m.extra->threadParentText, "parent");
+        CHECK_STR(m.extra->call.id, "oldcall");
+        wc.close(false);
+    }
+    wipe();
+}
+
 TEST("slack cache: a thread turned off by hand stays off after a restart") {
     if (!haveServer())
         return;
