@@ -1438,6 +1438,103 @@ TEST("slack cache: optimistic saved items survive the first saved.list after a w
     wipe();
 }
 
+namespace {
+
+// Remove one top-level key (with its array/object value) from compact JSON.
+std::string dropJsonKey(std::string text, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\":";
+    const size_t      pos    = text.find(needle);
+    if (pos == std::string::npos)
+        return text;
+    size_t i     = pos + needle.size();
+    int    depth = 0;
+    bool   inStr = false, esc = false;
+    size_t end = i;
+    for (; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (ch == '\\')
+                esc = true;
+            else if (ch == '"')
+                inStr = false;
+            continue;
+        }
+        if (ch == '"') {
+            inStr = true;
+            continue;
+        }
+        if (ch == '[' || ch == '{')
+            ++depth;
+        else if (ch == ']' || ch == '}') {
+            --depth;
+            if (depth == 0) {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+    size_t start = pos, after = end;
+    while (after < text.size() && (text[after] == ' ' || text[after] == '\n'))
+        ++after;
+    if (after < text.size() && text[after] == ',') {
+        ++after;
+        while (after < text.size() && (text[after] == ' ' || text[after] == '\n'))
+            ++after;
+    } else {
+        while (start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\n'))
+            --start;
+        if (start > 0 && text[start - 1] == ',')
+            --start;
+    }
+    text.erase(start, after - start);
+    return text;
+}
+
+} // namespace
+
+TEST("slack cache: a legacy saved list is the baseline for saved.list reconciliation") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts ts = model::parseTs("1800000000.000100");
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 0, "date_created": 1}]}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) != nullptr; }, 5000));
+        fakeslack::pumpFor(100);
+    }
+    const std::string metaPath = file::join(cacheDir(), "meta.json");
+    std::string       meta;
+    REQUIRE(file::readAll(metaPath, &meta));
+    REQUIRE(meta.find("\"savedServer\"") != std::string::npos);
+    const std::string legacy = dropJsonKey(meta, "savedServer");
+    REQUIRE(legacy.find("\"savedServer\"") == std::string::npos);
+    REQUIRE(file::writeAtomic(metaPath, legacy));
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(again.store.findSaved(c, ts) != nullptr);
+        const int before = count("saved.list");
+        set(R"({"saved.list": {"ok": true, "saved_items": []}})");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil([&] { return count("saved.list") > before; }, 5000));
+        REQUIRE(pumpUntil([&] { return again.store.findSaved(c, ts) == nullptr; }, 5000));
+        fakeslack::pumpFor(100);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
+    }
+    wipe();
+}
+
 TEST("slack cache: unsaving a server-listed item does not resurrect it") {
     if (!haveServer())
         return;

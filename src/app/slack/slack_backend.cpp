@@ -3386,17 +3386,22 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
 }
 
 void SlackBackend::Read::loadExtras(const json::Value &x) {
+    // An older cache without savedServer has only the saved list: treat it as
+    // the server baseline so the first saved.list can clear items removed on
+    // another client instead of keeping them as permanent ghosts.
+    const bool hasSavedServer = x["savedServer"].isArray();
     for (const json::Value v : x["saved"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer()) {
-            // Legacy caches without savedServer carry no confirmation mark:
-            // treat their items as local (retained) until saved.list confirms.
+            const Ts ts = v[1].integer();
             // Saved messages lists it before the first saved.list answers.
-            s.setSavedItem(c, v[1].integer(), true, v[2].integer(), v[3].integer());
+            s.setSavedItem(c, ts, true, v[2].integer(), v[3].integer());
+            if (!hasSavedServer)
+                serverSaved[threadKey(c, ts)] = v[2].integer();
             if (v[4].boolean())
-                s.setReminderFired(c, v[1].integer(), true);
+                s.setReminderFired(c, ts, true);
             if (v[5].isString()) {
                 model::Message m;
-                m.ts       = v[1].integer();
+                m.ts       = ts;
                 m.threadTs = v[7].integer();
                 m.text     = v[5].str();
                 if (!v[6].str().empty())
@@ -3409,7 +3414,7 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
                 s.setSavedPreview(c, m.ts, &m);
             }
         }
-    if (x["savedServer"].isArray())
+    if (hasSavedServer)
         for (const json::Value v : x["savedServer"])
             if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
                 serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
