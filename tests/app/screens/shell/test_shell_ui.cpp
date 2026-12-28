@@ -728,7 +728,7 @@ TEST("sidebar footer: the presence tooltip says what the presence link is doing"
 
 TEST("presence: Settings picks the link's mode, and input reaches it (throttled)") {
     Harness h;
-    // Settings → System → Presence: 0 = while running (the default).
+    // Settings → General → Presence: 0 = while running (the default).
     CHECK(h.backend.mode == Backend::PresenceMode::WhileRunning);
     h.settings.presence = 1;
     h.sh->applySettings();

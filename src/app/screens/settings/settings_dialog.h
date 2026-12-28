@@ -6,10 +6,10 @@
 //                  conversations, visual effects, tray icon
 //   Notifications  on/off, level, huddles, highlight, sound, samples
 //   AI assistance  providers (inline editor), your summary language
-//   Storage        cache (size, limit, clear), state
-//   System         version/updates, window, presence, Slack connection,
-//                  GIF picker key, memory
-//   About          license, contact, bug reports
+//   Storage        cache (size, limit, clear), state, downloads
+//   General        window, presence, Slack connection, GIF picker key
+//   About          version/updates, diagnostics/memory, license, contact,
+//                  bug reports
 //
 // Every choice applies and persists at once (no Save): a text box half a
 // second after typing stops, or when its page is left or the dialog closes.
@@ -168,8 +168,7 @@ private:
 // A Slack theme as text — the ia_theme JSON (with the app's own "gradient"
 // and "pins") or the 8/10-colour legacy share string — into a whole custom
 // palette; false, `out` untouched, on anything else. Settings → Custom
-// theme's Import and "Use my Slack theme", and the import of settings from
-// earlier versions.
+// theme's Import and "Use my Slack theme".
 bool parseSlackTheme(std::string_view text, ui::CustomPalette *out);
 
 } // namespace settings

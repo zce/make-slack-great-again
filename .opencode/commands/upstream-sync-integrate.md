@@ -7,6 +7,8 @@ Read and follow the exact Skill file:
 
 .opencode/skills/msga-upstream-sync.md
 
+Also read the authoritative product decisions and divergence boundaries in `docs/FORK_DECISIONS.md`; the Skill defines the sync method, while that document defines the MSGA behavior and scope to preserve.
+
 Do not look for a directory-based SKILL.md path.
 
 Run the workflow in INTEGRATE mode.
@@ -34,7 +36,7 @@ If there are no upstream commits to integrate, report NO UPSTREAM CHANGES and do
 
 Account for every pending upstream commit, grouped by logical change/PR.
 
-Apply the Skill's decision hierarchy and product contracts. Produce a concise internal implementation map:
+Apply the Skill's decision hierarchy and the product decisions in `docs/FORK_DECISIONS.md`. Produce a concise internal implementation map:
 
 - ADOPT
 - ADAPT
@@ -57,7 +59,7 @@ Perform a real non-fast-forward merge of the selected upstream source:
 
 git merge --no-ff --no-commit <upstream-source-ref>
 
-Resolve every ordinary conflict by retaining upstream improvements while preserving MSGA product/UI contracts. Do not use cherry-pick, rebase, patch application, manual commit recreation or squash as an alternative.
+Resolve every ordinary conflict by retaining upstream improvements while preserving the MSGA product/UI decisions in `docs/FORK_DECISIONS.md`. Do not use cherry-pick, rebase, patch application, manual commit recreation or squash as an alternative.
 
 Do not blindly choose ours or theirs. Do not discard an entire upstream change because one part reintroduces removed functionality. Keep deliberately removed files deleted, remove only the prohibited paths from mixed files and retain all compatible improvements.
 
@@ -69,7 +71,7 @@ After the merge commit, make focused adaptation commits where needed.
 
 Prefer upstream's implementation, APIs, data structures, lifecycle and tests. Preserve MSGA's established visible behavior and stronger regression coverage. Remove duplicate fork implementations when the upstream equivalent has been adopted.
 
-Do not redesign existing UI. Do not restore Claude/agent/voice functionality. Follow the Skill's sidebar, messages, notifications, versioning and release contracts.
+Do not redesign existing UI or restore removed scope. Follow the product decisions and boundaries in `docs/FORK_DECISIONS.md`; update that document if evidence requires revising a decision.
 
 Do not broaden the task into unrelated refactoring.
 

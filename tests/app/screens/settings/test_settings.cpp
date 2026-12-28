@@ -283,6 +283,16 @@ TEST("settings: a custom font size survives the file, clamped") {
     CHECK(shell::Settings::load(path).fontPercent == 200);
 }
 
+TEST("settings: an upstream App font key migrates into MSGA's font family") {
+    const std::string path = testPath();
+    REQUIRE(file::writeAtomic(
+        path, R"({"window":{"width":1000,"height":700},"uiFont":"Maple Mono NF CN"})"
+    ));
+    const shell::Settings r = shell::Settings::load(path);
+    CHECK_STR(r.fontFamily, "Maple Mono NF CN");
+    CHECK(r.monoFamily.empty());
+}
+
 TEST("settings: collapsed sidebar sections survive the file, nameless ones dropped") {
     const std::string path = testPath();
     shell::Settings   s;
@@ -971,7 +981,7 @@ TEST("settings: Appearance changes apply and are saved at once") {
     CHECK(fontInput->text().empty());
     // The family list keeps each name as the font spells it; availability
     // ignores case, and only an actually missing family warns.
-    const auto families = text::uiFontFamilies();
+    const auto families = text::uiFamilies();
     if (!families.empty()) {
         std::string cased = families.front();
         for (char &c : cased)

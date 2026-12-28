@@ -23,17 +23,17 @@ namespace text {
 // Must be called once before anything else (discovers fonts, builds or loads
 // the font index cache). False (with *error) if no usable font exists.
 bool init(std::string *error = nullptr);
-// Installed non-colour font families, as the fonts spell them, in
-// case-insensitive alphabetical order.
-std::vector<std::string> uiFontFamilies();
+// Installed non-colour font families (including monospace and CJK faces),
+// as the fonts spell them, in case-insensitive alphabetical order.
+std::vector<std::string> uiFamilies();
 // The family the UI uses when none is set (the OS's own, or the first
 // installed of a fixed list).
 std::string              defaultUiFamily();
 // Select the UI or code family for future layouts; call before creating
 // views. Any case; empty or unavailable families use the existing default.
 // True when the selection changed.
-bool setUiFontFamily(std::string_view family);
-bool setMonoFontFamily(std::string_view family);
+bool setUiFamily(std::string_view family);
+bool setMonoFamily(std::string_view family);
 
 // At exit (ui::App's destructor): frees the fonts and shaping state. Nothing
 // here may be used afterwards, short of init() again.

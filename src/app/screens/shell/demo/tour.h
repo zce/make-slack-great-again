@@ -31,8 +31,8 @@ namespace demo {
 
 class Tour {
 public:
-    // `backend`: the Slack demo's fake backend (Post needs it); null on the
-    // Claude Code demo, which runs the real workspace.
+    // `backend`: the demo's fake backend (Post needs it); may be null when
+    // the tour runs against a real workspace.
     Tour(
         screens::Context  &ctx,
         shell::Shell      &sh,

@@ -438,7 +438,6 @@ private:
     void        buildMain(ui::View *parent, bool flushEdges);
     void        showMessageArea(); // out of a full-width thread panel
     void        closeThreadOnEscape();
-    void        navigateUnread(bool next);
     void        jumpToUnread();
     void        pressTool(int tool); // Ctrl+Shift+A
     bool        offerSaving();       // where messages can't be saved
@@ -545,7 +544,7 @@ private:
     void       showShortcutsDialog(); // Help → Keyboard shortcuts
     ui::Popup *_shortcutsDlg = nullptr;
 #ifdef MSGA_SELF_UPDATE
-    void checkForUpdates(); // Help → Check for updates: Settings' System page shows it
+    void checkForUpdates(); // Help → Check for updates: Settings' About page shows it
 #endif
     void          setFontSize(int size); // from the menu: applied, saved and shown at once
     void          showWorkspaceMenu(const std::string &key, ui::PointF at);

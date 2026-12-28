@@ -2,7 +2,7 @@
 // composer's GIF picker for every workspace whose
 // backend has no search of its own (Backend::gifSearchAvailable — only the
 // demo's stand-in has one). GIF search is not a Slack feature: it runs here,
-// over src/net, with the key from Settings → System (shell::Settings::giphyKey).
+// over src/net, with the key from Settings → General (shell::Settings::giphyKey).
 //
 // One search at a time: a new query cancels the one in flight, because the
 // picker re-queries as the user types and only the newest answer is wanted.

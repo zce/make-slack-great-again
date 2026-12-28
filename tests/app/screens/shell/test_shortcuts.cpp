@@ -457,6 +457,46 @@ TEST("switcher: after the wheel scrolls its results, Down still moves the pick")
     CHECK(h.sh->current() == want);
 }
 
+TEST("switcher: PageUp/PageDown scroll its overflowing results") {
+    Harness h;
+    for (int i = 0; i < 24; ++i) {
+        model::Conversation c;
+        c.id   = "C0PAGE" + std::to_string(i);
+        c.name = "page-" + std::to_string(i);
+        c.kind = model::ConvKind::Channel;
+        h.store.addConversation(std::move(c));
+    }
+    h.chord(kCtrl, K::K);
+    auto *sw = h.sh->quickSwitcher();
+    REQUIRE(sw != nullptr);
+    pump();
+    const ui::RectF  r  = sw->windowRect();
+    const ui::PointF at = {r.x + r.w / 2, r.y + r.h / 2};
+    ui::View        *v  = h.win->viewAt(at);
+    while (v && v->role() != ui::Role::List)
+        v = v->parent();
+    REQUIRE(v != nullptr);
+    auto &list = *static_cast<ui::ScrollArea *>(v);
+    REQUIRE(list.canScroll());
+    REQUIRE(sw->field().focused());
+    const float start = list.scrollOffset();
+    h.key(K::PageDown);
+    for (int i = 0; i < 100 && list.scrollOffset() <= start + 1; ++i)
+        app().pump(8);
+    list.stopScrolling();
+    const float after = list.scrollOffset();
+    REQUIRE(after > start + 1);
+    CHECK(sw->field().focused());
+    CHECK_STR(sw->field().text(), "");
+    h.key(K::PageUp);
+    for (int i = 0; i < 100 && list.scrollOffset() >= after - 1; ++i)
+        app().pump(8);
+    list.stopScrolling();
+    CHECK(list.scrollOffset() < after - 1);
+    CHECK(sw->field().focused());
+    CHECK_STR(sw->field().text(), "");
+}
+
 TEST("shortcuts: Settings in a window of its own leaves the main one in use") {
     Harness h;
     h.sh->settingsInWindow = true;

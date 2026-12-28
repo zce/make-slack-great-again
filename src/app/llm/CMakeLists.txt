@@ -4,7 +4,6 @@
 add_library(msga_app_llm STATIC
     wire.cpp
     provider.cpp
-    server_url.cpp
     service.cpp
     discussion_summary.cpp
 )

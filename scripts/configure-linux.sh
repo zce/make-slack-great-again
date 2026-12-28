@@ -3,10 +3,8 @@
 #
 # Usage:
 #   scripts/configure-linux.sh            # build + test dependencies
-#   scripts/configure-linux.sh --release  # also the release tools: Docker
-#                                         # (release-linux-static.sh,
-#                                         # release-windows.sh), xvfb and wine
-#                                         # (their smoke launches)
+#   scripts/configure-linux.sh --release  # also local validation tooling: Xvfb
+#                                         # (scripts/run-asan.sh and soak.sh)
 set -euo pipefail
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
@@ -66,8 +64,7 @@ APT_PACKAGES=(
 )
 if [[ $RELEASE -eq 1 ]]; then
     APT_PACKAGES+=(
-        xvfb             # xvfb-run: the release scripts' X11/Wine smoke launches
-        wine             # release-windows.sh's smoke launch
+        xvfb             # xvfb-run: local ASan/soak and desktop smoke runs
     )
 fi
 
@@ -163,6 +160,7 @@ echo ""
 echo "Done. Build and test with:"
 echo "  scripts/build.sh --test"
 if [[ $RELEASE -eq 1 ]]; then
-    echo "Releases:"
-    echo "  scripts/release-linux-static.sh   scripts/release-windows.sh   scripts/release-mac-remote.sh"
+    echo "Local release-flags build:"
+    echo "  scripts/release.sh"
+    echo "Public releases are created from CI with Actions > Release (see README.md)."
 fi

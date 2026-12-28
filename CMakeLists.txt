@@ -31,9 +31,8 @@ endif()
 
 # Full link-time optimisation, and off Windows LLVM's machine outliner too
 # (repeated instruction sequences become functions): 5-7% smaller on Linux, where
-# each alone gives ~1%. For the release scripts that build in their own container
-# (release-linux-static.sh, release-windows.sh): it needs clang with an lld of the
-# same version, and the link takes minutes. OFF, a build is what it is without
+# each alone gives ~1%. For optional local release-tooling builds: it needs clang
+# with an lld of the same version, and the link takes minutes. OFF, a build is what it is without
 # this option, with any compiler.
 option(MSGA_LTO "Link-time optimisation (clang + lld; the release scripts)" OFF)
 if(MSGA_LTO)
@@ -164,7 +163,7 @@ elseif(MSGA_STATIC)
         # musl's default thread stack is 128 KiB (glibc: 8 MiB) and the only
         # knob for threads we don't create ourselves is PT_GNU_STACK's size,
         # which musl adopts at startup. Too small a stack segfaults (issue
-        # #70); release-linux-static.sh checks the segment.
+        # #70).
         -Wl,-z,stack-size=8388608)
 endif()
 
@@ -172,10 +171,9 @@ endif()
 # the window's, the notifications' and the launcher's (identity.cpp);
 # Flathub updates it and its launcher comes with it, so neither is msga's to
 # do (below); it builds without the Slack app keys of credentials.cmake (users
-# paste their own); and its data starts afresh in its own ~/.var/app folder,
-# with nothing of an earlier version's to import (MSGA_LEGACY_IMPORT,
-# app/CMakeLists.txt). `cmake --install` lays out /app. The external commands
-# (a browser) run on the host: base/host.h.
+# paste their own); and its data is in its own ~/.var/app folder.
+# `cmake --install` lays out /app. The external commands (a browser) run on the
+# host: base/host.h.
 option(MSGA_FLATPAK "Build for the Flatpak package (com.nisdos.msga)" OFF)
 if(MSGA_FLATPAK)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MSGA_PLATFORM STREQUAL "port")

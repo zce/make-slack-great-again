@@ -495,20 +495,24 @@ bool sameWorkspaceHost(const model::Store &store, std::string_view host) {
     net::Url url;
     return url.parse(store.workspaceUrl) && str::iequals(url.host, host);
 }
+
 void activateTarget(
     Context &ctx, const LinkTarget &tg, ui::Window *w, ui::PointF at, ui::RectF card
 ) {
     switch (tg.kind) {
     case Kind::Link: {
-        // A labelled permalink keeps the author's text (a bare one is a chip),
-        // but a message of this workspace still jumps in place; a link into
-        // another workspace is openSlackLink's (or the browser's).
-        const mrkdwn::MessageRef ref = mrkdwn::parseMessageLink(tg.data);
-        if (ref.valid() && ctx.openMessage && sameWorkspaceHost(ctx.store(), ref.host)) {
-            const model::ConvRef c = ctx.store().findConversation(ref.conv);
-            if (c != model::kNoConv) {
-                ctx.openMessage(c, model::parseTs(ref.ts), model::parseTs(ref.threadTs));
-                break;
+        // Without Shell's link router (message-only test contexts), keep the
+        // local in-workspace jump for a labelled permalink. Shell installs
+        // ctx.openLink, so real clicks go through its workspace/membership
+        // resolution and browser fallback instead.
+        if (!ctx.openLink) {
+            const mrkdwn::MessageRef ref = mrkdwn::parseMessageLink(tg.data);
+            if (ref.valid() && ctx.openMessage && sameWorkspaceHost(ctx.store(), ref.host)) {
+                const model::ConvRef c = ctx.store().findConversation(ref.conv);
+                if (c != model::kNoConv) {
+                    ctx.openMessage(c, model::parseTs(ref.ts), model::parseTs(ref.threadTs));
+                    break;
+                }
             }
         }
         openLink(ctx, tg.data, w, at);

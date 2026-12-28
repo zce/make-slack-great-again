@@ -1325,8 +1325,6 @@ Shell::Shell(
         installShortcut(Id(size_t(Id::SwitchWorkspace1) + i), [this, i] {
             switchToWorkspaceIndex(i);
         });
-    installShortcut(Id::PreviousUnread, [this] { navigateUnread(false); });
-    installShortcut(Id::NextUnread, [this] { navigateUnread(true); });
     installShortcut(Id::JumpToUnread, [this] { jumpToUnread(); });
     _shortcutIds.push_back(win.addShortcut(plat::Key::Tab, 0, [this] { focusPane(false); }));
     _shortcutIds.push_back(
@@ -2573,17 +2571,6 @@ NavLocation Shell::here(ConvRef conv) const {
 // Follow the Sidebar's existing section and row sort, not the last-opened
 // history. Opening a conversation uses the normal reading behavior; this
 // shortcut never calls markRead itself.
-void Shell::navigateUnread(bool next) {
-    if (!_signedIn || topDialog() || _settingsDlg || _win.topPopup())
-        return;
-    if (View *f = _win.focusView(); f && f->role() == Role::TextInput &&
-        !_composer->isAncestorOf(f) && !_thread->composer->isAncestorOf(f))
-        return;
-    const ConvRef target = _sidebar->adjacentUnread(_current, next);
-    if (target != kNoConv)
-        open(target);
-}
-
 void Shell::jumpToUnread() {
     if (!_signedIn || _current == kNoConv || topDialog() || _settingsDlg || _win.topPopup())
         return;
@@ -2867,8 +2854,14 @@ void Shell::typeIntoComposer(const Event &e) {
 
 bool Shell::moveInSidebar(const Event &e) {
     using shortcuts::Id;
-    const bool prev = shortcuts::matches(Id::PrevConversation, e);
-    const bool next = !prev && shortcuts::matches(Id::NextConversation, e);
+    const bool prevPlain  = shortcuts::matches(Id::PrevConversation, e);
+    const bool nextPlain  = !prevPlain && shortcuts::matches(Id::NextConversation, e);
+    const bool prevUnread = !prevPlain && !nextPlain && shortcuts::matches(Id::PrevUnread, e);
+    const bool nextUnread =
+        !prevPlain && !nextPlain && !prevUnread && shortcuts::matches(Id::NextUnread, e);
+    const bool prev   = prevPlain || prevUnread;
+    const bool next   = nextPlain || nextUnread;
+    const bool unread = prevUnread || nextUnread;
     // A menu, a picker, the @ list or a dialog keeps its arrows.
     if ((!prev && !next) || !_signedIn || _win.topPopup() || settingsOverWindow())
         return false;
@@ -2876,6 +2869,14 @@ bool Shell::moveInSidebar(const Event &e) {
     if (View *f = _win.focusView(); f && f->role() == Role::TextInput &&
         !_composer->isAncestorOf(f) && !_thread->composer->isAncestorOf(f))
         return false;
+    if (unread) {
+        // Includes unread rows hidden inside collapsed sections; wraps at
+        // either end through the same Sidebar ordering.
+        const ConvRef target = _sidebar->adjacentUnread(_current, next);
+        if (target != kNoConv)
+            open(target);
+        return true;
+    }
     const std::vector<ConvRef> order = _sidebar->order();
     if (order.empty())
         return true;
@@ -5683,7 +5684,7 @@ void Shell::openSettingsPage(uint8_t page) {
 
 #ifdef MSGA_SELF_UPDATE
 void Shell::checkForUpdates() {
-    openSettingsPage(uint8_t(settings::SettingsDialog::Page::System));
+    openSettingsPage(uint8_t(settings::SettingsDialog::Page::About));
     if (_updater && !_updater->busy())
         _updater->checkNow(); // the page shows it from Started on
 }
@@ -5831,7 +5832,9 @@ void Shell::applySettings() {
         _tray.reset();
     }
     _lastTray = -1; // the tray picture may have changed
-    _ctx.app.platform().setBadgePermissionPromptEnabled(_settings.notifications);
+    // Badges are independent of desktop alerts: the Dock badge needs its own
+    // permission prompt even when notifications are turned off.
+    _ctx.app.platform().setBadgePermissionPromptEnabled(true);
     updateAttention();
 }
 

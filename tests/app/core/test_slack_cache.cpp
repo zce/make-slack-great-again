@@ -354,6 +354,102 @@ TEST("slack cache: files from an older cache still open their Slack page") {
     wipe();
 }
 
+TEST("slack cache: reads upstream positional records and legacy fork records") {
+    wipe();
+    const std::string dir = cacheDir();
+    const Ts          root = 1700000100000000;
+    const Ts          bcast = 1700000200000000;
+    // Upstream roster record: extShared in flags bit 4, workflows last.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C1","general","",0,"",[],1,0,0,0,0,12,0,"","","",[["evt","Workflow title"]]]]})"
+    ));
+    // Upstream message: call fields, then broadcastRoot, no fork trailer.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "messages/C1.json"),
+        R"({"v":1,"more":false,"m":[[1700000200000000,0,0,"UMIRA","",0,"hi",0,[],[],["thread_broadcast","","",[],[],[],"",[],[],0,0,0,"call-1","Zoom","555","",[],0,0,1,1700000100000000]]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef c = s.findConversation("C1");
+        REQUIRE(c != kNoConv);
+        CHECK(s.conversation(c).extShared.has_value());
+        CHECK(s.conversation(c).extShared.value_or(false));
+        REQUIRE(s.conversation(c).featuredWorkflows.size() == 1);
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].trigger, "evt");
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].title, "Workflow title");
+        REQUIRE(wc.loadMessages(c) != 0);
+        REQUIRE(s.conversation(c).messages.size() == 1);
+        const model::Message &m = s.conversation(c).messages[0];
+        CHECK(m.ts == bcast);
+        CHECK(m.threadTs == root);
+        CHECK(m.isBroadcast());
+        REQUIRE(m.extra);
+        CHECK_STR(m.extra->call.id, "call-1");
+        CHECK_STR(m.extra->call.name, "Zoom");
+        wc.close(false);
+    }
+    wipe();
+    // Legacy fork record: shared byte before workflows; fork fields before call.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C2","random","",0,"",[],1,0,0,0,0,4,0,"","","",2,[["evt2","Second"]]]]})"
+    ));
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "messages/C2.json"),
+        R"({"v":1,"more":false,"m":[[1700000300000000,0,0,"UMIRA","",0,"old",0,[],[],["","","",[],[],[],"",[],[],0,0,0,"[]",1,"parent","UMIRA","oldcall","Old call","id","",[],0,0,0],2,"req","err"]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef c = s.findConversation("C2");
+        REQUIRE(c != kNoConv);
+        CHECK(s.conversation(c).extShared.has_value());
+        CHECK(s.conversation(c).extShared.value_or(false));
+        REQUIRE(s.conversation(c).featuredWorkflows.size() == 1);
+        CHECK_STR(s.conversation(c).featuredWorkflows[0].title, "Second");
+        REQUIRE(wc.loadMessages(c) != 0);
+        REQUIRE(s.conversation(c).messages.size() == 1);
+        const model::Message &m = s.conversation(c).messages[0];
+        CHECK(m.delivery == model::DeliveryState::Failed);
+        CHECK_STR(m.sendId, "req");
+        CHECK_STR(m.sendError, "err");
+        REQUIRE(m.extra);
+        CHECK_STR(m.extra->sendBlocks, "[]");
+        CHECK(m.extra->sendBroadcast);
+        CHECK_STR(m.extra->threadParentText, "parent");
+        CHECK_STR(m.extra->call.id, "oldcall");
+        wc.close(false);
+    }
+    wipe();
+    // Early upstream records: extShared in the flags word, with neither the
+    // featured-workflows array nor the fork trailing shared byte.
+    REQUIRE(file::writeAtomic(
+        file::join(dir, "roster.json"),
+        R"({"v":1,"c":[["C3","external","",0,"",[],1,0,0,0,0,12,0,"","",""],["C4","internal","",0,"",[],1,0,0,0,0,4,0,"","",""]]})"
+    ));
+    {
+        model::Store s;
+        cache::WorkspaceCache wc(app(), s, dir);
+        REQUIRE(wc.load(nullptr));
+        const ConvRef ext = s.findConversation("C3");
+        REQUIRE(ext != kNoConv);
+        REQUIRE(s.conversation(ext).extShared.has_value());
+        CHECK(s.conversation(ext).extShared.value());
+        CHECK(s.conversation(ext).featuredWorkflows.empty());
+        const ConvRef in = s.findConversation("C4");
+        REQUIRE(in != kNoConv);
+        REQUIRE(s.conversation(in).extShared.has_value());
+        CHECK_FALSE(s.conversation(in).extShared.value());
+        CHECK(s.conversation(in).featuredWorkflows.empty());
+        wc.close(false);
+    }
+    wipe();
+}
+
 TEST("slack cache: a thread turned off by hand stays off after a restart") {
     if (!haveServer())
         return;
@@ -1361,6 +1457,103 @@ TEST("slack cache: optimistic saved items survive the first saved.list after a w
         const auto *rm = third.store.findSaved(c, reminder);
         REQUIRE(rm);
         CHECK(rm->fired);
+    }
+    wipe();
+}
+
+namespace {
+
+// Remove one top-level key (with its array/object value) from compact JSON.
+std::string dropJsonKey(std::string text, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\":";
+    const size_t      pos    = text.find(needle);
+    if (pos == std::string::npos)
+        return text;
+    size_t i     = pos + needle.size();
+    int    depth = 0;
+    bool   inStr = false, esc = false;
+    size_t end = i;
+    for (; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (ch == '\\')
+                esc = true;
+            else if (ch == '"')
+                inStr = false;
+            continue;
+        }
+        if (ch == '"') {
+            inStr = true;
+            continue;
+        }
+        if (ch == '[' || ch == '{')
+            ++depth;
+        else if (ch == ']' || ch == '}') {
+            --depth;
+            if (depth == 0) {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+    size_t start = pos, after = end;
+    while (after < text.size() && (text[after] == ' ' || text[after] == '\n'))
+        ++after;
+    if (after < text.size() && text[after] == ',') {
+        ++after;
+        while (after < text.size() && (text[after] == ' ' || text[after] == '\n'))
+            ++after;
+    } else {
+        while (start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\n'))
+            --start;
+        if (start > 0 && text[start - 1] == ',')
+            --start;
+    }
+    text.erase(start, after - start);
+    return text;
+}
+
+} // namespace
+
+TEST("slack cache: a legacy saved list is the baseline for saved.list reconciliation") {
+    if (!haveServer())
+        return;
+    wipe();
+    const Ts ts = model::parseTs("1800000000.000100");
+    {
+        Env e;
+        set(R"({"saved.list": {"ok": true, "saved_items": [
+                  {"item_type": "message", "item_id": "C1", "ts": "1800000000.000100",
+                   "date_due": 0, "date_created": 1}]}})");
+        REQUIRE(e.connect());
+        const ConvRef c = e.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(pumpUntil([&] { return e.store.findSaved(c, ts) != nullptr; }, 5000));
+        fakeslack::pumpFor(100);
+    }
+    const std::string metaPath = file::join(cacheDir(), "meta.json");
+    std::string       meta;
+    REQUIRE(file::readAll(metaPath, &meta));
+    REQUIRE(meta.find("\"savedServer\"") != std::string::npos);
+    const std::string legacy = dropJsonKey(meta, "savedServer");
+    REQUIRE(legacy.find("\"savedServer\"") == std::string::npos);
+    REQUIRE(file::writeAtomic(metaPath, legacy));
+    {
+        Env again(false);
+        REQUIRE(again.warm);
+        const ConvRef c = again.conv("C1");
+        REQUIRE(c != kNoConv);
+        REQUIRE(again.store.findSaved(c, ts) != nullptr);
+        const int before = count("saved.list");
+        set(R"({"saved.list": {"ok": true, "saved_items": []}})");
+        REQUIRE(again.connect());
+        REQUIRE(pumpUntil([&] { return count("saved.list") > before; }, 5000));
+        REQUIRE(pumpUntil([&] { return again.store.findSaved(c, ts) == nullptr; }, 5000));
+        fakeslack::pumpFor(100);
+        CHECK(again.store.findSaved(c, ts) == nullptr);
+        CHECK(again.store.reminderAt(c, ts) == 0);
     }
     wipe();
 }

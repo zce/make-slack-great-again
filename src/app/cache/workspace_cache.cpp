@@ -98,6 +98,19 @@ public:
     void     close();
     // A part that may be absent (null): true if present.
     bool     optional(bool present);
+    // Reading only: fields left at the current level and whether the next one
+    // is an array (used to recognise older positional record layouts).
+    size_t   remaining() const {
+        const Level &l = _stack.back();
+        size_t       n = 0;
+        for (auto it = l.it; it != l.end; ++it)
+            ++n;
+        return n;
+    }
+    bool nextIsArray() const {
+        const Level &l = _stack.back();
+        return l.it != l.end && (*l.it).isArray();
+    }
 
 private:
     struct Level {
@@ -370,7 +383,37 @@ void fields(IO &io, model::Message &m) {
     records(io, m.reactions);
     if (io.optional(m.extra != nullptr)) {
         model::MessageExtras &x = m.extras();
-        io.open(0);
+        // Positional layouts read here, in order of field count:
+        //   13/21: upstream (… call, broadcastRoot). 13 predates call cards.
+        //   14/16/24/25: earlier fork (send fields before call; inviter last).
+        //   26: canonical (upstream prefix, MSGA fields appended).
+        // New fields are appended; the reader keeps old records readable.
+        const size_t count = io.open(0);
+        enum class Layout { Upstream, ForkOld, Canonical };
+        Layout layout = Layout::Canonical;
+        if (io.reading()) {
+            if (count == 13 || count == 21)
+                layout = Layout::Upstream;
+            else if (count == 14 || count == 16 || count == 24 || count == 25)
+                layout = Layout::ForkOld;
+        }
+        const auto callFields = [&io, &x] {
+            io.str(x.call.id);
+            io.str(x.call.name);
+            io.str(x.call.displayId);
+            io.str(x.call.icon);
+            users(io, x.call.people);
+            io.num(x.call.startSec);
+            io.num(x.call.endSec);
+            io.flags({&x.call.ended, &x.call.peopleKnown});
+        };
+        const auto legacyBroadcast = [&m, &x](Ts root) {
+            if (root && !m.threadTs) {
+                m.threadTs = root;
+                if (x.subtype.empty())
+                    x.subtype = "thread_broadcast";
+            }
+        };
         io.str(x.subtype);
         io.str(x.botName);
         io.str(x.botAvatar);
@@ -379,30 +422,40 @@ void fields(IO &io, model::Message &m) {
         records(io, x.blocks);
         io.str(x.botId);
         records(io, x.buttons);
-        // A huddle_thread's summary ("hu"); the name line follows
-        // the locale when it is drawn.
         users(io, x.huddle.attendees);
         io.num(x.huddle.startSec);
         io.num(x.huddle.endSec);
         io.flags({&x.huddle.ended});
-        io.str(x.sendBlocks);
-        io.flags({&x.sendBroadcast});
-        // Appended for backward-compatible reads: a thread_broadcast's parent
-        // preview survives a restart until history refreshes it.
-        io.str(x.threadParentText);
-        io.user(x.threadParentUser);
-        // A call block's call.
-        io.str(x.call.id);
-        io.str(x.call.name);
-        io.str(x.call.displayId);
-        io.str(x.call.icon);
-        users(io, x.call.people);
-        io.num(x.call.startSec);
-        io.num(x.call.endSec);
-        io.flags({&x.call.ended, &x.call.peopleKnown});
-        // Appended for backward-compatible reads: an invited channel_join's
-        // inviter survives a restart until history refreshes it.
-        io.user(x.inviter);
+        if (layout == Layout::Upstream) {
+            if (count == 21)
+                callFields();
+            Ts root = 0;
+            io.num(root);
+            if (io.reading())
+                legacyBroadcast(root);
+        } else if (layout == Layout::ForkOld) {
+            io.str(x.sendBlocks);
+            io.flags({&x.sendBroadcast});
+            if (count >= 16) {
+                io.str(x.threadParentText);
+                io.user(x.threadParentUser);
+            }
+            if (count >= 24)
+                callFields();
+            if (count >= 25)
+                io.user(x.inviter);
+        } else {
+            callFields();
+            Ts root = m.isBroadcast() ? m.threadTs : 0;
+            io.num(root);
+            if (io.reading())
+                legacyBroadcast(root);
+            io.str(x.sendBlocks);
+            io.flags({&x.sendBroadcast});
+            io.str(x.threadParentText);
+            io.user(x.threadParentUser);
+            io.user(x.inviter);
+        }
         io.close();
     }
     // Appended for backward-compatible reads of existing message cache records.
@@ -425,29 +478,55 @@ void fields(IO &io, model::Conversation &c) {
     io.num(c.lastRead);
     io.num(c.latest);
     io.cursors(false);
-    io.flags({&c.starred, &c.muted, &c.member});
+    // The upstream flag keeps extShared for upstream readers; MSGA adds the
+    // trailing tri-state byte so "unknown internal/external" stays distinct.
+    bool sharedFlag = c.extShared.value_or(false);
+    io.flags({&c.starred, &c.muted, &c.member, &sharedFlag});
     io.byte(reinterpret_cast<uint8_t &>(c.notify));
     io.str(c.canvasTitle);
     io.str(c.localName);
     io.str(c.canvasId);
-    // Trailing optional tri-state: 0 = unknown (including older cache
-    // records), 1 = known internal, 2 = Slack Connect. No cache version bump.
-    uint8_t shared = !c.extShared ? 0 : *c.extShared ? 2 : 1;
-    io.byte(shared);
-    if (io.reading())
-        c.extShared = shared == 0 ? std::nullopt : std::optional<bool>(shared == 2);
-    // Featured workflows: [trigger, title] each (their descriptions are
-    // looked up again). Appended after extShared so older records still read.
-    const size_t n = io.open(c.featuredWorkflows.size());
-    if (io.reading())
-        c.featuredWorkflows.resize(n);
-    for (model::WorkflowLink &w : c.featuredWorkflows) {
-        io.open(2);
-        io.str(w.trigger);
-        io.str(w.title);
+    const auto workflows = [&io, &c] {
+        const size_t n = io.open(c.featuredWorkflows.size());
+        if (io.reading())
+            c.featuredWorkflows.resize(n);
+        for (model::WorkflowLink &w : c.featuredWorkflows) {
+            io.open(2);
+            io.str(w.trigger);
+            io.str(w.title);
+            io.close();
+        }
         io.close();
+    };
+    // Upstream and canonical records put the workflows array next; earlier
+    // fork records put the shared byte first.
+    if (io.reading() && !io.nextIsArray()) {
+        // Earlier fork records put the tri-state shared byte before workflows;
+        // older upstream records had neither and must keep the boolean flags
+        // bit they already read.
+        if (io.remaining() > 0) {
+            uint8_t shared = 0;
+            io.byte(shared);
+            c.extShared = shared == 0 ? std::nullopt : std::optional<bool>(shared == 2);
+        } else {
+            c.extShared = sharedFlag;
+        }
+        workflows();
+    } else {
+        if (io.reading())
+            c.extShared = sharedFlag;
+        workflows();
+        if (io.reading()) {
+            if (io.remaining() > 0) {
+                uint8_t shared = 0;
+                io.byte(shared);
+                c.extShared = shared == 0 ? std::nullopt : std::optional<bool>(shared == 2);
+            }
+        } else {
+            uint8_t shared = !c.extShared ? 0 : *c.extShared ? 2 : 1;
+            io.byte(shared);
+        }
     }
-    io.close();
 }
 
 // ── Files ───────────────────────────────────────────────────────────────────

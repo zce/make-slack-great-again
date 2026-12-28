@@ -46,16 +46,6 @@ bool init(std::string *error);
 // Frees every loaded face and file mapping (text::shutdown).
 void shutdown();
 
-// Installed non-colour families, as the fonts spell them, in stable
-// case-insensitive alphabetical order.
-std::vector<std::string> uiFamilies();
-// The family the UI uses when none is set.
-std::string              defaultUiFamily();
-// Empty or unavailable selects the default. True when the selection changed.
-// Call before creating views (existing layouts cannot change fonts in place).
-bool setUiFamily(std::string_view family);
-bool setMonoFamily(std::string_view family);
-
 // The UI family (or mono when s.mono) in the requested weight/italic, at
 // the optical size for s.size.
 FontKey primary(const Style &s);

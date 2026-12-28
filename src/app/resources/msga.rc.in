@@ -20,7 +20,7 @@
 // browser). The static link pulls winpthread in via --whole-archive, which used
 // to drag its VERSION resource along too — two VERSION resources at id 1 / lang
 // 0x409 made windres' .rsrc merge fail with "duplicate leaf: type VERSION".
-// The old release-windows.sh stripped the pure-resource member from
+// Earlier release tooling stripped the pure-resource member from
 // libwinpthread.a before linking; a static winpthread link needs the same.
 IDI_ICON1 ICON "@MSGA_ICON_PATH@"
 

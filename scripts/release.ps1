@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 # Release build of msga on Windows -> build-release\msga.exe, one self-contained
-# exe like scripts/release-windows.sh cross-compiles (MSGA_STATIC: the GCC
-# runtime linked in; FreeType/HarfBuzz built by msga's CMake). The Windows twin
+# exe (MSGA_STATIC: the GCC runtime linked in; FreeType/HarfBuzz built by
+# msga's CMake). The Windows twin
 # of release.sh. MSYS2 mingw64 GCC, see msys2.ps1.
 # Usage:
 #   scripts\release.ps1        # MinSizeRel, stripped

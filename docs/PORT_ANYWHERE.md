@@ -179,7 +179,7 @@ onto the contract per port:
 
 ## 10. Shipping it
 
-When the port runs: a release script that builds the archive into `dist/`
-with its `.manifest`, its entry in `scripts/publish-release.sh`, the download
-in `website/deploy.sh` and on the website's download section, a badge in the
-README, and its scripts and docs in `scripts/sync-to-public.sh`.
+When the port runs: add its build and package script to the fork's CI/release
+workflow, publish the artifact and checksums from a verified run, and document
+the runtime packages and download in the README and website (upstream's
+release-publishing scripts are not part of this fork).

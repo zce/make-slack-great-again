@@ -251,7 +251,7 @@ public:
     virtual void         setPresence(bool away, Done done) { (void)away, (void)done; }
     // The presence link: a connection the app holds so
     // the service counts it as a running client — Slack shows you active
-    // only while one is up. Settings → System → Presence, in its order.
+    // only while one is up. Settings → General → Presence, in its order.
     enum class PresenceMode : uint8_t {
         WhileRunning, // held as long as the app runs
         WhileUsing,   // dropped after 30 minutes without input

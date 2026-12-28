@@ -629,6 +629,12 @@ QuickSwitcher::QuickSwitcher(
                 highlight((_current + (e.key == plat::Key::Down ? 1 : n - 1)) % n);
             return true;
         }
+        if (e.key == plat::Key::PageUp || e.key == plat::Key::PageDown) {
+            if (!_list->visible() || !_list->canScroll())
+                return false;
+            Event page = e;
+            return _list->onEvent(page);
+        }
         if (e.key == plat::Key::Enter || e.key == plat::Key::KpEnter) {
             choose(_current);
             return true;

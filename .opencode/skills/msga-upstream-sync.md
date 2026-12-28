@@ -7,7 +7,7 @@ description: Repeatedly integrate upstream improvements into MSGA while preservi
 
 ## 1. Mission
 
-This workflow exists to keep MSGA close to upstream while preserving the product behavior and UI decisions already established in the fork.
+This workflow exists to keep MSGA close to upstream while preserving the product behavior and UI decisions already established in the fork. The long-term decisions and divergence boundaries are recorded in `docs/FORK_DECISIONS.md`; this Skill owns the synchronization method, judgment principles and verification workflow.
 
 **Integration is the objective, not a decision to be reconsidered on every run.**
 
@@ -71,56 +71,33 @@ Do not redesign existing MSGA UI, interaction patterns, navigation, keyboard beh
 
 A difference in source code is not automatically a product decision. Treat a fork difference as intentional when supported by explicit user direction, project documentation, a deliberate fork-specific change, or tests that encode the established behavior. Otherwise prefer the upstream implementation.
 
-## 4. Established MSGA product contracts
+## 4. Product decisions and fork boundaries
 
-These rules are not optional and must be checked after every merge.
+The authoritative long-term MSGA product decisions, removed scope, retained
+differences and conditions for revisiting them live in
+`docs/FORK_DECISIONS.md`. Read that document in full before applying this
+workflow in either mode, together with the current code, tests and history.
 
-### Product scope
-
-- Do not reintroduce Claude Code, Claude-specific UI, agent sessions, agent-only workflows, voice features or other functionality deliberately removed from MSGA.
-- Do not restore their dependencies, backend hooks, settings, generated assets, tests, menu entries or configuration.
-- Preserve useful functionality that remains in MSGA, including Summary down.
-- Do not remove unrelated upstream improvements merely because the same upstream change also touched removed functionality.
-
-### Existing UI and interaction decisions
-
-- Preserve the current MSGA window chrome, titlebar, sidebar/activity layout, message pane, visual hierarchy, spacing, typography, scrolling and interaction decisions.
-- Upstream UI changes to an existing MSGA surface must be adapted to the current MSGA design, not copied as a redesign.
-- Preserve existing menu grouping, ordering and shortcut decisions unless an explicitly accepted upstream capability can be inserted without changing those decisions.
-- Adopt compatible new upstream UI capabilities using MSGA's existing visual language.
-
-### Sidebar
-
-- VIP unreads remain pinned in their established position and cannot be collapsed.
-- Preserve collapsed-unreads reveal behavior: opening a conversation already revealed inside a collapsed section must not expand the entire section. Expand only when the target row is actually not visible.
-- Preserve custom sections, drag/drop behavior, workspace-specific section ordering and workspace-specific collapse preferences.
-- Adopt upstream's keyed collapse persistence and lifecycle where possible; extend cleanup to cover MSGA-specific preferences.
-- Adopt upstream Drafts behavior. Drafts remain in the upstream-defined fixed position below VIP unreads and do not become draggable or part of the manual section order.
-- Adopt compatible unread-only scope settings for custom and starred sections.
-- Adopt the upstream DMs/External-first setting. An explicitly customized per-workspace manual order takes precedence; the upstream setting controls the default order when no manual order exists. Provide a clear reset-to-default path if required for the setting to take effect on a customized order, using the existing MSGA UI conventions.
-
-### Messages
-
-- Adopt upstream message and thread capabilities, including thread-aware Mark unread, where compatible.
-- Preserve MSGA's existing message-menu grouping and placement.
-- Preserve Summary down and its behavior/tests.
-- Preserve fork-specific message navigation, jump targets, unread positioning and lazy-loading behavior while incorporating upstream fixes.
-- Adopt compatible file-hover reaction behavior without restoring agent-session visibility rules.
-
-### Notifications
-
-- Preserve MSGA notification persistence, deduplication, retention and click-routing behavior.
-- Adopt upstream read-state notification withdrawal for ordinary message notifications.
-- Preserve independent huddle and reminder lifecycles. Reading a message must not incorrectly withdraw huddle or reminder notifications.
-- Never restore removed watched-thread or agent notification hooks.
-
-### Versioning and releases
-
-- The integer MSGA_VERSION in version.cmake represents the upstream application/runtime compatibility version. Follow upstream changes to this value during synchronization.
-- Fork GitHub Release tags use an independent SemVer sequence. Do not use MSGA_VERSION as the fork release number and do not change it merely to publish a fork release.
-- Keep MSGA_SELF_UPDATE disabled.
-- Preserve fork-specific CI, release provenance checks, artifact validation and manual release workflow.
-- Do not import upstream release automation in a way that weakens fork release safeguards.
+- Treat documented MSGA decisions as invariants. Preserve the documented
+  behavior and adapt upstream implementation with the smallest necessary
+  difference.
+- Adopt compatible upstream behavior and implementation by default. Prefer
+  upstream over a duplicate fork implementation and retire obsolete fork code
+  when it no longer serves a documented decision.
+- `OMIT-REMOVED-SCOPE` applies only to scope explicitly recorded as removed in
+  `docs/FORK_DECISIONS.md`. Keep unrelated improvements from the same upstream
+  change group.
+- A difference in source code is not automatically a product decision. If the
+  decisions document is silent, follow upstream's behavior and defaults instead
+  of inventing a new product decision.
+- If code, tests or upstream evolution show that a documented decision is
+  stale, incorrect or less capable than an upstream alternative, do not
+  silently preserve or ignore it: collect the evidence, update behavior/tests
+  and `docs/FORK_DECISIONS.md` together within the active Command's authority.
+- Keep `docs/FORK_DECISIONS.md` concise and current. Add or update entries
+  only for long-term product behavior or system constraints, not for
+  implementation-only changes; re-evaluate entries when upstream covers the
+  same capability.
 
 ## 5. Default treatment of upstream changes
 
@@ -411,7 +388,7 @@ Creating the Draft PR is not the end of integration. Keep ownership until every 
 - **Respect permissions and timeouts.** If logs, checks or reruns are unavailable due to permissions, report the exact limitation and leave the PR Draft. Respect each workflow's configured timeout; if a run exceeds it plus a reasonable reporting grace period, capture its state and treat it as blocked rather than silently abandoning it.
 - **Revalidate after every push.** Re-read the PR and its latest head SHA, then repeat the full check-set discovery. Do not carry forward results from superseded commits.
 
-The current CI workflow includes Ubuntu GCC test/build validation, Ubuntu Clang compile validation and Windows MinGW build validation. The memory workflow runs an ASan/LSan test and soak on pull requests. This is a current snapshot, not a permanent check list; workflow files and actual PR checks are the source of truth.
+CI and memory validation jobs are defined in `.github/workflows/` and their current pipeline is documented in `README.md#ci`. Inspect the actual workflow triggers, conditions and PR check set for the current revision; do not rely on a hardcoded job list.
 
 ## 13. Final report
 

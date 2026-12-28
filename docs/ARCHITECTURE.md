@@ -2,7 +2,8 @@
 
 This document records the current ownership model and the event paths that are
 easy to break when changing the Slack client. It describes the implementation,
-not an aspirational rewrite.
+not an aspirational rewrite. Fork product decisions and divergence boundaries
+are recorded separately in [FORK_DECISIONS.md](FORK_DECISIONS.md).
 
 ## Module map
 
@@ -176,9 +177,9 @@ Regression coverage lives in `tests/app/core/test_slack*`,
 - `shell_notify.cpp` owns notification policy, deduplication, click routes and
   their persistence. Its numbered writes are serialized so older background
   work cannot overwrite a newer notification snapshot.
-- `llm/wire.{h,cpp}` shapes protocol requests and parses provider responses;
-  `llm/server_url.{h,cpp}` owns custom-server URL normalization and the
-  cleartext-key warning policy. Neither changes summary instructions.
+- `llm/wire.{h,cpp}` shapes protocol requests, parses provider responses
+  and owns custom-server URL normalization and the cleartext-key warning
+  policy. It does not change summary instructions.
 - `llm/discussion_summary.cpp` bounds and formats the transcript separately
   from prompt assembly. Prompt wording and transcript truncation are part of
   the existing behavior, not cleanup opportunities to change implicitly.
@@ -218,7 +219,7 @@ Regression coverage lives in `tests/app/core/test_slack*`,
   keep this owner and avoid exposing its state outside the Slack implementation.
 - Workspace cache write queue and disk mutex are intentional: they prevent a
   cache wipe racing a worker write and recreating signed-out data.
-- Legacy importer remains because it migrates user settings and caches.
+- The temporary importer for pre-settings versions and the handoff to pre-instance-IPC builds were retired with upstream's legacy cleanup; credentials still use base/old_settings.
 - No dependency was removed solely because its name looked related to a removed
   feature; audio, spell, text and TLS libraries still back retained behavior.
 
@@ -245,7 +246,8 @@ Regression coverage lives in `tests/app/core/test_slack*`,
 - The Linux release remains dynamically linked to the Ubuntu 24.04 runtime;
   `DEPENDENCIES.txt` records the resolved libraries, which are supplied by the
   distribution and not redistributed. The Windows release statically links its
-  MinGW runtime and is checked for runtime DLL imports.
+  MinGW runtime and is checked for MinGW runtime and bundled font/compression
+  DLL imports.
 - `LICENSE` and `THIRD_PARTY_LICENSES` are published with every release and
   installed by the Nix package. `tests/workflows/test_dependency_licenses.py`
   guards version, hash and notice consistency.

@@ -1539,30 +1539,31 @@ size_t Store::trimHistory(ConvRef ref, size_t keep, Ts quietBefore, std::vector<
     if (ref >= _convs.size())
         return 0;
     Conversation &c = _convs[ref];
-    for (const Message &m : c.messages)
-        if (m.pending)
-            return 0;
-    for (const Thread &t : c.threads)
-        for (const Message &m : t.replies)
-            if (m.pending)
-                return 0;
     // The newest `keep`, and every unread one (what the counts are read from).
     const auto firstUnread = std::upper_bound(
         c.messages.begin(), c.messages.end(), c.lastRead, [](Ts t, const Message &m) {
             return t < m.ts;
         }
     );
-    const size_t cut = std::min(
+    size_t cut = std::min(
         c.messages.size() > keep ? c.messages.size() - keep : 0,
         size_t(firstUnread - c.messages.begin())
     );
+    // Never drop a provisional/pinned/saved message, or anything after it:
+    // reclaim only the unprotected prefix. Threads keep their own protected
+    // replies/root through threadReclaimable below.
+    for (size_t i = 0; i < cut; ++i)
+        if (historyProtected(c.messages[i])) {
+            cut = i;
+            break;
+        }
     const Ts oldestKept =
         cut < c.messages.size() ? c.messages[cut].ts : std::numeric_limits<Ts>::max();
     // Threads of older roots go once quiet; a moving one stays.
     size_t     gone  = 0;
     const auto quiet = [&](const Thread &t) {
         const Ts newest = t.replies.empty() ? t.root : t.replies.back().ts;
-        return t.root < oldestKept && newest < quietBefore;
+        return t.root < oldestKept && newest < quietBefore && threadReclaimable(t);
     };
     std::erase_if(c.threads, [&](Thread &t) {
         if (!quiet(t))

@@ -422,11 +422,30 @@ private:
     // The DM read-cursor sweeps (the DM activity sweep, resyncUnreads;
     // slack_backend.cpp): which conversations, and one conversations.info
     // on the paced lane (null: it failed; channel_not_found marks it dead).
+    // The callback also receives the unread-mark epochs captured when the
+    // request was issued, so an answer started before the local Mark unread
+    // or its confirmation cannot move that cursor.
     std::vector<std::string> directConversationIds() const;
-    void sweepInfo(const std::string &id, prim::Fn<void(model::Conversation *info)> done);
+    void sweepInfo(
+        const std::string &id,
+        prim::Fn<void(model::Conversation *info, uint64_t markEpoch, uint64_t confirmEpoch)> done
+    );
     // Merge an authoritative DM snapshot without losing live messages received
     // after the snapshot was taken.
-    void reconcileDirectConversation(const std::string &id, const model::Conversation &info);
+    void reconcileDirectConversation(
+        const std::string &id,
+        const model::Conversation &info,
+        uint64_t                    markEpochAtStart,
+        uint64_t                    confirmEpochAtStart
+    );
+    // Whether this conversations.info answer started before the local Mark
+    // unread or before its write was confirmed.
+    bool directConversationHeld(
+        const std::string &id, uint64_t markEpochAtStart, uint64_t confirmEpochAtStart
+    ) const;
+    // Release the local Mark-unread hold once an authoritative answer has read
+    // through both the mark target and every known message.
+    void releaseDirectConversationHold(const std::string &id, model::Ts lastRead, model::Ts covered);
     // A read call — or a write that is safe to repeat — with rate limits,
     // lost connections and transient errors waited out; background: the
     // paced 1.2 s lane, which holds while a Normal call is outstanding.

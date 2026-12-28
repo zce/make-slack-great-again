@@ -1852,7 +1852,7 @@ TEST("store: trimHistory keeps the newest and every unread, drops quiet old thre
     CHECK(r.log.empty());
 }
 
-TEST("store: trimHistory leaves a pending send's conversation alone") {
+TEST("store: trimHistory keeps a pending send and reclaims older history") {
     Fixture              f;
     std::vector<Message> msgs;
     for (Ts t = 1; t <= 100; ++t)
@@ -1862,8 +1862,43 @@ TEST("store: trimHistory leaves a pending send's conversation alone") {
     Message mine = msg(2000, f.me, "sending");
     mine.pending = true;
     f.s.addMessage(f.c, std::move(mine));
-    CHECK(f.s.trimHistory(f.c, 5, 0) == 0);
-    CHECK(f.s.conversation(f.c).messages.size() == 101);
+    CHECK(f.s.trimHistory(f.c, 5, 0) == 96);
+    REQUIRE(f.s.conversation(f.c).messages.size() == 5);
+    CHECK(f.s.conversation(f.c).messages.back().pending);
+}
+
+TEST("store: trimHistory protects failed, uncertain, pinned, saved and pending messages in place") {
+    for (const auto kind : {0, 1, 2, 3, 4}) {
+        Fixture              f;
+        std::vector<Message> msgs;
+        for (Ts t = 1; t <= 100; ++t)
+            msgs.push_back(msg(t * 10, f.mira));
+        if (kind == 0)
+            msgs[49].delivery = DeliveryState::Failed;
+        else if (kind == 1)
+            msgs[49].delivery = DeliveryState::Uncertain;
+        else if (kind == 2)
+            msgs[49].pinned = true;
+        else if (kind == 3)
+            msgs[49].saved = true;
+        else
+            msgs[49].pending = true;
+        f.s.addPage(f.c, std::move(msgs));
+        f.s.markRead(f.c, 1000);
+        // The 49 older messages before the protected one are reclaimable; the
+        // protected message and everything after it stay.
+        CHECK(f.s.trimHistory(f.c, 5, 0) == 49);
+        REQUIRE(f.s.conversation(f.c).messages.size() == 51);
+        CHECK(f.s.conversation(f.c).messages.front().ts == 500);
+        const Message &kept = f.s.conversation(f.c).messages.front();
+        CHECK(
+            kind == 0   ? kept.delivery == DeliveryState::Failed
+            : kind == 1 ? kept.delivery == DeliveryState::Uncertain
+            : kind == 2 ? kept.pinned
+            : kind == 3 ? kept.saved
+                        : kept.pending
+        );
+    }
 }
 
 TEST("store: the idle sweep skips a watched conversation and a short one") {

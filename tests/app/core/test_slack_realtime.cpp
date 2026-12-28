@@ -805,6 +805,31 @@ void setRosterRead(Ts lastRead) {
 
 } // namespace
 
+TEST("slack realtime: a refused Mark unread releases its hold") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    ConvRef c;
+    REQUIRE(setMarkedHold(e, c));
+    script("conversations.mark", R"([{"ok": false, "error": "channel_not_found"}])");
+    e.be->markUnread(c, model::parseTs("1800000000.000200"));
+    REQUIRE(pumpUntil([&] { return count("conversations.mark") >= 1; }, 3000));
+    pumpFor(200);
+    CHECK(e.store.conversation(c).lastRead == model::parseTs("1800000000.000200") - 1);
+    // The failed write no longer blocks an authoritative marked event.
+    REQUIRE(push(envelope(
+        "marked-after-refused-mark",
+        R"({"type":"channel_marked","channel":"C1","ts":"1800000000.000300",)"
+        R"("unread_count_display":0,"mention_count_display":0})"
+    )));
+    REQUIRE(pumpUntil(
+        [&] { return e.store.conversation(c).lastRead == model::parseTs("1800000000.000300"); },
+        3000
+    ));
+}
+
 TEST("slack realtime: a rejected marked event requests roster reconciliation") {
     if (!haveServer())
         return;
@@ -1568,6 +1593,84 @@ TEST("slack realtime: reconnect resync clears DMs read on another client") {
     REQUIRE(pumpUntil([&] { return count("conversations.info") > firstSweep; }, 5000));
     REQUIRE(pumpUntil([&] { return e.store.conversation(dm).lastRead ==
                                     model::parseTs("1700000600.000000"); }, 5000));
+    CHECK(e.store.conversation(dm).unread == 0);
+    CHECK(e.store.conversation(dm).mentions == 0);
+}
+
+TEST("slack realtime: reconnect resync clears a DM read remotely after local Mark unread") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef dm = e.conv("D1");
+    REQUIRE(dm != kNoConv);
+
+    const auto reconnect = [&](int opens) {
+        ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+        REQUIRE(pumpUntil([&] { return count("ws-open") == opens && e.socket->connected(); }));
+    };
+
+    // OAuth initial sweep fills the DM badge. Mark unread locally, wait for
+    // conversations.mark to be confirmed, then have another client read it.
+    reconnect(2);
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).unread == 4; }, 5000));
+    const Ts target = model::parseTs("1700000200.000000");
+    e.be->markUnread(dm, target);
+    REQUIRE(pumpUntil([&] { return count("conversations.mark") >= 1; }, 5000));
+    pumpFor(150); // the confirmation callback has run
+    CHECK(e.store.conversation(dm).lastRead == target - 1);
+    const int firstSweep = count("conversations.info");
+
+    set(R"({"conversations.info?channel=D1": {"ok": true, "channel": {
+        "id": "D1", "is_im": true, "user": "UMIRA",
+        "unread_count": 0, "mention_count": 0,
+        "last_read": "1700000600.000000",
+        "latest": {"ts": "1700000600.000000"}
+    }}})");
+    pumpFor(1400); // the reconnect unread sweep is throttled to two minutes
+    reconnect(3);
+    REQUIRE(pumpUntil([&] { return count("conversations.info") > firstSweep; }, 5000));
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).lastRead ==
+                                    model::parseTs("1700000600.000000"); }, 5000));
+    CHECK(e.store.conversation(dm).unread == 0);
+    CHECK(e.store.conversation(dm).mentions == 0);
+}
+
+TEST("slack realtime: a stale DM conversations.info answer cannot resurrect a local read") {
+    if (!haveServer())
+        return;
+    Env e;
+    REQUIRE(e.connect());
+    REQUIRE(e.live());
+    const ConvRef dm = e.conv("D1");
+    REQUIRE(dm != kNoConv);
+    const auto reconnect = [&](int opens) {
+        ctl("POST", "/_ctl/ws/close", R"({"code": 1001})");
+        REQUIRE(pumpUntil([&] { return count("ws-open") == opens && e.socket->connected(); }));
+    };
+    reconnect(2);
+    REQUIRE(pumpUntil([&] { return e.store.conversation(dm).unread == 4; }, 5000));
+
+    const Ts latest = model::parseTs("1700000500.000000");
+    e.be->markRead(dm, latest);
+    REQUIRE(e.store.conversation(dm).lastRead == latest);
+    CHECK(e.store.conversation(dm).unread == 0);
+
+    // A conversations.info taken before the local read arrives during the
+    // reconnect sweep: it cannot restore the old cursor or the badge.
+    script("conversations.info", R"([{"ok": true, "__delay": 0.5, "channel": {
+        "id": "D1", "is_im": true, "user": "UMIRA",
+        "unread_count": 4, "mention_count": 4,
+        "last_read": "1700000000.000000",
+        "latest": {"ts": "1700000500.000000"}
+    }}])");
+    pumpFor(1400); // the reconnect unread sweep is throttled to two minutes
+    const int before = count("conversations.info");
+    reconnect(3);
+    REQUIRE(pumpUntil([&] { return count("conversations.info") > before; }, 5000));
+    pumpFor(1200); // the delayed stale answer lands
+    CHECK(e.store.conversation(dm).lastRead == latest);
     CHECK(e.store.conversation(dm).unread == 0);
     CHECK(e.store.conversation(dm).mentions == 0);
 }

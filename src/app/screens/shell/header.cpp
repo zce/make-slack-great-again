@@ -450,8 +450,7 @@ void ConvHeader::refresh() {
         a->setBitmap(_avatars.get(u.avatar, 56));
         a->setInitial(u.label());
         // Phantom (yellow) for me while no official client is
-        // connected, and for any peer that can't be reached (an agent
-        // session that is gone: presenceOf).
+        // connected, and for any peer that can't be reached (presenceOf).
         const bool self = c.dmUser == st.me;
         const auto sp   = _ctx.backend().selfPresence();
         a->setPresence(

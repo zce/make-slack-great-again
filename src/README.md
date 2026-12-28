@@ -3,8 +3,9 @@
 msga (native Slack client), built on its own platform layer `plat/`. The
 **first goal is the smallest possible binary and resource use**; every choice
 below serves that. Runtime ownership and event-flow invariants are documented in
-[ARCHITECTURE.md](../docs/ARCHITECTURE.md); fork branch, CI and release policy are
-in the [root README](../README.md#maintaining-this-fork).
+[ARCHITECTURE.md](../docs/ARCHITECTURE.md); fork product decisions and divergence
+boundaries are in [FORK_DECISIONS.md](../docs/FORK_DECISIONS.md); fork branch,
+CI and release policy are in the [root README](../README.md#maintaining-this-fork).
 
 ## Layout
 

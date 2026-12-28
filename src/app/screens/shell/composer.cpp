@@ -1589,7 +1589,8 @@ void Composer::finishSmiley() {
 }
 
 void Composer::finishSmileyAt(uint32_t stop) {
-    // Claude Code prompts are code and paths as often as words: left as typed.
+    // Convert completed smileys only while enabled and not replacing a
+    // selection; pills and code-formatted runs stay as typed below.
     if (!_ctx.smileyToEmoji || _edit->hasSelection())
         return;
     if (!_smileysParsed || _smileyMapParsed != _ctx.smileyMap) { // parsed once per map

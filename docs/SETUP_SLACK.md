@@ -22,7 +22,7 @@ The only trade-off: Slack's instant-push channel isn't available to a browser se
 
 ### The easy way: sign in through a browser
 
-1. In msga, add a Slack workspace (or go to **Settings → System**).
+1. In msga, add a Slack workspace (or go to **Settings → General**).
 2. Choose **Slack session** — it's the default.
 3. Click **Sign in with &lt;your browser&gt;**.
 
@@ -57,7 +57,7 @@ You only need this if browser sign-in isn't available (no supported browser, or 
 - **One cookie covers all your workspaces.** The `d` cookie belongs to your Slack account, so importing it once lets msga connect every workspace you're signed in to.
 - **Logging out rotates it.** If you sign out of Slack in your browser (or change your password), the cookie changes and msga will ask you to import a fresh one.
 - **It's stored locally**, the same way msga stores any other sign-in token — nothing is sent anywhere except Slack.
-- You can switch between session and app-keys mode anytime in **Settings → System**.
+- You can switch between session and app-keys mode anytime in **Settings → General**.
 
 If session sign-in works for you, you're done — you can ignore the rest of this guide.
 
@@ -67,7 +67,7 @@ If session sign-in works for you, you're done — you can ignore the rest of thi
 
 Create your own free Slack app if you want Slack's **instant real-time push** (Socket Mode) rather than polling. It's a one-time setup and completely free.
 
-When you're done you'll have three values. If you build your own msga, drop them into `credentials.cmake` (see [Step 6](#step-6-add-credentials-to-the-build)) and follow the build steps in the [README](../README.md). If you use the prebuilt app and don't want to build, just go to **Settings → System**, pick **Slack app keys**, paste the three values there and click **Save**.
+When you're done you'll have three values. If you build your own msga, drop them into `credentials.cmake` (see [Step 6](#step-6-add-credentials-to-the-build)) and follow the build steps in the [README](../README.md). If you use the prebuilt app and don't want to build, just go to **Settings → General**, pick **Slack app keys**, paste the three values there and click **Save**.
 
 ### Step 1. Create a Slack app
 
@@ -86,7 +86,7 @@ msga://oauth/callback
 ```
 
 This must match the redirect URI the client sends verbatim (see `kOAuthRedirectUri`
-in `src/backend/slack/oauth_flow.h`). Slack accepts this custom app scheme; the
+in `src/app/slack/oauth.h`). Slack accepts this custom app scheme; the
 client receives the callback through its registered `msga://` URL handler.
 
 The **OAuth & Permissions** page has two scope lists: **Bot Token Scopes** and **User Token Scopes**. msga signs you in as *yourself* — it uses a **user token** (`xoxp-…`) only and never a bot token. Set the two lists accordingly.

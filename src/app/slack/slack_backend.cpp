@@ -41,6 +41,13 @@ using model::UserRef;
 
 namespace {
 
+// A message the server can be expected to return in history/thread pages.
+// Local failed/uncertain copies are kept for recovery and must never be
+// treated as server-deleted just because a page does not contain them.
+bool serverCopy(const model::Message &m) {
+    return !m.pending && m.delivery == model::DeliveryState::Confirmed;
+}
+
 // The realtime health check's cadences. The roster reloads every minute
 // only where it is the activity source (no client.counts: OAuth, or counts
 // given up on); with counts it reloads when a snapshot names a conversation
@@ -69,8 +76,7 @@ constexpr int64_t     kScheduledSentSlackMs   = 15'000;     // re-list this long
 constexpr int64_t     kUsersRefreshGapMs      = 24 * 60 * 60'000;
 // Ended statuses (status_expiration): no request, only the Store's clock.
 constexpr int64_t     kStatusSweepGapMs       = 30'000;
-// History no view shows is cut back (Store::trimIdleHistory) this often;
-// threads go once quiet this long.
+// The shell's history budget handles idle retention across attached stores.
 // A VIP list edited in another client (no realtime event reaches a session
 // workspace): rarely changed, so slower than stars and sections.
 constexpr int64_t     kVipsGapMs              = 15 * 60'000;
@@ -564,6 +570,11 @@ struct SlackBackend::Read {
     struct ThreadUnreadPending {
         Ts       target         = 0;
         uint64_t confirmedEpoch = 0;
+        // State before this optimistic mark, restored if the write fails.
+        Ts       prevFloor    = 0;
+        bool     prevHadFloor = false;
+        bool     prevUnread   = false;
+        Ts       prevNewest   = 0;
     };
     std::unordered_map<std::string, ThreadUnreadPending> threadUnreadPending;
     // Per thread, when its last local Mark unread was issued; and globally,
@@ -1748,14 +1759,17 @@ void SlackBackend::Read::enrichDmActivity() {
     const std::vector<std::string> ids       = b.directConversationIds();
     auto                           remaining = std::make_shared<size_t>(ids.size());
     for (const std::string &id : ids)
-        b.sweepInfo(id, [this, id, remaining](model::Conversation *info) {
+        b.sweepInfo(id, [this, id, remaining](
+                            model::Conversation *info, uint64_t markEpochAtStart,
+                            uint64_t confirmEpochAtStart
+                        ) {
             if (--*remaining == 0) { // every call settled: the sweep is done
                 sweepAt = base::nowSecs();
                 extrasChanged();
             }
             if (!info)
                 return;
-            b.reconcileDirectConversation(id, *info);
+            b.reconcileDirectConversation(id, *info, markEpochAtStart, confirmEpochAtStart);
             if (info->latest > 0 && knownEmpty.count(id)) {
                 setKnownEmpty(id, false);
                 unknownZero.erase(id);
@@ -1785,20 +1799,25 @@ std::vector<std::string> SlackBackend::directConversationIds() const {
 // One conversations.info of a sweep, on the paced lane: channel_not_found
 // marks it dead; `done` gets the mapped channel, or null on any failure.
 void SlackBackend::sweepInfo(
-    const std::string &id, prim::Fn<void(model::Conversation *info)> done
+    const std::string &id,
+    prim::Fn<void(model::Conversation *info, uint64_t markEpoch, uint64_t confirmEpoch)> done
 ) {
+    const uint64_t markEpochAtStart    = _read->unreadMarkEpoch;
+    const uint64_t confirmEpochAtStart = _read->unreadMarkConfirmedEpoch;
     _read->call(
         "conversations.info",
         net::formEncode({{"channel", id}}),
-        [this, id, done = std::move(done)](const json::Document &doc, const std::string &err) {
+        [this, id, done = std::move(done), markEpochAtStart, confirmEpochAtStart](
+            const json::Document &doc, const std::string &err
+        ) {
             if (err == "channel_not_found")
                 markDead(id);
             if (!err.empty()) {
-                done(nullptr);
+                done(nullptr, markEpochAtStart, confirmEpochAtStart);
                 return;
             }
             model::Conversation info = mapjson::toConversation(doc.root()["channel"], _store);
-            done(&info);
+            done(&info, markEpochAtStart, confirmEpochAtStart);
         },
         Read::Lane::Background
     );
@@ -3135,7 +3154,7 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
             std::vector<const model::Message *> have = s.threadTimeline(c, root);
             Ts                                  newest = 0;
             for (size_t i = have.size(); i-- > 0;)
-                if (!have[i]->pending) {
+                if (serverCopy(*have[i])) {
                     newest = have[i]->ts;
                     break;
                 }
@@ -3146,7 +3165,8 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
                     fetched.push_back(x.ts);
                 prim::sort(fetched.begin(), fetched.end());
                 for (const model::Message *m : have)
-                    if (!m->pending && !std::binary_search(fetched.begin(), fetched.end(), m->ts))
+                    if (serverCopy(*m) &&
+                        !std::binary_search(fetched.begin(), fetched.end(), m->ts))
                         gone.push_back(m->ts);
                 for (Ts ts : gone)
                     s.removeMessage(c, ts);
@@ -3186,7 +3206,9 @@ void SlackBackend::Read::loadThreadPages(ConvRef c, Ts root, bool live, Backend:
 void SlackBackend::Read::reconcileMissingBroadcasts(ConvRef c, const std::vector<Ts> &missing) {
     for (Ts ts : missing) {
         const model::Message *m = s.findMessage(c, ts);
-        if (!m || !m->isBroadcast()) {
+        if (!m || !serverCopy(*m))
+            continue;
+        if (!m->isBroadcast()) {
             s.removeMessage(c, ts);
             continue;
         }
@@ -3372,17 +3394,22 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
 }
 
 void SlackBackend::Read::loadExtras(const json::Value &x) {
+    // An older cache without savedServer has only the saved list: treat it as
+    // the server baseline so the first saved.list can clear items removed on
+    // another client instead of keeping them as permanent ghosts.
+    const bool hasSavedServer = x["savedServer"].isArray();
     for (const json::Value v : x["saved"])
         if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer()) {
-            // Legacy caches without savedServer carry no confirmation mark:
-            // treat their items as local (retained) until saved.list confirms.
+            const Ts ts = v[1].integer();
             // Saved messages lists it before the first saved.list answers.
-            s.setSavedItem(c, v[1].integer(), true, v[2].integer(), v[3].integer());
+            s.setSavedItem(c, ts, true, v[2].integer(), v[3].integer());
+            if (!hasSavedServer)
+                serverSaved[threadKey(c, ts)] = v[2].integer();
             if (v[4].boolean())
-                s.setReminderFired(c, v[1].integer(), true);
+                s.setReminderFired(c, ts, true);
             if (v[5].isString()) {
                 model::Message m;
-                m.ts       = v[1].integer();
+                m.ts       = ts;
                 m.threadTs = v[7].integer();
                 m.text     = v[5].str();
                 if (!v[6].str().empty())
@@ -3395,7 +3422,7 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
                 s.setSavedPreview(c, m.ts, &m);
             }
         }
-    if (x["savedServer"].isArray())
+    if (hasSavedServer)
         for (const json::Value v : x["savedServer"])
             if (const ConvRef c = s.findConversation(v[0].str()); c != kNoConv && v[1].integer())
                 serverSaved[threadKey(c, v[1].integer())] = v[2].integer();
@@ -3472,11 +3499,12 @@ void SlackBackend::Read::refreshCachedHead(ConvRef c, Ts cachedNewest) {
             const Ts lo      = page.empty() ? INT64_MAX : page.front().ts;
             bool     overlap = false;
             for (const model::Message &m : s.conversation(c).messages)
-                overlap = overlap || (!m.pending && m.ts <= cachedNewest && inPage(m.ts));
+                overlap = overlap ||
+                          (serverCopy(m) && m.ts <= cachedNewest && inPage(m.ts));
             const bool      cut = more && !page.empty() && !overlap;
             std::vector<Ts> detach, gone;
             for (const model::Message &m : s.conversation(c).messages) {
-                if (m.pending || inPage(m.ts))
+                if (!serverCopy(m) || inPage(m.ts))
                     continue;
                 // An earlier thread response may have brought a broadcast
                 // newer than the cache but still behind the new page.
@@ -3700,12 +3728,44 @@ void SlackBackend::Read::noteUnreadMark(ConvRef c, Ts target) {
         UnreadMark{target - 1, target, ++unreadMarkEpoch, 0};
 }
 
+bool SlackBackend::directConversationHeld(
+    const std::string &id, uint64_t markEpochAtStart, uint64_t confirmEpochAtStart
+) const {
+    if (!_read)
+        return false;
+    const auto it = _read->unreadMarks.find(id);
+    if (it == _read->unreadMarks.end())
+        return false;
+    const Read::UnreadMark &mark = it->second;
+    const bool beforeMark    = markEpochAtStart < mark.epoch;
+    const bool beforeConfirm = mark.confirmedEpoch == 0 || confirmEpochAtStart < mark.confirmedEpoch;
+    return beforeMark || beforeConfirm;
+}
+
+void SlackBackend::releaseDirectConversationHold(
+    const std::string &id, model::Ts lastRead, model::Ts covered
+) {
+    if (!_read)
+        return;
+    const auto it = _read->unreadMarks.find(id);
+    if (it != _read->unreadMarks.end() &&
+        lastRead >= std::max(it->second.target, covered))
+        _read->unreadMarks.erase(it);
+}
+
 void SlackBackend::Read::confirmUnreadMark(ConvRef c, Ts target, bool ok) {
-    if (!ok || c >= s.conversationCount())
+    if (c >= s.conversationCount())
         return;
     const auto it = unreadMarks.find(s.conversation(c).id);
     if (it == unreadMarks.end() || it->second.target != target)
         return;
+    if (!ok) {
+        // The write was refused: release the hold so remote reads/counts can
+        // reconcile the local optimistic cursor instead of being blocked.
+        unreadMarks.erase(it);
+        markedReconcileWanted = true;
+        return;
+    }
     it->second.confirmedEpoch = ++unreadMarkConfirmedEpoch;
     // A roster request that started before this confirmation may be in
     // flight. It cannot speak for the mark, so ask again for a request that
@@ -3874,7 +3934,7 @@ void SlackBackend::Read::applyActivity(
                     baseMentions = c.mentions;
                 }
                 for (const model::Message &m : x.messages) {
-                    if (m.pending || (s.me != kNoUser && m.user == s.me) ||
+                    if (!serverCopy(m) || (s.me != kNoUser && m.user == s.me) ||
                         (m.isReply() && !m.isBroadcast()))
                         continue;
                     const bool mention = s.mentionsMe(m.text);
@@ -4177,7 +4237,7 @@ void SlackBackend::Read::pollConversation(
     // while it was out, so the page can't speak for it.
     Ts             held     = 0;
     for (const model::Message &m : s.conversation(c).messages)
-        if (!m.pending)
+        if (serverCopy(m))
             held = std::max(held, m.ts);
     const bool deliverySensitive = delivering || knownEmptyNow;
     call(
@@ -4274,7 +4334,7 @@ void SlackBackend::Read::pollConversation(
             const Ts        oldest = page.front().ts;
             std::vector<Ts> gone;
             for (const model::Message &m : s.conversation(c).messages) {
-                if (m.pending || m.ts < oldest || m.ts > held)
+                if (!serverCopy(m) || m.ts < oldest || m.ts > held)
                     continue;
                 const auto at = std::lower_bound(
                     page.begin(), page.end(), m.ts, [](const model::Message &x, Ts t) {
@@ -4616,12 +4676,24 @@ void SlackBackend::Read::threadRead(ConvRef c, Ts root, Ts upTo) {
 // A subscriptions.thread.mark answer for one local Mark unread. Confirming
 // only the matching target lets a later feed release the guard.
 void SlackBackend::Read::threadMarkConfirmed(ConvRef c, Ts root, Ts target, bool ok) {
-    if (!ok)
-        return;
     const std::string key = threadKey(c, root);
     const auto        it  = threadUnreadPending.find(key);
     if (it == threadUnreadPending.end() || it->second.target != target)
         return;
+    if (!ok) {
+        // Refused: release the guard and restore the thread's pre-mark state.
+        if (it->second.prevHadFloor)
+            threadReadFloor[key] = it->second.prevFloor;
+        else
+            threadReadFloor.erase(key);
+        if (it->second.prevUnread)
+            unreadThreads[key] = it->second.prevNewest;
+        else
+            unreadThreads.erase(key);
+        threadUnreadPending.erase(it);
+        publishUnreadThreads();
+        return;
+    }
     it->second.confirmedEpoch = ++threadUnreadConfirmedEpoch;
 }
 
@@ -4633,13 +4705,21 @@ void SlackBackend::markThreadConfirmed(ConvRef c, Ts root, Ts target, bool ok) {
 }
 
 void SlackBackend::Read::threadUnread(ConvRef c, Ts root, Ts to) {
-    const std::string key = threadKey(c, root);
-    const uint64_t epoch       = ++threadUnreadEpoch;
+    const std::string key         = threadKey(c, root);
+    const uint64_t    epoch       = ++threadUnreadEpoch;
+    const auto        floorIt     = threadReadFloor.find(key);
+    const auto        unreadIt    = unreadThreads.find(key);
+    ThreadUnreadPending pending;
+    pending.target         = to;
+    pending.prevHadFloor   = floorIt != threadReadFloor.end();
+    pending.prevFloor      = pending.prevHadFloor ? floorIt->second : 0;
+    pending.prevUnread     = unreadIt != unreadThreads.end();
+    pending.prevNewest     = pending.prevUnread ? unreadIt->second : 0;
     threadUnreadMarkEpoch[key] = epoch;
-    threadUnreadPending[key]   = {to, 0};
+    threadUnreadPending[key]   = pending;
     threadReadFloor[key]       = to;
-    Ts &newest            = unreadThreads[key];
-    newest                = std::max({newest, newestHeldReply(c, root), to + 1});
+    Ts &newest                 = unreadThreads[key];
+    newest                     = std::max({newest, newestHeldReply(c, root), to + 1});
     publishUnreadThreads();
 }
 
@@ -5232,11 +5312,11 @@ void SlackBackend::Read::pruneThreadState() {
     pruneMap(threadUnreadMarkEpoch);
 }
 
-// The newest reply of a loaded thread that isn't a pending send (0: none).
+// The newest server-confirmed reply of a loaded thread (0: none).
 Ts SlackBackend::Read::newestHeldReply(ConvRef c, Ts root) const {
     const std::vector<const model::Message *> have = s.threadTimeline(c, root);
     for (size_t i = have.size(); i-- > 0;)
-        if (!have[i]->pending)
+        if (serverCopy(*have[i]))
             return have[i]->ts;
     return 0;
 }

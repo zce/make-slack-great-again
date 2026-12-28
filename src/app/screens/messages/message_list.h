@@ -185,7 +185,7 @@ public:
     MessageRow           *toolbarRow() const { return _toolbarRow; }
     // The toolbar's one-click reactions (Context::quickReactions), a button each.
     ui::View             *quickReactionBar() const { return _tbQuick; }
-    // The toolbar's Reply in thread (Open thread on a read-only agent thread).
+    // The toolbar's Reply in thread / Open thread action.
     ui::View             *replyButton() const;
     // Tests: how many times a message row was (re)bound so far.
     int                   rowBinds() const { return _rowBinds; }
