@@ -518,6 +518,36 @@ TEST("slack read: a deep-linked old parent loads without changing channel pagina
     CHECK_STR(Log().get("conversations.replies")["form"]["ts"].str(), "1792674458.384049");
 }
 
+TEST("permalinks: an older successful thread request cannot erase a newer target") {
+    if (!haveServer())
+        return;
+    Env             e(nullptr);
+    const ConvRef   c      = e.addChannel("C1");
+    const Ts        root   = model::parseTs("1797400000.123456");
+    const Ts        target = model::parseTs("1797900000.654321");
+    fakeslack::Hold earlier("earlier");
+    script("conversations.replies", R"([
+        {"ok":true,"__hold":"earlier","messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":1},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"Old"}]},
+        {"ok":true,"messages":[
+            {"ts":"1797400000.123456","user":"UME","text":"Parent","reply_count":2},
+            {"ts":"1797900000.654320","user":"UMIRA","text":"Edited"},
+            {"ts":"1797900000.654321","user":"UMIRA","text":"Target"}]}
+    ])");
+    bool first = false, second = false;
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { first = ok; });
+    REQUIRE(pumpUntil([&] { return Log().count("conversations.replies") == 1; }));
+    e.be->loadThread(c, root, [&](bool ok, const std::string &) { second = ok; });
+    REQUIRE(pumpUntil([&] { return second; }));
+    REQUIRE(e.store.findMessage(c, target));
+    earlier.releaseNow();
+    REQUIRE(pumpUntil([&] { return first; }));
+    CHECK(e.store.findMessage(c, target));
+    CHECK(e.store.findMessage(c, root)->replyCount == 2);
+    CHECK_STR(e.store.findMessage(c, target - 1)->text, "Edited");
+}
+
 TEST("permalinks: time-paged replies continue past has_more without a cursor") {
     if (!haveServer())
         return;
@@ -2423,6 +2453,44 @@ TEST("slack read: an open loaded thread's live refresh does not double its reply
     CHECK(e.store.conversation(c).unread == 1);
     CHECK(e.store.conversation(c).mentions == 1);
     CHECK(e.store.findMessage(c, first) != nullptr);
+    e.store.unobserve(obs);
+}
+
+TEST("permalinks: a cached broadcast does not turn later thread history into new mentions") {
+    if (!haveServer())
+        return;
+    Env e(kWorkspace, /*session=*/false);
+    const Ts root = model::parseTs("1700000200.000200");
+    const Ts tip  = model::parseTs("1700000300.000300");
+    set(R"({
+      "conversations.history?channel=C1":{"ok":true,"messages":[
+        {"ts":"1700000250.000250","thread_ts":"1700000200.000200","user":"UMIRA",
+         "subtype":"thread_broadcast","text":"Shared"},
+        {"ts":"1700000200.000200","user":"UMIRA","text":"Parent","reply_count":2,
+         "latest_reply":"1700000300.000300"}]},
+      "conversations.replies":{"ok":true,"has_more":true,"messages":[
+        {"ts":"1700000200.000200","user":"UMIRA","text":"Parent","reply_count":2,
+         "latest_reply":"1700000300.000300"},
+        {"ts":"1700000250.000250","thread_ts":"1700000200.000200","user":"UMIRA",
+         "subtype":"thread_broadcast","text":"Shared"}]},
+      "conversations.replies?oldest=1700000250.000250":{"ok":true,"messages":[
+        {"ts":"1700000300.000300","user":"UMIRA","text":"Earlier mention <@UME>"}]}
+    })");
+    REQUIRE(e.connect());
+    const ConvRef c = e.conv("C1");
+    REQUIRE(e.history(c, 0));
+    REQUIRE(e.store.threadTimeline(c, root).size() == 1);
+    REQUIRE(e.store.findMessage(c, root)->latestReply == tip);
+    const auto mentions = e.store.conversation(c).mentions;
+    int        arrivals = 0;
+    const auto obs      = e.store.observe(c, [&](const model::Change &ch) {
+        if (ch.isArrival() && ch.thread == root)
+            ++arrivals;
+    });
+    e.be->setActiveConversation(c, root);
+    REQUIRE(pumpUntil([&] { return e.store.findMessage(c, tip) != nullptr; }, 3000));
+    CHECK(arrivals == 0);
+    CHECK(e.store.conversation(c).mentions == mentions);
     e.store.unobserve(obs);
 }
 

@@ -196,8 +196,8 @@ public:
     // A parent fetched via conversations.replies when the channel's history
     // does not contain it. Stored on its thread, not in the channel timeline.
     void setThreadRoot(ConvRef c, Message root);
-    // Move a parent outside the refreshed channel history to its open thread.
-    void detachThreadRoot(ConvRef c, Ts root);
+    // Keep a parent or broadcast outside the refreshed history in its thread.
+    void detachThreadMessage(ConvRef c, Ts ts);
     // Replies of a loaded thread (null if never loaded).
     const std::vector<Message> *replies(ConvRef c, Ts root) const;
     // Everything a thread views: its loaded replies plus the replies that

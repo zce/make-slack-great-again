@@ -559,6 +559,62 @@ TEST("slack cache: a cached run the head page doesn't reach is replaced, not lef
     CHECK(general.hasMoreBefore); // paging continues from the head page down
 }
 
+TEST("permalinks: an old broadcast cannot skip channel history in either response order") {
+    if (!haveServer())
+        return;
+    for (bool threadFirst : {false, true}) {
+        coldStart();
+        Env e;
+        REQUIRE(e.warm);
+        fakeslack::Hold head("head");
+        set(R"({
+            "conversations.history":{"__hold":"head","ok":true,"has_more":true,"messages":[
+                {"ts":"1700000200.000000","user":"UME","text":"New head"}]},
+            "conversations.history?latest=1700000200.000000":{"ok":true,"has_more":true,"messages":[
+                {"ts":"1700000150.000000","user":"UME","text":"Between"},
+                {"ts":"1700000100.000000","thread_ts":"1700000002.000000",
+                 "subtype":"thread_broadcast","user":"UMIRA","text":"Shared"}]},
+            "conversations.replies":{"ok":true,"messages":[
+                {"ts":"1700000002.000000","user":"UME","text":"second","reply_count":1},
+                {"ts":"1700000100.000000","thread_ts":"1700000002.000000",
+                 "subtype":"thread_broadcast","user":"UMIRA","text":"Shared"}]}
+        })");
+        const ConvRef c     = e.conv("C1");
+        const Ts      root  = model::parseTs("1700000002.000000");
+        const Ts      reply = model::parseTs("1700000100.000000");
+        e.be->setActiveConversation(c, root);
+        const auto &channel = e.c("C1");
+        REQUIRE(channel.refreshingHead);
+        REQUIRE(pumpUntil([] { return fakeslack::Log().count("conversations.history") > 0; }));
+        const auto releaseHead = [&] {
+            head.releaseNow();
+            return pumpUntil([&] { return !channel.refreshingHead; });
+        };
+        if (!threadFirst)
+            REQUIRE(releaseHead());
+        bool loaded = false;
+        e.be->loadThread(c, root, [&](bool ok, const std::string &) { loaded = ok; });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        if (threadFirst)
+            REQUIRE(releaseHead());
+        REQUIRE(e.store.findMessage(c, root));
+        REQUIRE(e.store.threadTimeline(c, root).size() == 1);
+        CHECK(e.store.threadTimeline(c, root).front()->ts == reply);
+        REQUIRE(!channel.messages.empty() && channel.hasMoreBefore);
+        REQUIRE(channel.messages.front().ts == model::parseTs("1700000200.000000"));
+
+        // Page from the same boundary that the message list uses.
+        loaded = false;
+        e.be->loadHistory(c, channel.messages.front().ts, [&](bool ok, const std::string &) {
+            loaded = ok;
+        });
+        REQUIRE(pumpUntil([&] { return loaded; }));
+        CHECK(e.store.indexOf(c, model::parseTs("1700000150.000000")) != SIZE_MAX);
+        CHECK(e.store.indexOf(c, reply) != SIZE_MAX);
+        CHECK(e.store.threadTimeline(c, root).size() == 1);
+    }
+}
+
 TEST("permalinks: a late channel head cannot delete a loaded thread outside the page") {
     if (!haveServer())
         return;

@@ -733,8 +733,19 @@ static bool eraseByTs(std::vector<Message> &v, Ts ts) {
     return true;
 }
 
-// Enforce one logical copy of a reply: a broadcast belongs to the channel
-// timeline, an ordinary reply to its thread. Removing a stale copy does not
+// A broadcast fetched with its thread can predate the entire channel page.
+// Keep it with the thread until history reaches it; putting an isolated row
+// at the front of the channel would skip everything between the two.
+static Ts messageThread(const Conversation &c, const Message &m, bool allowDetachedBroadcast) {
+    if (!m.isReply())
+        return 0;
+    if (!m.isBroadcast())
+        return m.threadTs;
+    const bool before = c.messages.empty() || m.ts < c.messages.front().ts;
+    return allowDetachedBroadcast && c.hasMoreBefore && before ? m.threadTs : 0;
+}
+
+// Enforce one logical copy of a reply. Removing a stale copy does not
 // touch reply counts or unread state, because the same logical message stays.
 struct RemovedCopies {
     bool channel = false, thread = false;
@@ -797,8 +808,8 @@ std::vector<const Message *> Store::threadTimeline(ConvRef ref, Ts root) const {
     if (ref >= _convs.size() || !root)
         return out;
     const Conversation &c = _convs[ref];
-    // Broadcast replies live in the channel timeline (conversations.history
-    // lists them there), so they are the canonical copy for a shared ts.
+    // Once channel history reaches a broadcast, its channel row is the
+    // canonical copy. Older broadcasts are still in the thread below.
     for (const Message &m : c.messages)
         if (m.isBroadcast() && m.threadTs == root)
             out.push_back(&m);
@@ -875,16 +886,14 @@ void Store::addPage(ConvRef ref, std::vector<Message> page, bool threadReplies) 
         }
     }
     // A page is not necessarily one list: conversations.history returns
-    // top-level messages and broadcast thread replies together. Broadcasts
-    // stay in the channel timeline, where Slack lists them; ordinary replies
-    // belong to their thread.
+    // top-level messages and broadcast thread replies together.
     struct Group {
         Ts                   thread = 0;
         std::vector<Message> messages;
     };
     std::vector<Group> groups;
     for (Message &m : page) {
-        const Ts thread = !m.isReply() || m.isBroadcast() ? 0 : m.threadTs;
+        const Ts thread = messageThread(c, m, threadReplies);
         auto     it     = std::find_if(groups.begin(), groups.end(), [thread](const Group &g) {
             return g.thread == thread;
         });
@@ -1199,9 +1208,9 @@ void Store::addMessage(ConvRef ref, Message m) {
     }
     const Ts   replyThread = m.isReply() ? m.threadTs : 0;
     const bool broadcast   = m.isBroadcast();
-    // A broadcast is a reply, but its row (and unread state) belongs to the
-    // channel list as Slack returns it in conversations.history.
-    const Ts   thread      = replyThread && !broadcast ? replyThread : 0;
+    // Live broadcasts can start an empty channel. A late event must still
+    // respect an existing page boundary.
+    const Ts   thread      = messageThread(c, m, !c.messages.empty());
 
     // The author's typing indicator ends with their message, as in Slack.
     auto        &typers       = _typing[ref];
@@ -1358,16 +1367,22 @@ void Store::setThreadRoot(ConvRef ref, Message root) {
     emit({ChangeKind::Update, ref, t->root, t->root});
 }
 
-void Store::detachThreadRoot(ConvRef ref, Ts root) {
-    const size_t i = indexOf(ref, root);
-    if (!root || i == SIZE_MAX || _convs[ref].messages[i].isReply())
+void Store::detachThreadMessage(ConvRef ref, Ts ts) {
+    const size_t i = indexOf(ref, ts);
+    if (!ts || i == SIZE_MAX)
         return;
     Conversation &c = _convs[ref];
-    listFor(c, root, true);
-    findThread(c, root)->detachedRoot = std::make_unique<Message>(std::move(c.messages[i]));
+    Message      &m = c.messages[i];
+    if (m.isBroadcast()) {
+        auto &replies = *listFor(c, m.threadTs, true);
+        replies.insert(lowerByTs(replies, ts), std::move(m));
+    } else {
+        listFor(c, ts, true);
+        findThread(c, ts)->detachedRoot = std::make_unique<Message>(std::move(m));
+    }
     c.messages.erase(c.messages.begin() + ptrdiff_t(i));
     recountUnread(c);
-    emit({ChangeKind::Remove, ref, 0, root});
+    emit({ChangeKind::Remove, ref, 0, ts});
     emit({ChangeKind::Meta, ref});
 }
 
@@ -1382,11 +1397,11 @@ bool Store::updateMessage(ConvRef ref, Ts ts, prim::FnRef<void(Message &)> fn) {
     const MessageLocation oldLoc    = locateMessage(c, ts);
     fn(*m);
     const bool broadcast = m->isBroadcast();
-    const Ts   thread    = m->isReply() && !broadcast ? m->threadTs : 0;
+    const Ts   thread    = messageThread(c, *m, oldLoc.thread != 0);
     if (oldLoc.thread == thread) {
         const RemovedCopies removed = removeOtherCopies(c, ts, thread);
         emit({ChangeKind::Update, ref, thread, ts});
-        if (broadcast)
+        if (broadcast && !thread)
             emit({ChangeKind::Update, ref, m->threadTs, ts});
         if (removed.channel) {
             recountUnread(c);
