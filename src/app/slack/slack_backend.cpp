@@ -427,15 +427,41 @@ struct SlackBackend::Read {
     // A conversation known to have no messages yet: its first message is
     // news (not an unscanned old-history page to prime silently).
     std::unordered_set<std::string> knownEmpty;
+    // A zero baseline from a roster fallback whose activity fields were
+    // missing ("unknown"), not a confirmed empty conversation. A later
+    // latest without a read cursor must not deliver the old head page.
+    std::unordered_set<std::string> unknownZero;
+    // Unknown-zero conversations to confirm with a history page promptly
+    // after connect, one per tick (bounded load, no two-minute wait).
+    std::deque<std::string>         emptyChecks;
+    std::unordered_set<std::string> emptyCheckQueued;
     // One conversations.history poll at a time per conversation; a request
     // arriving meanwhile is folded into one deferred poll.
     struct QueuedPoll {
         bool pending = false, foreground = false, fromEmpty = false;
-        Ts   hint = 0, covered = 0;
+        Ts   hint = 0, covered = 0, floor = 0;
     };
-    std::vector<char>       pollInFlight;
-    std::vector<QueuedPoll> pollQueued;
-    void                    finishConversationPoll(ConvRef c);
+    // A first-message delivery not yet covered by a successful history poll.
+    // It survives role changes, stale responses and failed requests; its
+    // earliest floor is never raised by later activity hints.
+    struct PendingDelivery {
+        bool    active   = false;
+        Ts      floor    = 0, covered = 0;
+        int     failures = 0;
+        int64_t retryAt  = 0;
+    };
+    std::vector<char>            pollInFlight;
+    std::vector<QueuedPoll>      pollQueued;
+    std::vector<PendingDelivery> pendingDelivery;
+    void                         finishConversationPoll(ConvRef c);
+    void                         notePendingDelivery(ConvRef c, Ts floor, Ts covered);
+    void                         deliverySucceeded(
+        ConvRef c, bool delivering, Ts floor, Ts covered
+    );
+    void deliveryFailed(ConvRef c);
+    void confirmNextEmpty();
+    void setKnownEmpty(const std::string &id, bool empty);
+    void queueEmptyCheck(const std::string &id);
     int64_t               lastArrived  = 0; // the open chat's last socket-triggered poll
     uint64_t              pollRevision = 0;
     Ts                   &baselineOf(ConvRef c);
@@ -533,7 +559,12 @@ struct SlackBackend::Read {
     void tick();
     void pollUnreadCounts();
     void pollConversation(
-        ConvRef c, bool foreground, Ts hint = 0, bool fromEmpty = false, Ts covered = 0
+        ConvRef c,
+        bool    foreground,
+        Ts      hint      = 0,
+        bool    fromEmpty = false,
+        Ts      covered   = 0,
+        Ts      floor     = 0
     );
     // A message event on the presence socket: the open chat is polled now,
     // any other brings client.counts forward (its diff polls what moved,
@@ -1003,6 +1034,8 @@ void SlackBackend::Read::connectSettled() {
 #endif
     const int tickMs = int((often ? 5'000 : 15'000) / speed);
     tickTimer        = b._app.addTimer(std::max(tickMs, 1), true, [this] { tick(); });
+    if (countsDisabled && !b.hasRealtimePush() && !emptyChecks.empty())
+        later(0, [this] { confirmNextEmpty(); });
 }
 
 void SlackBackend::Read::loadUsers(prim::Fn<void(const std::string &)> done, Lane lane) {
@@ -1681,6 +1714,10 @@ void SlackBackend::Read::enrichDmActivity() {
             if (!info)
                 return;
             b.reconcileDirectConversation(id, *info);
+            if (info->latest > 0 && knownEmpty.count(id)) {
+                setKnownEmpty(id, false);
+                unknownZero.erase(id);
+            }
             if (const ConvRef r = s.findConversation(id); r != kNoConv)
                 reopenIfNewer(r, info->latest);
         });
@@ -2839,8 +2876,18 @@ void SlackBackend::loadHistory(ConvRef conv, Ts before, Done done) {
             _read->resolveAuthors(page);
             if (!before)
                 _read->applyHuddleRoom(conv, doc.root()["messages"]);
-            const bool more = doc.root()["has_more"].boolean();
+            const bool more  = doc.root()["has_more"].boolean();
+            const bool empty = page.empty();
             _store.addPage(conv, std::move(page));
+            const std::string id = _store.conversation(conv).id;
+            if (empty) {
+                if (_store.conversation(conv).latest == 0) {
+                    _read->setKnownEmpty(id, true);
+                    _read->unknownZero.erase(id);
+                }
+            } else {
+                _read->setKnownEmpty(id, false);
+            }
             if (_store.conversation(conv).hasMoreBefore != more)
                 _store.updateConversation(conv, [more](model::Conversation &c) {
                     c.hasMoreBefore = more;
@@ -3100,6 +3147,12 @@ void SlackBackend::Read::saveExtras(json::Writer &w) {
     w.endArray().key("closed").beginArray();
     for (const auto &[id, at] : closed)
         w.beginArray().value(id).value(int64_t(at)).endArray();
+    w.endArray().key("empty").beginArray();
+    for (const std::string &id : knownEmpty) {
+        const ConvRef r = s.findConversation(id);
+        if (r != kNoConv && s.conversation(r).latest == 0)
+            w.value(id);
+    }
     w.endArray();
     if (b._muteSynced) { // Slack's mute list was read here once: the local leftovers
         w.key("mute").beginObject().key("synced").value(true).key("local").beginArray();
@@ -3156,6 +3209,13 @@ void SlackBackend::Read::loadExtras(const json::Value &x) {
     for (const json::Value v : x["closed"])
         if (s.findConversation(v[0].str()) != kNoConv) // the gone ones drop out
             closed[std::string(v[0].str())] = v[1].integer();
+    for (const json::Value v : x["empty"])
+        if (!v.str().empty()) {
+            const ConvRef c = s.findConversation(v.str());
+            if (c == kNoConv ||
+                (s.conversation(c).latest == 0 && s.conversation(c).messages.empty()))
+                knownEmpty.emplace(v.str());
+        }
     if (x["mute"]["synced"].boolean()) {
         b._muteSynced = true;
         for (const json::Value v : x["mute"]["local"])
@@ -3250,6 +3310,8 @@ void SlackBackend::Read::tick() {
         loadConversations([](const std::string &) {});
     }
     pruneThreadState();
+    if (countsDisabled && !b.hasRealtimePush())
+        confirmNextEmpty();
     // (0b) One request reports every conversation's activity.
     if (!push && !countsDisabled && t - lastCounts >= kCountsPollGapMs) {
         lastCounts = t;
@@ -3272,6 +3334,15 @@ void SlackBackend::Read::tick() {
     if (openConv != kNoConv && t - lastFg >= fgGap) {
         lastFg = t;
         pollConversation(openConv, true);
+    }
+    // Retry first-message deliveries whose history poll failed (bounded
+    // exponential backoff; the open chat's own poll already carries them).
+    for (ConvRef c = 0; c < ConvRef(pendingDelivery.size()) && c < s.conversationCount();
+         ++c) {
+        PendingDelivery &d = pendingDelivery[c];
+        if (!d.active || c == openConv || d.retryAt > t || !s.conversation(c).member)
+            continue;
+        pollConversation(c, false);
     }
     // (2b) Renames and avatars: a day after the last users.list.
     if (!usersLoading && t - lastUsers >= kUsersRefreshGapMs) {
@@ -3387,6 +3458,7 @@ void SlackBackend::Read::pollUnreadCounts() {
                 );
                 countsDisabled = true;
                 activity.clear();
+                unknownZero.clear();
                 activityPrimed = false;
             }
         }
@@ -3488,6 +3560,7 @@ void SlackBackend::Read::applyActivity(
     struct Moved {
         ConvRef         conv;
         mapjson::Counts prev, now;
+        bool            allowEmpty = true;
     };
     std::vector<Moved> moved;
     for (const mapjson::Counts &c : snapshot) {
@@ -3499,8 +3572,15 @@ void SlackBackend::Read::applyActivity(
         // baseline on first sight so later real activity is a move and polls.
         const bool allZero = !c.latest && !c.lastRead && !c.unread && !c.mentions;
         if (!fromCounts && allZero) {
-            if (firstSeen)
+            if (firstSeen) {
                 activity[c.id] = c;
+                if (!knownEmpty.count(c.id)) {
+                    unknownZero.insert(c.id);
+                    if (const ConvRef r = s.findConversation(c.id);
+                        r != kNoConv && s.conversation(r).member)
+                        queueEmptyCheck(c.id);
+                }
+            }
             continue;
         }
         const auto       markIt     = unreadMarks.find(c.id);
@@ -3520,14 +3600,19 @@ void SlackBackend::Read::applyActivity(
         const bool stale =
             !firstSeen && (c.latest < it->second.latest ||
                            (c.lastRead < it->second.lastRead && !freshAfterMark));
+        const bool knownEmptyBefore = knownEmpty.count(c.id) != 0;
+        const bool unknownZeroBefore = unknownZero.count(c.id) != 0;
         const ConvRef r = s.findConversation(c.id);
         if (!stale) {
             if (c.latest == 0) {
                 if (fromCounts && r != kNoConv && s.conversation(r).latest == 0 &&
-                    s.conversation(r).messages.empty())
-                    knownEmpty.insert(c.id);
+                    s.conversation(r).messages.empty()) {
+                    setKnownEmpty(c.id, true);
+                    unknownZero.erase(c.id);
+                }
             } else {
-                knownEmpty.erase(c.id);
+                setKnownEmpty(c.id, false);
+                unknownZero.erase(c.id);
             }
         }
         if (r != kNoConv && !stale) {
@@ -3628,10 +3713,14 @@ void SlackBackend::Read::applyActivity(
         if (stale)
             continue; // keep the previous answer as the baseline
         const mapjson::Counts prev = it->second;
-        if (c.latest > prev.latest || c.unread > prev.unread || c.mentions > prev.mentions)
-            moved.push_back({r, prev, c});
-        else
+        if (c.latest > prev.latest || c.unread > prev.unread || c.mentions > prev.mentions) {
+            const bool fromZero   = prev.latest == 0;
+            const bool allowEmpty =
+                !fromZero || !unknownZeroBefore || knownEmptyBefore || c.lastRead > 0;
+            moved.push_back({r, prev, c, allowEmpty});
+        } else {
             it->second = c;
+        }
     }
     prim::sort(moved.begin(), moved.end(), [](const Moved &a, const Moved &b2) {
         return a.now.latest > b2.now.latest;
@@ -3641,9 +3730,9 @@ void SlackBackend::Read::applyActivity(
         const model::Conversation *c = m.conv == kNoConv ? nullptr : &s.conversation(m.conv);
         const bool mutedQuiet = c && (c->muted || c->notify == model::NotifyLevel::Nothing) &&
                                 m.now.mentions <= m.prev.mentions;
-        // The open chat has its own poll; hidden, that one is slow, so it
-        // comes forward instead.
-        if (!c || !c->member || mutedQuiet || (m.conv == openConv && visible)) {
+        // The open chat also comes forward: its tick poll may already have a
+        // baseline at the snapshot's latest, which would miss a first message.
+        if (!c || !c->member || mutedQuiet) {
             activity[m.now.id] = m.now;
             continue;
         }
@@ -3651,15 +3740,20 @@ void SlackBackend::Read::applyActivity(
             break; // left stale on purpose: still "moved" next time
         activity[m.now.id] = m.now;
         const bool fromZero = m.prev.latest == 0;
-        const Ts   floor    =
-            fromZero ? std::max(m.prev.latest, s.conversation(m.conv).lastRead)
-                     : m.prev.latest;
-        if (m.conv == openConv) {
+        if (fromZero && !m.allowEmpty)
+            continue; // missing fields + no read cursor: the old page is not news
+        Ts floor = m.prev.latest;
+        if (fromZero)
+            floor = std::max(
+                {m.prev.latest, s.conversation(m.conv).lastRead, m.now.lastRead}
+            );
+        const bool fg = m.conv == openConv;
+        if (fg)
             lastFg = now();
-            pollConversation(m.conv, true, floor, fromZero, m.now.latest);
-        } else {
-            pollConversation(m.conv, false, floor, fromZero, m.now.latest);
-        }
+        if (fromZero)
+            pollConversation(m.conv, fg, 0, true, m.now.latest, floor);
+        else
+            pollConversation(m.conv, fg, floor, false, m.now.latest);
     }
 }
 
@@ -3699,6 +3793,75 @@ void SlackBackend::Read::pollArrived(ConvRef c) {
     }
 }
 
+void SlackBackend::Read::setKnownEmpty(const std::string &id, bool empty) {
+    const bool changed =
+        empty ? knownEmpty.insert(id).second : knownEmpty.erase(id) > 0;
+    if (changed)
+        extrasChanged();
+}
+
+void SlackBackend::Read::queueEmptyCheck(const std::string &id) {
+    if (b.hasRealtimePush() || id.empty() || !emptyCheckQueued.insert(id).second)
+        return;
+    emptyChecks.push_back(id);
+}
+
+void SlackBackend::Read::confirmNextEmpty() {
+    while (!emptyChecks.empty()) {
+        const std::string id = std::move(emptyChecks.front());
+        emptyChecks.pop_front();
+        emptyCheckQueued.erase(id);
+        const ConvRef c = s.findConversation(id);
+        if (c == kNoConv || !s.conversation(c).member)
+            continue;
+        if (s.conversation(c).latest != 0 || !s.conversation(c).messages.empty() ||
+            knownEmpty.count(id))
+            continue;
+        const auto it = activity.find(id);
+        if (it == activity.end() || it->second.latest != 0)
+            continue;
+        pollConversation(c, c == openConv);
+        return; // one confirmation per tick: bounded background load
+    }
+}
+
+void SlackBackend::Read::notePendingDelivery(ConvRef c, Ts floor, Ts covered) {
+    if (pendingDelivery.size() <= size_t(c))
+        pendingDelivery.resize(size_t(c) + 1);
+    PendingDelivery &d = pendingDelivery[c];
+    if (!d.active) {
+        d          = {};
+        d.active   = true;
+        d.floor    = floor;
+        d.covered  = covered;
+        return;
+    }
+    d.floor   = std::min(d.floor, floor);
+    d.covered = std::max(d.covered, covered);
+}
+
+void SlackBackend::Read::deliverySucceeded(
+    ConvRef c, bool delivering, Ts floor, Ts covered
+) {
+    if (!delivering || c >= pendingDelivery.size())
+        return;
+    PendingDelivery &d = pendingDelivery[c];
+    if (!d.active)
+        return;
+    if (floor <= d.floor && covered >= d.covered)
+        d = {};
+}
+
+void SlackBackend::Read::deliveryFailed(ConvRef c) {
+    if (c >= pendingDelivery.size() || !pendingDelivery[c].active)
+        return;
+    PendingDelivery &d = pendingDelivery[c];
+    ++d.failures;
+    const int64_t shift = std::min(d.failures - 1, 6);
+    const int64_t delay = std::min<int64_t>(300'000, 5'000LL << shift);
+    d.retryAt           = now() + delay;
+}
+
 void SlackBackend::Read::finishConversationPoll(ConvRef c) {
     if (c < pollInFlight.size())
         pollInFlight[c] = 0;
@@ -3710,20 +3873,28 @@ void SlackBackend::Read::finishConversationPoll(ConvRef c) {
     pollQueued[c] = {};
     if (c >= s.conversationCount())
         return;
-    if (q.foreground ? openConv != c : openConv == c)
+    const bool pendingActive =
+        c < pendingDelivery.size() && pendingDelivery[c].active;
+    const bool keepFirst =
+        q.fromEmpty || pendingActive || knownEmpty.count(s.conversation(c).id) > 0;
+    const bool roleMismatch = q.foreground ? openConv != c : openConv == c;
+    if (roleMismatch && !keepFirst)
         return;
-    later(0, [this, c, q] {
+    const bool fg = keepFirst ? (openConv == c) : q.foreground;
+    later(0, [this, c, q, fg] {
         if (c >= s.conversationCount())
             return;
-        pollConversation(c, q.foreground, q.hint, q.fromEmpty, q.covered);
+        pollConversation(c, fg, q.hint, q.fromEmpty, q.covered, q.floor);
     });
 }
 
 void SlackBackend::Read::pollConversation(
-    ConvRef c, bool foreground, Ts hint, bool fromEmpty, Ts covered
+    ConvRef c, bool foreground, Ts hint, bool fromEmpty, Ts covered, Ts floor
 ) {
     if (c >= s.conversationCount())
         return;
+    if (fromEmpty)
+        notePendingDelivery(c, floor, covered);
     if (pollInFlight.size() <= size_t(c))
         pollInFlight.resize(size_t(c) + 1, 0);
     if (pollQueued.size() <= size_t(c))
@@ -3732,19 +3903,35 @@ void SlackBackend::Read::pollConversation(
         QueuedPoll &q = pollQueued[c];
         q.pending    = true;
         q.foreground = q.foreground || foreground;
-        q.fromEmpty  = q.fromEmpty || fromEmpty;
-        q.hint       = std::max(q.hint, hint);
-        q.covered    = std::max(q.covered, covered);
+        if (fromEmpty) {
+            if (q.fromEmpty)
+                q.floor = std::min(q.floor, floor);
+            else
+                q.floor = floor;
+            q.fromEmpty = true;
+        }
+        q.hint    = std::max(q.hint, hint);
+        q.covered = std::max(q.covered, covered);
         return;
+    }
+    if (pendingDelivery.size() <= size_t(c))
+        pendingDelivery.resize(size_t(c) + 1);
+    PendingDelivery &pending = pendingDelivery[c];
+    const bool       delivering = fromEmpty || pending.active;
+    Ts               reqFloor   = floor;
+    Ts               reqCovered = covered;
+    if (delivering) {
+        reqFloor   = pending.floor;
+        reqCovered = std::max(covered, pending.covered);
     }
     const bool knownEmptyNow = knownEmpty.count(s.conversation(c).id) != 0;
     Ts         lastKnown     = c < pollBaseline.size() ? pollBaseline[c] : 0;
-    if (fromEmpty) {
-        // An activity diff from a zero baseline (or an empty conversation's
-        // first activity) is authoritative: everything past its floor is new,
-        // even if a background priming poll already advanced pollBaseline
-        // through the same page before this diff arrived.
-        lastKnown = hint;
+    if (delivering) {
+        // An activity diff from a zero baseline (or a confirmation-empty
+        // conversation's first activity) is authoritative: everything past
+        // its earliest floor is new, even if a priming poll advanced
+        // pollBaseline through the same page before this diff arrived.
+        lastKnown = reqFloor;
     } else if (!lastKnown) {
         if (hint)
             lastKnown = hint;
@@ -3754,7 +3941,7 @@ void SlackBackend::Read::pollConversation(
     // Never scanned: record the head without injecting (that page is old news).
     // A conversation known to be empty is not an unscanned history: its first
     // message (and an activity diff from a zero baseline) is news.
-    const bool     priming  = !lastKnown && !fromEmpty && !knownEmptyNow;
+    const bool     priming  = !lastKnown && !delivering && !knownEmptyNow;
     const uint64_t revision = ++pollRevision;
     pollInFlight[c]         = 1;
     pollQueued[c]           = {};
@@ -3764,10 +3951,22 @@ void SlackBackend::Read::pollConversation(
     for (const model::Message &m : s.conversation(c).messages)
         if (!m.pending)
             held = std::max(held, m.ts);
+    const bool deliverySensitive = delivering || knownEmptyNow;
     call(
         "conversations.history",
         net::formEncode({{"channel", b.convId(c)}, {"limit", kHistoryLimit}}),
-        [this, c, foreground, lastKnown, priming, revision, held, covered](
+        [this,
+         c,
+         foreground,
+         lastKnown,
+         priming,
+         revision,
+         held,
+         covered,
+         delivering,
+         reqFloor,
+         reqCovered,
+         deliverySensitive](
             const json::Document &doc, const std::string &err
         ) {
             struct Finish {
@@ -3775,12 +3974,21 @@ void SlackBackend::Read::pollConversation(
                 ConvRef c;
                 ~Finish() { read->finishConversationPoll(c); }
             } finish{this, c};
-            if (!err.empty() || c >= s.conversationCount())
+            if (!err.empty()) {
+                if (delivering && c < s.conversationCount())
+                    deliveryFailed(c);
+                return;
+            }
+            if (c >= s.conversationCount())
                 return;
             // Stale intent: the open chat moved on (foreground), or this one
-            // became the open chat (the foreground poll covers it now).
-            if (foreground ? openConv != c : openConv == c)
+            // became the open chat (the foreground poll covers it now). A
+            // first-message delivery still completes; it only skips the
+            // foreground-only merge and deletion checks.
+            const bool roleStale = foreground ? openConv != c : openConv == c;
+            if (roleStale && !deliverySensitive)
                 return;
+            const bool fg = foreground && !roleStale;
             if (completedPoll.size() <= c)
                 completedPoll.resize(c + 1, 0);
             if (revision < completedPoll[c])
@@ -3789,10 +3997,10 @@ void SlackBackend::Read::pollConversation(
             // Unchanged on both sides: nothing to do. Not with a thread open:
             // its catch-up re-reads and root checks run from this answer.
             const uint64_t hash = doc.sourceHash();
-            if (foreground && !openThread && hash && lastHead.conv == c && lastHead.hash == hash &&
-                lastHead.messages == s.messagesRevision(c))
+            if (fg && !openThread && hash && lastHead.conv == c && lastHead.hash == hash &&
+                lastHead.messages == s.messagesRevision(c) && !delivering)
                 return;
-            if (foreground) {
+            if (fg) {
                 lastHead = {};
                 ++headPagesMapped;
             }
@@ -3800,28 +4008,36 @@ void SlackBackend::Read::pollConversation(
             applyHuddleRoom(c, doc.root()["messages"]);
             if (!page.empty())
                 baselineOf(c) = page.back().ts;
+            const std::string id = s.conversation(c).id;
             if (page.empty()) {
-                if (s.conversation(c).latest == 0)
-                    knownEmpty.insert(s.conversation(c).id);
+                if (s.conversation(c).latest == 0) {
+                    setKnownEmpty(id, true);
+                    unknownZero.erase(id);
+                }
             } else {
-                knownEmpty.erase(s.conversation(c).id);
+                setKnownEmpty(id, false);
             }
-            if (priming && !foreground)
+            if (priming && !fg)
                 return;
             resolveAuthors(page);
             bool missed = false;
-            if (!priming)
+            if (!priming) {
+                Ts counted = covered;
+                if (const auto it = activity.find(id); it != activity.end())
+                    counted = std::max(counted, it->second.latest);
                 for (const model::Message &m : page)
                     if (m.ts > lastKnown) {
-                        const bool countUnread = !covered || m.ts > covered;
+                        const bool countUnread = !counted || m.ts > counted;
                         missed = inject(c, m.clone(), false, countUnread) || missed;
                     }
+            }
+            deliverySucceeded(c, delivering, reqFloor, reqCovered);
             // The socket should have pushed that: it is compromised and
             // re-established (throttled). On a poll-only workspace
             // this poll IS the delivery, not a miss.
             if (missed && b.hasRealtimePush())
                 b.realtimeMissed();
-            if (!foreground || page.empty())
+            if (!fg || page.empty())
                 return;
             // Deleted elsewhere: held from the page's oldest on, but not on
             // it (the page is sorted: mapPage). Judged against what we hold,
