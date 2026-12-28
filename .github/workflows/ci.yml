@@ -352,10 +352,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw 'Could not inspect Windows executable imports.'
           }
-          $runtimeDlls = @($imports | Select-String -Pattern '^\s*DLL Name:\s*(libgcc|libstdc\+\+|libwinpthread|libatomic|libgomp)' -CaseSensitive:$false)
+          $runtimeDlls = @($imports | Select-String -Pattern '^\s*DLL Name:\s*(libgcc|libstdc\+\+|libwinpthread|libatomic|libgomp|libfreetype|libharfbuzz|libpng|libbrotli|zlib|libzstd|libbz2|liblzma)' -CaseSensitive:$false)
           if ($runtimeDlls.Count -gt 0) {
             $names = ($runtimeDlls | ForEach-Object { $_.Line.Trim() }) -join ', '
-            throw "Windows release depends on MinGW runtime DLLs: $names"
+            throw "Windows release depends on bundled/non-system DLLs: $names"
           }
 
           $dist = Join-Path $env:GITHUB_WORKSPACE 'release-dist'

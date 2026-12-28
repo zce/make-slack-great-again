@@ -36,6 +36,12 @@ mbedtls_url, mbedtls_hash = declarations["msga_mbedtls"]
 nix = read("nix/package.nix")
 assert mbedtls_url in nix, "nix/package.nix does not use the pinned Mbed TLS tarball"
 assert mbedtls_hash in nix, "nix/package.nix does not use the pinned Mbed TLS hash"
+flatpak = read("packaging/flatpak/com.nisdos.msga.yml")
+assert mbedtls_url in flatpak, "Flatpak manifest does not use the pinned Mbed TLS tarball"
+assert mbedtls_hash in flatpak, "Flatpak manifest does not use the pinned Mbed TLS hash"
+version = re.search(r"set\(MSGA_VERSION\s+([0-9]+)\)", read("version.cmake")).group(1)
+metainfo = read("packaging/flatpak/com.nisdos.msga.metainfo.xml")
+assert f'<release version="{version}"' in metainfo, "Flatpak metainfo release version is stale"
 
 notice = read("THIRD_PARTY_LICENSES")
 for version in ("Mbed TLS 3.6.7", "FreeType 2.14.3", "HarfBuzz 12.2.0"):

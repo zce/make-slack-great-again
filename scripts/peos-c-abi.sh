@@ -41,9 +41,19 @@ check() {
         esac
     done < <(listed "$dir/c-abi")
     ((bad == 0)) || return 1
-    # Every listed file with its sum.
-    if ! (cd "$dir" && awk 'NR > 1 && $1 !~ /^#/ && NF == 2' c-abi | sha256sum -c --quiet --strict); then
-        echo "peos-c-abi: $dir: a listed header is missing or differs (above)" >&2
+    # Every listed file with its sum (GNU coreutils or Perl shasum on BSD/macOS).
+    if command -v sha256sum >/dev/null 2>&1; then
+        if ! (cd "$dir" && awk 'NR > 1 && $1 !~ /^#/ && NF == 2' c-abi | sha256sum -c --quiet --strict); then
+            echo "peos-c-abi: $dir: a listed header is missing or differs (above)" >&2
+            bad=1
+        fi
+    elif command -v shasum >/dev/null 2>&1; then
+        if ! (cd "$dir" && awk 'NR > 1 && $1 !~ /^#/ && NF == 2' c-abi | shasum -a 256 -c --quiet --strict); then
+            echo "peos-c-abi: $dir: a listed header is missing or differs (above)" >&2
+            bad=1
+        fi
+    else
+        echo "peos-c-abi: need sha256sum or shasum to verify $dir" >&2
         bad=1
     fi
     # Nothing beside them (the snapshot's own README aside).
