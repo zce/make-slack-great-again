@@ -1759,14 +1759,17 @@ void SlackBackend::Read::enrichDmActivity() {
     const std::vector<std::string> ids       = b.directConversationIds();
     auto                           remaining = std::make_shared<size_t>(ids.size());
     for (const std::string &id : ids)
-        b.sweepInfo(id, [this, id, remaining](model::Conversation *info) {
+        b.sweepInfo(id, [this, id, remaining](
+                            model::Conversation *info, uint64_t markEpochAtStart,
+                            uint64_t confirmEpochAtStart
+                        ) {
             if (--*remaining == 0) { // every call settled: the sweep is done
                 sweepAt = base::nowSecs();
                 extrasChanged();
             }
             if (!info)
                 return;
-            b.reconcileDirectConversation(id, *info);
+            b.reconcileDirectConversation(id, *info, markEpochAtStart, confirmEpochAtStart);
             if (info->latest > 0 && knownEmpty.count(id)) {
                 setKnownEmpty(id, false);
                 unknownZero.erase(id);
@@ -1796,20 +1799,25 @@ std::vector<std::string> SlackBackend::directConversationIds() const {
 // One conversations.info of a sweep, on the paced lane: channel_not_found
 // marks it dead; `done` gets the mapped channel, or null on any failure.
 void SlackBackend::sweepInfo(
-    const std::string &id, prim::Fn<void(model::Conversation *info)> done
+    const std::string &id,
+    prim::Fn<void(model::Conversation *info, uint64_t markEpoch, uint64_t confirmEpoch)> done
 ) {
+    const uint64_t markEpochAtStart    = _read->unreadMarkEpoch;
+    const uint64_t confirmEpochAtStart = _read->unreadMarkConfirmedEpoch;
     _read->call(
         "conversations.info",
         net::formEncode({{"channel", id}}),
-        [this, id, done = std::move(done)](const json::Document &doc, const std::string &err) {
+        [this, id, done = std::move(done), markEpochAtStart, confirmEpochAtStart](
+            const json::Document &doc, const std::string &err
+        ) {
             if (err == "channel_not_found")
                 markDead(id);
             if (!err.empty()) {
-                done(nullptr);
+                done(nullptr, markEpochAtStart, confirmEpochAtStart);
                 return;
             }
             model::Conversation info = mapjson::toConversation(doc.root()["channel"], _store);
-            done(&info);
+            done(&info, markEpochAtStart, confirmEpochAtStart);
         },
         Read::Lane::Background
     );
@@ -3720,8 +3728,29 @@ void SlackBackend::Read::noteUnreadMark(ConvRef c, Ts target) {
         UnreadMark{target - 1, target, ++unreadMarkEpoch, 0};
 }
 
-bool SlackBackend::directConversationHeld(const std::string &id) const {
-    return _read && _read->unreadMarks.count(id) != 0;
+bool SlackBackend::directConversationHeld(
+    const std::string &id, uint64_t markEpochAtStart, uint64_t confirmEpochAtStart
+) const {
+    if (!_read)
+        return false;
+    const auto it = _read->unreadMarks.find(id);
+    if (it == _read->unreadMarks.end())
+        return false;
+    const Read::UnreadMark &mark = it->second;
+    const bool beforeMark    = markEpochAtStart < mark.epoch;
+    const bool beforeConfirm = mark.confirmedEpoch == 0 || confirmEpochAtStart < mark.confirmedEpoch;
+    return beforeMark || beforeConfirm;
+}
+
+void SlackBackend::releaseDirectConversationHold(
+    const std::string &id, model::Ts lastRead, model::Ts covered
+) {
+    if (!_read)
+        return;
+    const auto it = _read->unreadMarks.find(id);
+    if (it != _read->unreadMarks.end() &&
+        lastRead >= std::max(it->second.target, covered))
+        _read->unreadMarks.erase(it);
 }
 
 void SlackBackend::Read::confirmUnreadMark(ConvRef c, Ts target, bool ok) {

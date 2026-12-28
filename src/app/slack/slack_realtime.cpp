@@ -112,11 +112,17 @@ struct SlackBackend::Live {
     void onContended();
 
     // ── resyncUnreads ───────────────────────────────────────────────────────
-    int                                                      resyncInFlight = 0;
-    std::vector<std::pair<std::string, model::Conversation>> patches;
-    plat::TimerId                                            patchTimer = 0;
-    void                                                     resyncUnreads();
-    void                                                     applyPatches();
+    struct DirectPatch {
+        std::string        id;
+        model::Conversation info;
+        uint64_t           markEpoch    = 0;
+        uint64_t           confirmEpoch = 0;
+    };
+    int                      resyncInFlight = 0;
+    std::vector<DirectPatch> patches;
+    plat::TimerId            patchTimer = 0;
+    void                     resyncUnreads();
+    void                     applyPatches();
 
     // ── The presence link ───────────────────────────────────────────────────
     std::unique_ptr<RtmPresence> rtm;
@@ -677,13 +683,16 @@ void SlackBackend::Live::resyncUnreads() {
     resyncInFlight = int(ids.size());
     LOG_INFO("slack", "resyncUnreads: recovering unread for %zu DMs/MPDMs", ids.size());
     for (const std::string &id : ids)
-        b.sweepInfo(id, [this, id](model::Conversation *info) {
+        b.sweepInfo(id, [this, id](
+                            model::Conversation *info, uint64_t markEpochAtStart,
+                            uint64_t confirmEpochAtStart
+                        ) {
             if (resyncInFlight > 0)
                 --resyncInFlight;
             if (!info)
                 return;
             // Batched: one Store update per burst of answers.
-            patches.emplace_back(id, std::move(*info));
+            patches.push_back({id, std::move(*info), markEpochAtStart, confirmEpochAtStart});
             if (!patchTimer)
                 patchTimer = b._app.addTimer(kUnreadPatchMs, false, [this] {
                     patchTimer = 0;
@@ -693,8 +702,10 @@ void SlackBackend::Live::resyncUnreads() {
 }
 
 void SlackBackend::Live::applyPatches() {
-    for (const auto &[id, info] : patches)
-        b.reconcileDirectConversation(id, info);
+    for (const auto &patch : patches)
+        b.reconcileDirectConversation(
+            patch.id, patch.info, patch.markEpoch, patch.confirmEpoch
+        );
     patches.clear();
 }
 

@@ -42,14 +42,19 @@ SlackBackend::~SlackBackend() {
 }
 
 void SlackBackend::reconcileDirectConversation(
-    const std::string &id, const model::Conversation &info
+    const std::string &id,
+    const model::Conversation &info,
+    uint64_t                    markEpochAtStart,
+    uint64_t                    confirmEpochAtStart
 ) {
     const model::ConvRef ref = _store.findConversation(id);
     if (ref == model::kNoConv)
         return;
     const model::Conversation &current = _store.conversation(ref);
-    if (directConversationHeld(id)) {
-        // Keep the local Mark unread; only newer activity moves the head.
+    if (directConversationHeld(id, markEpochAtStart, confirmEpochAtStart)) {
+        // A request from before the local Mark unread / confirmation cannot
+        // speak for it: keep the optimistic cursor; only newer activity moves
+        // the head.
         if (info.latest > current.latest)
             _store.updateConversation(ref, [&info](model::Conversation &x) {
                 x.latest = std::max(x.latest, info.latest);
@@ -61,8 +66,10 @@ void SlackBackend::reconcileDirectConversation(
     if (info.lastRead < current.lastRead && info.latest <= current.latest)
         return;
     if (info.lastRead <= current.lastRead && info.latest <= current.latest &&
-        info.unread <= current.unread && info.unread <= current.mentions)
+        info.unread <= current.unread && info.unread <= current.mentions) {
+        releaseDirectConversationHold(id, info.lastRead, std::max(current.latest, info.latest));
         return;
+    }
 
     const bool readAdvanced = info.lastRead > current.lastRead;
     uint32_t   newerUnread = 0;
@@ -84,6 +91,7 @@ void SlackBackend::reconcileDirectConversation(
             x.mentions = std::max(x.mentions, info.unread);
         }
     });
+    releaseDirectConversationHold(id, info.lastRead, std::max(current.latest, info.latest));
 }
 
 net::Client &SlackBackend::transfers() {
