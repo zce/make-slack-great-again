@@ -1,4 +1,4 @@
-// SettingsDialog: the AI assistance, Storage, System and About pages.
+// SettingsDialog: the AI assistance, Storage, General and About pages.
 #include "screens/settings/settings_dialog.h"
 #include "screens/settings/settings_model.h"
 #include "screens/settings/settings_parts.h"

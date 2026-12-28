@@ -5683,7 +5683,7 @@ void Shell::openSettingsPage(uint8_t page) {
 
 #ifdef MSGA_SELF_UPDATE
 void Shell::checkForUpdates() {
-    openSettingsPage(uint8_t(settings::SettingsDialog::Page::System));
+    openSettingsPage(uint8_t(settings::SettingsDialog::Page::About));
     if (_updater && !_updater->busy())
         _updater->checkNow(); // the page shows it from Started on
 }

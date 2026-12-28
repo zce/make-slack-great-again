@@ -8952,7 +8952,7 @@ TEST("Slack deep links: MSGA's msga:// spellings reach the same targets") {
 
 TEST("workspaces: the presence mode and real input reach every running workspace") {
     TwoWorkspaces w;
-    w.settings.presence = 1; // Settings → System → Presence: while using
+    w.settings.presence = 1; // Settings → General → Presence: while using
     w.sh->applySettings();
     CHECK(w.fa.mode == Backend::PresenceMode::WhileUsing);
     CHECK(w.fb.mode == Backend::PresenceMode::WhileUsing); // the background one too

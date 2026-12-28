@@ -41,7 +41,7 @@ auth::WorkspaceRecord toRecord(const Credentials &c);
 Credentials           fromRecord(const auth::WorkspaceRecord &r);
 
 // The app registration (credentials.cmake at build time), with the user's
-// own keys from Settings → System taking precedence field by field.
+// own keys from Settings → General taking precedence field by field.
 struct AppConfig {
     std::string clientId, clientSecret, appToken; // appToken: xapp- (Socket Mode)
 };

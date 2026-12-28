@@ -840,7 +840,7 @@ void SettingsDialog::buildAppearance() {
             _s.customTrayIcon = on;
             changed();
         };
-        // Nothing to draw it in with System → Use tray off.
+        // Nothing to draw it in with General → Use tray off.
         custom->setEnabled(_s.useTray);
         _p->trayChange->setEnabled(_s.useTray);
     }
