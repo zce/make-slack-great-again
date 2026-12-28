@@ -863,16 +863,20 @@ void Accounts::authLost(uint64_t serial, const std::string &error) {
     LOG_WARN("accounts", "%s: signed out (%s)", r->key.c_str(), error.c_str());
     const std::string workspaceName = r->store.workspaceName;
     const std::string key           = r->key;
+    // Leaving an expired session clears the view's pending navigation.
+    // A launch link may still be waiting for another workspace to connect.
+    const bool        open = r == _active;
+    const std::string link = open ? _shell.pendingSlackLink() : std::string();
     if (!r->slack) {
         drop(r, true);
+        if (!link.empty())
+            _shell.openSlackLink(link);
         _shell.notifySessionExpired(workspaceName, key);
         resolveSignin();
         return;
     }
     // Reopen the expired workspace on its cache to retire views waiting on
-    // the old backend. A launch link may still need a different workspace.
-    const bool        open = r == _active;
-    const std::string link = open ? _shell.pendingSlackLink() : std::string();
+    // the old backend.
     if (open)
         showSignedOut();
     if (r->lastOpen == model::kNoConv)

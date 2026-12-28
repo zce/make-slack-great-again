@@ -16,6 +16,9 @@
 #include "ui/scroll.h"
 
 #include "app/screens/messages/image_cache.h"
+#ifdef MSGA_HAVE_MESSAGES
+#include "app/screens/messages/message_list.h"
+#endif
 
 #include <memory>
 
@@ -128,6 +131,22 @@ TEST("mobile: a conversation takes the window, Back returns to the list") {
     pump();
     CHECK(p.chat());
 }
+
+#ifdef MSGA_HAVE_MESSAGES
+TEST("permalinks: returning to the list then linking to the same chat reveals its messages") {
+    Phone p;
+    p.sh->open(p.design());
+    pump();
+    const Ts ts = p.store.conversation(p.design()).messages.front().ts;
+    REQUIRE(p.sh->mobileBack());
+    pump();
+    REQUIRE(p.list() && !p.chat());
+    p.sh->jumpToMessage(p.design(), ts, 0);
+    pump();
+    CHECK(p.chat() && !p.list());
+    CHECK(static_cast<screens::MessageList *>(p.sh->messagesView())->flashing(ts));
+}
+#endif
 
 TEST("mobile: a thread covers the messages and their header; Back closes it first") {
     Phone p;

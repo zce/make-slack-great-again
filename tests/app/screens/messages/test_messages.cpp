@@ -5102,6 +5102,33 @@ TEST("loading: Retry on the first history page keeps the requested permalink") {
     CHECK(missing == 0);
 }
 
+TEST("loading: a recovered channel resumes the link when new rows replace Retry") {
+    for (bool inHead : {false, true}) {
+        HoldEnv       e;
+        const ConvRef c      = e.conv("C1");
+        const Ts      target = 1797900000654321;
+        int           missing = 0;
+        e.list->showConversation(c);
+        e.list->jumpTo(target, [&] { ++missing; });
+        REQUIRE(until([&] { return e.backend.history.size() == 1; }));
+        e.backend.history.front()(false, "network_error");
+        REQUIRE(e.list->state() == MessageList::State::Error);
+        // A foreground poll can fill the list before the reader clicks Retry.
+        std::vector<model::Message> head;
+        for (int i = inHead ? 0 : 1; i < 60; ++i)
+            head.push_back(msgAt(e.mira, target + i, "Post"));
+        e.store.addPage(c, std::move(head));
+        if (!inHead) {
+            REQUIRE(until([&] { return e.backend.history.size() == 2; }));
+            CHECK(e.backend.historyBefore.back() == target + 1);
+            e.store.addMessage(c, msgAt(e.mira, target, "Linked post"));
+            e.backend.history.back()(true, {});
+        }
+        REQUIRE(until([&] { return showsJump(*e.list, target); }));
+        CHECK(missing == 0);
+    }
+}
+
 TEST("loading: a stationary history boundary stops the permalink and automatic paging") {
     HoldEnv       e;
     const ConvRef c      = e.conv("C1");
@@ -5172,6 +5199,12 @@ TEST("loading: explicit retry of an uncached thread returns to the linked reply"
     REQUIRE(e.backend.threads.size() == 1);
     e.backend.threads.front()(false, "network_error");
     REQUIRE(e.list->state() == MessageList::State::Error);
+    // A key that only changes focus must not abandon the retry destination.
+    e.win->setFocus(&e.list->list());
+    auto *hooks = app().platform().testHooks();
+    hooks->injectKey(e.win->native(), plat::Key::Tab, true);
+    hooks->injectKey(e.win->native(), plat::Key::Tab, false);
+    pump(4);
     e.list->retry();
     REQUIRE(e.backend.threads.size() == 2);
     e.store.setThreadRoot(conv, msgAt(e.mira, root, "Old parent"));

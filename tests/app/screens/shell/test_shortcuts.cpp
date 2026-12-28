@@ -1710,6 +1710,42 @@ TEST("shortcuts: modal dialogs and previews block history navigation") {
 #endif
 }
 
+#ifdef MSGA_HAVE_MESSAGES
+TEST("permalinks: Ctrl+J from the composer supersedes a link awaiting channel refresh") {
+    Harness      h;
+    Conversation channel;
+    channel.id             = "CJUMP";
+    channel.name           = "jump";
+    channel.hasMoreBefore  = false;
+    channel.refreshingHead = true;
+    const Ts first         = 1797900000000000;
+    channel.lastRead       = first + 20;
+    for (int i = 0; i < 100; ++i) {
+        Message m;
+        m.ts   = first + i;
+        m.user = h.store.me;
+        m.text = "Row";
+        channel.messages.push_back(std::move(m));
+    }
+    const ConvRef c = h.store.addConversation(std::move(channel));
+    h.sh->jumpToMessage(c, first + 90, 0);
+    auto &list = *static_cast<screens::MessageList *>(h.sh->messagesView());
+    REQUIRE(until([&] { return list.flashing(first + 90); }));
+    h.edit().focus();
+    REQUIRE(h.win->focusView() == &h.edit());
+    h.chord(kCtrl, K::J);
+    h.store.updateConversation(c, [](Conversation &x) { x.refreshingHead = false; });
+    pump(10);
+    CHECK_FALSE(list.flashing(first + 90));
+    REQUIRE(until([&] {
+        for (int i = list.list().firstVisible(); i >= 0 && i <= list.list().lastVisible(); ++i)
+            if (list.items()[size_t(i)].ts == first + 21)
+                return true;
+        return false;
+    }));
+}
+#endif
+
 TEST("shortcuts: Alt+Up/Down walk the sidebar, with Shift its unread rows") {
     Harness h;
     pump();

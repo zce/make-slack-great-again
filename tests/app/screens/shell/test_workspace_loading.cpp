@@ -5,6 +5,7 @@
 #include "app/screens/messages/thread_panel.h"
 #ifdef MSGA_MULTIBACKEND
 #include "app/mattermost/api.h"
+#include "app/mattermost/backend.h"
 #endif
 #include "base/time.h"
 #include "screens/shell/accounts.h"
@@ -255,6 +256,34 @@ TEST("permalinks: a cached channel target survives a disjoint first page on rest
 }
 
 #ifdef MSGA_MULTIBACKEND
+TEST("permalinks: losing the active Mattermost session preserves a pending Slack link") {
+    if (fakeslack::server().empty())
+        return;
+    LinkStartup e;
+    fakeslack::set(R"({"conversations.history":{"ok":true,"messages":[
+        {"ts":"1797900000.654321","user":"UME","text":"Target"}]}})");
+    mattermost::Credentials c;
+    c.server = fakeslack::server();
+    c.token  = "fixture-token";
+    c.userId = "U1";
+    c.teamId = "TMMSTART";
+    const auto first = mattermost::toRecord(c);
+    e.accounts.store().save(first);
+    const auto target = e.save("fixture-2");
+    e.accounts.store().setActive(first.key());
+    e.accounts.start();
+    REQUIRE(e.ctx.store().workspaceId == c.teamId);
+    REQUIRE(e.sh.openLink("https://fixture-2.slack.com/archives/C0THREAD/p1797900000654321"));
+    REQUIRE(!e.sh.pendingSlackLink().empty());
+    auto lost = static_cast<mattermost::Backend &>(e.ctx.backend()).onAuthLost;
+    lost("invalid_auth");
+    auto &list = *static_cast<screens::MessageList *>(e.sh.messagesView());
+    REQUIRE(e.until([&] { return showsTarget(list); }));
+    CHECK_STR(e.accounts.store().active(), target);
+    e.accounts.signOut(target);
+    e.accounts.signOut(first.key());
+}
+
 TEST("workspace loading: a Mattermost account's last team signed out takes its DM sort along") {
     std::string err;
     auto        app = ui::App::create(&err);

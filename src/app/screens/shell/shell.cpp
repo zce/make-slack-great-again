@@ -2591,6 +2591,7 @@ void Shell::jumpToUnread() {
         !_composer->isAncestorOf(f) && !_thread->composer->isAncestorOf(f))
         return;
 #ifdef MSGA_HAVE_MESSAGES
+    cancelMessageJump();
     showMessageArea();
     static_cast<screens::MessageList *>(_messages)->jumpToUnread();
 #endif
@@ -3546,15 +3547,18 @@ void Shell::jumpToMessage(ConvRef conv, Ts ts, Ts thread) {
         open(conv);
     if (conv != _current)
         return;
+    // Back on mobile hides the conversation but keeps it selected.
+    if constexpr (kMobile)
+        showPane(false);
     // A jump from the Files tab (or the canvas) returns to Messages first:
     // the target row lives behind the message list, not the other page.
 #ifdef MSGA_HAVE_MESSAGES
     showTab(ConvTabs::kMessages);
     // A reply held by the Threads feed may predate every loaded channel
-    // page. Only broadcasts also have a channel row.
+    // page. A broadcast may also be outside the loaded channel history.
     if (!thread) {
         const auto *m = _ctx.store().findMessage(conv, ts);
-        if (m && m->isReply() && !m->isBroadcast())
+        if (m && m->isReply() && _ctx.store().indexOf(conv, ts) == SIZE_MAX)
             thread = m->threadTs;
     }
     if (thread) {

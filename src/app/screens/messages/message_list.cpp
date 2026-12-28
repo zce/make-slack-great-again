@@ -708,10 +708,14 @@ class MessageList::RowList final : public ui::VirtualList {
 public:
     RowList(Adapter *a, MessageList &owner) : VirtualList(a), _owner(owner) {}
     bool onEvent(ui::Event &e) override {
-        // A reader who moved away from the cached target owns the viewport.
-        if (_owner._refreshJump &&
-            (e.type == ui::EventType::Scroll || e.type == ui::EventType::PointerDown ||
-             e.type == ui::EventType::KeyDown))
+        // Navigating the cached rows supersedes a link. Moving focus to
+        // Retry or pressing a modifier leaves the destination intact.
+        using K = plat::Key;
+        const bool navigate = e.type == ui::EventType::KeyDown &&
+                              (e.key == K::Up || e.key == K::Down || e.key == K::PageUp ||
+                               e.key == K::PageDown || e.key == K::Home || e.key == K::End);
+        if ((_owner._refreshJump || _owner._unreadJump) && !_owner._items.empty() &&
+            (e.type == ui::EventType::Scroll || e.type == ui::EventType::PointerDown || navigate))
             _owner.cancelJump();
         return _owner.selectKey(e) || VirtualList::onEvent(e);
     }
@@ -1094,7 +1098,6 @@ void MessageList::clear() {
     _threadFailed        = false;
     _threadRefreshFailed = false;
     _historyFailed       = false;
-    _unreadJump          = false;
     _inlineThreads.clear();
     _inlineFailed.clear();
     _inlineLoaded.clear();
@@ -1145,7 +1148,6 @@ void MessageList::showConversation(ConvRef conv) {
     _openAnchor        = {};
     _openLastRead      = 0;
     _unreadCursor      = _openPending ? _ctx.store().conversation(conv).lastRead : 0;
-    _unreadJump        = false;
     if (_openPending) {
         const std::string &id = _ctx.store().conversation(conv).id;
         const std::string &ws = _ctx.store().workspaceId;
@@ -1191,7 +1193,6 @@ void MessageList::showThread(ConvRef conv, Ts root, Ts jumpTarget) {
     _ctx.store().setVisibleRange(conv, 0, root);
     cancelJump();
     _jumpTs = jumpTarget;
-    _unreadJump = false;
     const bool haveThread =
         conv != model::kNoConv && _ctx.store().replies(conv, root) != nullptr &&
         _ctx.store().findMessage(conv, root) != nullptr;
@@ -1530,9 +1531,13 @@ void MessageList::onChange(const model::Change &ch) {
     case CK::Meta:
         // Recheck the channel timestamp against the final page boundary.
         // A disjoint head may have evicted even a previously visible row.
-        if (!_root && !_historyFailed && _refreshJump && ch.conv == _conv &&
-            !_ctx.store().conversation(_conv).refreshingHead)
-            jumpTo(_refreshJump, std::move(_jumpMissing), _jumpPages);
+        if (!_root && ch.conv == _conv && (_refreshJump || _unreadJump) &&
+            !_ctx.store().conversation(_conv).refreshingHead) {
+            if (_unreadJump)
+                scheduleEdgeCheck();
+            else if (!_historyFailed)
+                jumpTo(_refreshJump, std::move(_jumpMissing), _jumpPages);
+        }
         // A thread hidden or shown (an app-local mark: muted threads and
         // reminders move the revision too, and leave the items as they are).
         if (_root == 0 && ch.conv == _conv && _ctx.store().localRevision() != _seenLocalRev)
@@ -1587,7 +1592,7 @@ void MessageList::onChange(const model::Change &ch) {
     // dispatch, avoiding a transient sidebar unread until the edge timer.
     // Other arrivals wait for the post-layout visibility check.
     const bool readOnArrival = _root == 0 && ch.kind == CK::Append && ch.live && visible() &&
-                               _reading && !_openPending && !_jumpTs &&
+                               _reading && !_openPending && !_jumpTs && !_refreshJump &&
                                !_ctx.unreadHeld(_conv, 0) &&
                                (_list->pinned() || _list->atEnd());
     if (ch.kind == CK::Reset) {
@@ -1955,14 +1960,21 @@ void MessageList::checkEdges() {
         }
         return;
     }
-    if (_refreshJump)
-        return; // wait for the new channel head before paging or marking read
+    if (_refreshJump) {
+        // A poll or live arrival can replace the empty error screen, taking
+        // Retry with it. Resume once, using the rows we now have.
+        if (_historyFailed && !_items.empty())
+            retry();
+        return;
+    }
+    const model::Conversation &c = _ctx.store().conversation(_conv);
+    if (_unreadJump && c.refreshingHead)
+        return; // page towards the unread cursor from the refreshed boundary
     // Don't mark the temporary bottom as read while waiting for an explicit target.
     if (_openPending && applyOpenTarget()) {
         scheduleEdgeCheck(); // once the list is where it landed
         return;
     }
-    const model::Conversation &c = _ctx.store().conversation(_conv);
     // Marked unread here: it stays so, new messages and all, until opened
     // again.
     if (visible() && _reading && !_jumpTs && !_openPending && !c.messages.empty() &&
@@ -3255,7 +3267,6 @@ void MessageList::jumpToUnread() {
 
 void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
     cancelJump();
-    _unreadJump  = false;
     _jumpTs      = ts;
     _jumpMissing = std::move(onMissing);
     _jumpPages   = pages > 0 ? pages : INT_MAX;
@@ -3284,6 +3295,7 @@ void MessageList::jumpTo(Ts ts, prim::Fn<void()> onMissing, int pages) {
 void MessageList::cancelJump() {
     _jumpTs      = 0;
     _refreshJump = 0;
+    _unreadJump  = false;
     _jumpMissing = {};
     // A message timestamp is conversation-scoped: its highlight cannot
     // outlive the jump or leak into another conversation.
@@ -3644,8 +3656,8 @@ void MessageList::saveAnchor() {
 }
 
 bool MessageList::applyOpenTarget() {
-    if (!_openPending || _jumpTs || _root != 0 || _conv == model::kNoConv || _items.empty() ||
-        _list->height() <= 0)
+    if (!_openPending || _jumpTs || _refreshJump || _root != 0 || _conv == model::kNoConv ||
+        _items.empty() || _list->height() <= 0)
         return false;
     _openPending = false;
     if (!_openAnchor.conv.empty()) {
