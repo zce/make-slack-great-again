@@ -438,7 +438,6 @@ private:
     void        buildMain(ui::View *parent, bool flushEdges);
     void        showMessageArea(); // out of a full-width thread panel
     void        closeThreadOnEscape();
-    void        navigateUnread(bool next);
     void        jumpToUnread();
     void        pressTool(int tool); // Ctrl+Shift+A
     bool        offerSaving();       // where messages can't be saved

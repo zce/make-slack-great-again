@@ -46,7 +46,7 @@ enum class Id : uint8_t {
     SwitchWorkspace7,
     SwitchWorkspace8,
     SwitchWorkspace9,
-    PreviousUnread,
+    PrevUnread,
     NextUnread,
     JumpToUnread,
     // ── Composer scope ──────────────────────────────────────────────────────

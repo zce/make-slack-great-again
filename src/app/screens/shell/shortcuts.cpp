@@ -105,9 +105,9 @@ const Def kDefs[] = {
     // otherwise Ctrl+Z stays the editor's own undo.
     {Id::UndoSend, Scope::Composer, true, N_("Undo send"), {{K::Z, Ctrl}, kNone}},
 
-    {Id::PreviousUnread, Scope::Window, true, N_("Previous unread conversation"),
+    {Id::PrevUnread, Scope::Documented, true, N_("Previous unread conversation"),
      {{K::Up, Alt | Shift}, kNone}},
-    {Id::NextUnread, Scope::Window, true, N_("Next unread conversation"),
+    {Id::NextUnread, Scope::Documented, true, N_("Next unread conversation"),
      {{K::Down, Alt | Shift}, kNone}},
     {Id::JumpToUnread, Scope::Window, true, N_("Jump to first unread message"),
      {{K::J, Ctrl}, kNone}},
