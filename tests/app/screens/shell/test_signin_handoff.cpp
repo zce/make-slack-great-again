@@ -319,7 +319,7 @@ TEST("sign-in handoff: a remint does not resurrect a workspace signed out meanwh
         R"([
         {"ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
         {"ok":true,"team_id":"TNEW","team":"New Co","user_id":"UME","url":"https://files.slack.com/"},
-        {"__delay":0.5,"ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
+        {"__hold":"hold-remint-stale","ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
         {"ok":true,"team_id":"TNEW","team":"New Co","user_id":"UME","url":"https://files.slack.com/"}
         ])"
     );
@@ -336,6 +336,7 @@ TEST("sign-in handoff: a remint does not resurrect a workspace signed out meanwh
     shell::Shell        sh(ctx, win, settings, {});
     net::Client         client(app->platform());
     shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    fakeslack::Hold     hold("hold-remint-stale");
     slack::Credentials  stale;
     stale.teamId       = "TSTALE";
     stale.teamName     = "Stale Co";
@@ -354,7 +355,8 @@ TEST("sign-in handoff: a remint does not resurrect a workspace signed out meanwh
     REQUIRE(waitLocal(*app, [&] { return accounts.store().find(keyN) != nullptr; }));
     REQUIRE(waitLocal(*app, [&] { return fakeslack::Log().count("auth.test") >= 3; }));
     accounts.signOut(keyS);
-    pumpLocal(*app, 900);
+    hold.releaseNow();
+    REQUIRE(waitLocal(*app, [&] { return !accounts.remintPending(); }));
     CHECK(accounts.store().find(keyS) == nullptr);
     CHECK(accounts.store().find(keyN) != nullptr);
     accounts.signOut(keyN);
@@ -381,7 +383,7 @@ TEST("sign-in handoff: a remint does not steal an active workspace the user swit
         R"([
         {"ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
         {"ok":true,"team_id":"TNEW","team":"New Co","user_id":"UME","url":"https://files.slack.com/"},
-        {"__delay":0.5,"ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
+        {"__hold":"hold-remint-switch","ok":true,"team_id":"TSTALE","team":"Stale Co","user_id":"UME","url":"https://files.slack.com/"},
         {"ok":true,"team_id":"TX","team":"X Co","user_id":"UME","url":"https://files.slack.com/"}
         ])"
     );
@@ -398,6 +400,7 @@ TEST("sign-in handoff: a remint does not steal an active workspace the user swit
     shell::Shell        sh(ctx, win, settings, {});
     net::Client         client(app->platform());
     shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    fakeslack::Hold     hold("hold-remint-switch");
     slack::Credentials  stale;
     stale.teamId       = "TSTALE";
     stale.teamName     = "Stale Co";
@@ -437,6 +440,7 @@ TEST("sign-in handoff: a remint does not steal an active workspace the user swit
     REQUIRE(waitLocal(*app, [&] {
         return accounts.store().active() == keyX && liveStore(keyX) != nullptr;
     }));
+    hold.releaseNow();
     REQUIRE(waitLocal(*app, [&] {
         const auto *r = accounts.store().find(keyS);
         return r && slack::fromRecord(*r).cookie == "xoxd-new";
@@ -467,7 +471,7 @@ TEST("sign-in handoff: converting to session skips removed or already-session ta
     fakeslack::script(
         "team.info",
         R"([
-        {"__delay":0.5,"ok":true,"team":{"domain":"files"}},
+        {"__hold":"hold-convert","ok":true,"team":{"domain":"files"}},
         {"ok":true,"team":{"domain":"files"}},
         {"ok":true,"team":{"domain":"files"}}
         ])"
@@ -493,6 +497,7 @@ TEST("sign-in handoff: converting to session skips removed or already-session ta
     shell::Shell        sh(ctx, win, settings, {});
     net::Client         client(app->platform());
     shell::Accounts     accounts(ctx, sh, win, settings, {}, none, client, {});
+    fakeslack::Hold     hold("hold-convert");
     slack::Credentials  session;
     session.teamId       = "TS";
     session.teamName     = "Session Co";
@@ -529,6 +534,7 @@ TEST("sign-in handoff: converting to session skips removed or already-session ta
     manual.workspaceUrl = "https://files.slack.com";
     manual.iconUrl      = "https://example.test/manual.png";
     accounts.store().save(slack::toRecord(manual));
+    hold.releaseNow();
     REQUIRE(waitLocal(*app, [&] {
         const auto *r = accounts.store().find(keyC);
         return r && slack::fromRecord(*r).cookie == "xoxd-shared";

@@ -36,6 +36,7 @@
 #include "plat/audio.h"
 #include "plat/testing.h"
 #include "ui/controls.h"
+#include "ui/form_factor.h"
 
 #include <algorithm>
 #include <climits>
@@ -1406,6 +1407,8 @@ TEST("actions: a reaction pill toggles mine; the newest message on screen marks 
 }
 
 TEST("actions: the hover toolbar on the list's top message comes down to stay whole") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.list->showConversation(design);
@@ -1432,6 +1435,8 @@ TEST("actions: the hover toolbar on the list's top message comes down to stay wh
 }
 
 TEST("actions: the toolbar's one-click reactions add mine, and a second click takes it back") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.ctx.quickReactions = [] { return std::vector<std::string>{"tada", "eyes", "+1"}; };
@@ -1480,6 +1485,8 @@ TEST("actions: the toolbar's one-click reactions add mine, and a second click ta
 }
 
 TEST("actions: one-click reactions go in my skin tone and find mine under any tone or name") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.ctx.quickReactions = [] {
@@ -1887,12 +1894,12 @@ TEST("actions: the message menu, item for item, acts through the backend") {
         "Pin to channel|Get notified about new replies|-|Summarize down"
     );
     const auto items = e.list->menuItems(linked);
-    CHECK_STR(items[0].hint, "T");
-    CHECK_STR(items[1].hint, "R");
-    CHECK_STR(items[4].hint, "L");
+    CHECK_STR(items[0].hint, ui::kMobile ? "" : "T");
+    CHECK_STR(items[1].hint, ui::kMobile ? "" : "R");
+    CHECK_STR(items[4].hint, ui::kMobile ? "" : "L");
     CHECK_STR(items[5].hint, "Ctrl+C");
-    CHECK_STR(items[7].hint, "U");
-    CHECK_STR(items[11].hint, "P");
+    CHECK_STR(items[7].hint, ui::kMobile ? "" : "U");
+    CHECK_STR(items[11].hint, ui::kMobile ? "" : "P");
     CHECK_STR(items[12].hint, ""); // follow/unfollow has no shortcut
     CHECK(items[0].icon == uint16_t(gfx::Icon::MessageSquareReply));
     CHECK(items[1].icon == uint16_t(gfx::Icon::Smile));
@@ -3151,6 +3158,8 @@ TEST("actions: right clicking a link keeps the message menu and offers the click
 }
 
 TEST("actions: the hover toolbar — react, reply, forward, save, more; save toggles") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     Env           e(true);
     const ConvRef design  = e.conv("C0DESIGN");
     ConvRef       fwdConv = model::kNoConv;
@@ -3220,6 +3229,8 @@ TEST("actions: the hover toolbar — react, reply, forward, save, more; save tog
 }
 
 TEST("actions: Up/Down choose a message; Enter replies, Shift+F10 opens its menu") {
+    if constexpr (ui::kMobile)
+        return; // no hover toolbar to open a reply from the keyboard
     Env           e(true);
     const ConvRef design = e.conv("C0DESIGN");
     e.list->showConversation(design);
@@ -3317,6 +3328,8 @@ TEST("actions: after a click Up/Down scroll the list, and Enter does nothing") {
 }
 
 TEST("actions: the toolbar's bookmark follows the menu's Save for later") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv   e;
     const Ts ts = e.nth(1);
     e.move(e.on(ts));
@@ -3352,6 +3365,8 @@ TEST("actions: moving the mouse takes over from the keys, on the row it was rest
 }
 
 TEST("actions: the mouse in the menu of the message the keys chose keeps it chosen") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv e;
     e.move(e.on(e.nth(1)));
     e.tabIn();
@@ -3427,6 +3442,8 @@ TEST("actions: keys faster than the frames each move the choice") {
 }
 
 TEST("actions: the chosen message scrolled out of view has no toolbar and takes no keys") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv e;
     e.tabIn();
     const ui::RectF view = e.list->list().windowRect();
@@ -3448,6 +3465,8 @@ TEST("actions: the chosen message scrolled out of view has no toolbar and takes 
 }
 
 TEST("actions: the toolbar of a message the keys chose goes with the focus, and comes back") {
+    if constexpr (ui::kMobile)
+        return; // the phone shell has no hover toolbar
     KeyEnv    e;
     ui::View *other = e.win->root().add<ui::View>();
     other->setFocusable(true);
@@ -5386,7 +5405,7 @@ TEST("selection: the message menu adds Copy only on highlighted text") {
     auto items = e.list->menuItems(a, selected);
     CHECK(menuLabels(items).starts_with("Copy|-|Reply in thread|"));
     CHECK(items.front().id == MessageList::kCopySelection);
-    CHECK_STR(items.front().hint, "Ctrl+C");
+    CHECK_STR(items.front().hint, ui::kMobile ? "" : "Ctrl+C");
     for (const ui::MenuItem &item : items)
         if (item.id == MessageList::kCopyText)
             CHECK_STR(item.hint, "");

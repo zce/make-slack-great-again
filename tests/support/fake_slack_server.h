@@ -10,6 +10,7 @@
 #include "prim/fn.h"
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace fakeslack {
 
@@ -39,6 +40,28 @@ const TlsProxy &tlsProxy();
 // Standing answers and one method's sequence of answers (raw JSON).
 void set(const std::string &answers);
 void script(const char *method, const std::string &responses);
+// Release an answer carrying "__hold": "<name>" (or the next reset does).
+void release(const std::string &name);
+// RAII release for a held answer; safe when the answer was never reached.
+class Hold {
+public:
+    explicit Hold(std::string name) : _name(std::move(name)) {}
+    ~Hold() {
+        if (!_name.empty())
+            release(_name);
+    }
+    Hold(const Hold &)            = delete;
+    Hold &operator=(const Hold &) = delete;
+    void  releaseNow() {
+        if (!_name.empty()) {
+            release(_name);
+            _name.clear();
+        }
+    }
+
+private:
+    std::string _name;
+};
 
 // A snapshot of requests and WebSocket frames seen by the fake. Returned
 // Values borrow this snapshot's document; keep it alive while using them.

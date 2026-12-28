@@ -41,6 +41,16 @@ WriteHook &writeHook() {
     return *h;
 }
 
+struct CloseHook {
+    base::Mutex       mutex;
+    prim::Fn<void()> fn;
+};
+
+CloseHook &closeHook() {
+    static CloseHook *h = new CloseHook;
+    return *h;
+}
+
 // Held around every cache file write and every wipe: a wipe never races a
 // write under way on a worker (it would bring the directory back), and two
 // writes of one file never cross. Never destroyed: a worker may still hold
@@ -675,6 +685,12 @@ void WorkspaceCache::setFailWritesForTest(int count) {
 
 void WorkspaceCache::setWriteHookForTest(prim::Fn<void(std::string_view)> hook) {
     WriteHook &h = writeHook();
+    base::Lock lock(h.mutex);
+    h.fn = std::move(hook);
+}
+
+void WorkspaceCache::setCloseHookForTest(prim::Fn<void()> hook) {
+    CloseHook &h = closeHook();
     base::Lock lock(h.mutex);
     h.fn = std::move(hook);
 }
@@ -1339,6 +1355,16 @@ void WorkspaceCache::close(bool keep) {
             _disk->closed = true;
             _disk->queue.clear();
             _disk->failed.clear();
+        }
+        {
+            CloseHook &h = closeHook();
+            prim::Fn<void()> hook;
+            {
+                base::Lock lock(h.mutex);
+                hook = h.fn;
+            }
+            if (hook)
+                hook();
         }
         base::Lock io(diskMutex());
     } else {

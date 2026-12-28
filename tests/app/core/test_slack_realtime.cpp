@@ -2886,9 +2886,10 @@ TEST("slack realtime: a slow open-chat poll does not stack across ticks") {
     const ConvRef c = e.conv("C1");
     REQUIRE(c != kNoConv);
     const int base = Log().count("conversations.history", "channel", "C1");
+    fakeslack::Hold hold("hold-open-chat");
     script(
         "conversations.history",
-        R"([{"ok": true, "has_more": false, "messages": [], "__delay": 0.8}])"
+        R"([{"ok": true, "has_more": false, "messages": [], "__hold": "hold-open-chat"}])"
     );
     e.be->setActiveConversation(c, 0);
     REQUIRE(pumpUntil(
@@ -2897,6 +2898,7 @@ TEST("slack realtime: a slow open-chat poll does not stack across ticks") {
     const int held = Log().count("conversations.history", "channel", "C1");
     pumpFor(400); // several 25 ms fg polls while the answer is still out
     CHECK(Log().count("conversations.history", "channel", "C1") == held);
+    hold.releaseNow();
     REQUIRE(pumpUntil(
         [&] { return Log().count("conversations.history", "channel", "C1") > held; }, 2500
     ));
@@ -2910,14 +2912,16 @@ TEST("slack realtime: a slow thread feed poll does not stack across ticks") {
         false,
         {},
         R"({"subscriptions.thread.getView": {"ok": true, "threads": [],
-                                               "total_unread_replies": 0, "__delay": 0.9}})",
+                                               "total_unread_replies": 0, "__hold": "hold-thread-feed"}})",
         "100"
     );
+    fakeslack::Hold hold("hold-thread-feed");
     REQUIRE(e.connect());
     REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") >= 1; }, 1500));
     const int held = count("subscriptions.thread.getView");
     pumpFor(500); // more than two 200 ms feed periods while the first is out
     CHECK(count("subscriptions.thread.getView") == held);
+    hold.releaseNow();
     REQUIRE(pumpUntil([&] { return count("subscriptions.thread.getView") > held; }, 2500));
 }
 
@@ -2926,18 +2930,20 @@ TEST("slack realtime: a slow periodic roster reload does not stack") {
         return;
     Env e(false, false, {}, nullptr, "200");
     REQUIRE(e.connect());
+    fakeslack::Hold hold("hold-roster");
     script(
         "users.conversations",
         R"([{"ok": true, "channels": [
               {"id": "C1", "name": "general", "is_channel": true, "is_member": true},
               {"id": "D1", "is_im": true, "user": "UMIRA"}],
-            "response_metadata": {"next_cursor": ""}, "__delay": 0.9}])"
+            "response_metadata": {"next_cursor": ""}, "__hold": "hold-roster"}])"
     );
     const int base = count("users.conversations");
     REQUIRE(pumpUntil([&] { return count("users.conversations") > base; }, 1500));
     const int held = count("users.conversations");
     pumpFor(450); // past a 300 ms OAuth roster period while it is out
     CHECK(count("users.conversations") == held);
+    hold.releaseNow();
     REQUIRE(pumpUntil([&] { return count("users.conversations") > held; }, 2000));
 }
 
@@ -2949,12 +2955,14 @@ TEST("slack realtime: slow periodic saved and star refreshes do not stack") {
     pumpFor(100);
     for (const char *method : {"saved.list", "stars.list", "drafts.list"}) {
         const int         base    = count(method);
-        const std::string answers = R"([{"ok": true, "__delay": 1.0}])";
+        fakeslack::Hold   hold("hold-saved");
+        const std::string answers = R"([{"ok": true, "__hold": "hold-saved"}])";
         script(method, answers.c_str());
         REQUIRE(pumpUntil([&] { return count(method) > base; }, 1500));
         const int held = count(method);
         pumpFor(750); // past a 600 ms periodic gap while the answer is out
         CHECK(count(method) == held);
+        hold.releaseNow();
         REQUIRE(pumpUntil([&] { return count(method) > held; }, 2000));
     }
 }
@@ -2966,14 +2974,16 @@ TEST("slack realtime: a slow periodic sections list does not stack") {
     REQUIRE(e.connect());
     pumpFor(100);
     const int base = count("users.channelSections.list");
+    fakeslack::Hold hold("hold-sections");
     script(
         "users.channelSections.list",
-        R"([{"ok": true, "channel_sections": [], "__delay": 1.0}])"
+        R"([{"ok": true, "channel_sections": [], "__hold": "hold-sections"}])"
     );
     REQUIRE(pumpUntil([&] { return count("users.channelSections.list") > base; }, 1500));
     const int held = count("users.channelSections.list");
     pumpFor(750);
     CHECK(count("users.channelSections.list") == held);
+    hold.releaseNow();
     REQUIRE(pumpUntil([&] { return count("users.channelSections.list") > held; }, 2000));
 }
 
@@ -3013,16 +3023,19 @@ TEST("slack realtime: an old DND poll does not overwrite a realtime dnd_updated"
     const model::UserRef me = e.store.me;
     REQUIRE(me != model::kNoUser);
     const int before = Log().count("dnd.teamInfo");
+    fakeslack::Hold hold("hold-old-dnd");
     script("dnd.teamInfo", R"([
-        {"__delay":0.25,"ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
+        {"__hold":"hold-old-dnd","ok":true,"users":{"UME":{"dnd_enabled":false}}}])");
     e.be->pollDndForTest();
     REQUIRE(pumpUntil([&] { return Log().count("dnd.teamInfo") > before; }, 1000));
+    REQUIRE(e.be->dndInFlightForTest());
     REQUIRE(push(envelope(
         "dnd-new",
         R"({"type":"dnd_updated","user":"UME","dnd_status":{"dnd_enabled":true}})"
     )));
     REQUIRE(pumpUntil([&] { return e.store.user(me).dnd; }, 1000));
-    pumpFor(400);
+    hold.releaseNow();
+    REQUIRE(pumpUntil([&] { return !e.be->dndInFlightForTest(); }, 1000));
     CHECK(e.store.user(me).dnd);
 }
 

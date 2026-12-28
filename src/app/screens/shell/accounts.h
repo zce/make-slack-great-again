@@ -86,6 +86,8 @@ public:
     int  oauthSlackWorkspaces() const;
 
     auth::WorkspaceStore &store() { return _store; }
+    // Tests: the session re-mint request is still in flight.
+    bool remintPending() const { return _remint != nullptr; }
 
 private:
     struct Running; // a signed-in workspace's backend and Store, open or not

@@ -14,6 +14,7 @@
 #include "support/fake_slack_server.h"
 #include "support/test.h"
 #include "ui/controls.h"
+#include "ui/form_factor.h"
 
 #include <algorithm>
 
@@ -102,7 +103,12 @@ TEST("expired workspace: the cached channel and thread stay available and read-o
     };
     CHECK(liveHas(first));
     CHECK(liveStore(first) == &cached);
-    CHECK(sh.current() == conv);
+    if constexpr (ui::kMobile) {
+        CHECK(sh.current() == model::kNoConv); // a phone starts on the channel list
+        sh.open(conv);
+    } else {
+        CHECK(sh.current() == conv);
+    }
     CHECK(cached.findMessage(conv, ts) != nullptr);
     CHECK(!sh.composer().enabled());
     CHECK(cached.findMessage(other, ts) == nullptr);
@@ -153,7 +159,12 @@ TEST("expired workspace: the cached channel and thread stay available and read-o
     app->pump(2);
     accounts.switchTo(first);
     CHECK(&ctx.store() == &cached);
-    CHECK(sh.current() == conv);
+    if constexpr (ui::kMobile) {
+        CHECK(sh.current() == model::kNoConv);
+        sh.open(conv);
+    } else {
+        CHECK(sh.current() == conv);
+    }
     CHECK(sh.workspaceNeedsSignIn());
     CHECK(!sh.composer().enabled());
 
@@ -227,9 +238,22 @@ TEST("expired workspace: a load cut short by the sign-out doesn't leave the chat
             app->pump(2);
         return condition();
     };
+    if constexpr (ui::kMobile) {
+        const model::ConvRef cachedConv = ctx.store().findConversation("CNEW");
+        REQUIRE(cachedConv != model::kNoConv);
+        sh.open(cachedConv);
+    }
     REQUIRE(sh.current() != model::kNoConv);
     CHECK(list.state() == State::Loading);
     REQUIRE(waitFor([&] { return sh.workspaceNeedsSignIn(); }));
+    if constexpr (ui::kMobile) {
+        // A phone starts on the channel list; reopening the cached chat must
+        // not stay on the interrupted load's spinner.
+        CHECK(sh.current() == model::kNoConv);
+        const model::ConvRef cachedConv = ctx.store().findConversation("CNEW");
+        REQUIRE(cachedConv != model::kNoConv);
+        sh.open(cachedConv);
+    }
     CHECK(waitFor([&] { return list.state() == State::Empty; }));
     CHECK(!sh.composer().enabled());
     accounts.signOut(key);
@@ -619,10 +643,17 @@ TEST("expired workspace: a pending notification switched during activation leave
     click.type = plat::EventType::NotificationActivated;
     click.id   = 49;
     sh.handleAppEvent(click);
-    REQUIRE(waitFor([&] {
-        const model::ConvRef cur = sh.current();
-        return cur != model::kNoConv && ctx.store().conversation(cur).id == "CB1";
-    }, 1000));
+    if constexpr (ui::kMobile) {
+        REQUIRE(waitFor([&] {
+            return accounts.store().active() == keyB &&
+                   ctx.store().findConversation("CB1") != model::kNoConv;
+        }, 1000));
+    } else {
+        REQUIRE(waitFor([&] {
+            const model::ConvRef cur = sh.current();
+            return cur != model::kNoConv && ctx.store().conversation(cur).id == "CB1";
+        }, 1000));
+    }
     // The user switches back to A while the click for B is still pending:
     // A's activation must not open A's cached last-conversation index in B.
     accounts.switchTo(keyA);
@@ -639,8 +670,12 @@ TEST("expired workspace: a pending notification switched during activation leave
     REQUIRE(b != nullptr);
     CHECK(b->store == &ctx.store());
     // Still B's own last chat (CB1), not CB2 opened from A's ConvRef; the
-    // click route is still pending because CB0 has not arrived yet.
-    CHECK_STR(ctx.store().conversation(sh.current()).id, "CB1");
+    // click route is still pending because CB0 has not arrived yet. A phone
+    // stays on its channel list until that target arrives.
+    if constexpr (ui::kMobile)
+        CHECK(sh.current() == model::kNoConv);
+    else
+        CHECK_STR(ctx.store().conversation(sh.current()).id, "CB1");
     sh.saveState(true);
     std::string savedText;
     REQUIRE(file::readAll(path, &savedText));
@@ -770,6 +805,7 @@ TEST("expired workspace: forwarding with only read-only workspaces says so") {
     REQUIRE(!live.empty());
     for (const auto &w : live)
         CHECK(w.backend && !w.backend->capabilities().send);
+    sh.open(conv); // load the cached messages (a phone does not restore the last chat)
     const model::Ts ts = ctx.store().conversation(conv).messages.back().ts;
     ctx.forwardMessage(conv, ts, {});
     app->pump(5);

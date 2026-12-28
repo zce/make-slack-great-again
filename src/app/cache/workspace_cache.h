@@ -71,6 +71,9 @@ public:
     static void          setFailWritesForTest(int count);
     // Tests pause a file write before it starts (runs on the writer; null: off).
     static void          setWriteHookForTest(prim::Fn<void(std::string_view)> hook);
+    // Tests synchronize close(false) just before it waits for an in-flight writer
+    // (runs on the closing thread; null: off).
+    static void          setCloseHookForTest(prim::Fn<void()> hook);
 
     // `dir` is this workspace's directory (dirFor); "" keeps nothing.
     WorkspaceCache(plat::App &app, model::Store &store, std::string dir);

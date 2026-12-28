@@ -5462,12 +5462,12 @@ TEST("threads page: leaving the page cancels a pending fixed-card click") {
     ui::Event up{ui::EventType::PointerUp, rootList->mapFromWindow(at), at};
     up.button = plat::Button::Left;
     rootList->onEvent(up);
+    CHECK(rootList->fixedClickPending());
     const Ts lastRead = card->lastRead();
     h.sh->showPage(shell::Shell::Page::Activity);
     REQUIRE(h.sh->pageOpen(shell::Shell::Page::Activity));
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(app().platform().doubleClickMs() + 50)
-    );
+    // Hidden with the page: the delayed open is cancelled, not merely due later.
+    CHECK_FALSE(rootList->fixedClickPending());
     pump(10);
     CHECK(h.sh->pageOpen(shell::Shell::Page::Activity));
     CHECK_FALSE(h.sh->threadOpen());

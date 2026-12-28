@@ -723,9 +723,10 @@ TEST("slack write: destroying the backend settles an in-flight send as uncertain
     if (!haveServer())
         return;
     Env e;
+    fakeslack::Hold hold("hold-send-destroy");
     script(
         "chat.postMessage",
-        R"([{"__delay":0.4,"ok":true,"ts":"1780000000.000001","message":{"text":"in flight","user":"UME"}}])"
+        R"([{"__hold":"hold-send-destroy","ok":true,"ts":"1780000000.000001","message":{"text":"in flight","user":"UME"}}])"
     );
     int         calls = 0;
     bool        ok    = true;
@@ -747,8 +748,9 @@ TEST("slack write: destroying the backend settles an in-flight send as uncertain
     CHECK(m->delivery == model::DeliveryState::Uncertain);
     CHECK(!m->sendError.empty());
     CHECK(e.store.conversation(e.general).messages.size() == 2);
+    hold.releaseNow();
     REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
-    pumpFor(500);
+    pumpFor(100);
     CHECK(calls == 1);
     CHECK_FALSE(ok);
     CHECK_STR(err, "cancelled");
@@ -760,7 +762,8 @@ TEST("slack write: destroying the backend settles an in-flight upload and ends i
     Env               e;
     const std::string path = file::join(base::env("HOME"), "in-flight-upload.txt");
     REQUIRE(file::writeAtomic(path, "slow upload bytes"));
-    script("upload", R"([{"__delay":0.4}])");
+    fakeslack::Hold hold("hold-upload-destroy");
+    script("upload", R"([{"__hold":"hold-upload-destroy"}])");
     int         calls = 0;
     bool        ok    = true;
     std::string err;
@@ -782,8 +785,9 @@ TEST("slack write: destroying the backend settles an in-flight upload and ends i
     CHECK(m->delivery == model::DeliveryState::Uncertain);
     CHECK(!m->sendError.empty());
     CHECK(model::jobs().count() == 0);
+    hold.releaseNow();
     REQUIRE(pumpUntil([&] { return calls == 1; }, 1000));
-    pumpFor(500);
+    pumpFor(100);
     CHECK(calls == 1);
     CHECK_FALSE(ok);
     CHECK_STR(err, "cancelled");

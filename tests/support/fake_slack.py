@@ -16,6 +16,7 @@ it. Nothing here ever reaches the real Slack.
                             hands out; scripted as method "upload": "__status"
                             refuses the bytes, "__delay" holds the answer,
                             "__len" picks the body of that size
+    POST /_ctl/release      {"name": n} releases answers waiting on "__hold": n
     POST /_ctl/script       {"method": m, "responses": [answer, ...]} queues
                             answers; an answer is a JSON object sent as is, or
                             carries "__partial": true (send half a status line,
@@ -32,9 +33,10 @@ it. Nothing here ever reaches the real Slack.
                             sticks. Scripts win over the table, the table over
                             the defaults. Any answer may carry "__status" (HTTP
                             status), "__headers" ({name: value}), "__delay"
-                            (seconds to wait before answering) and "__raw" (a
-                            text/html body sent instead of the JSON: a
-                            gateway's error page).
+                            (seconds to wait before answering), "__hold" (a
+                            gate name waited on until /_ctl/release or reset)
+                            and "__raw" (a text/html body sent instead of the
+                            JSON: a gateway's error page).
     GET  /_ctl/log          every request so far: [{method, form, auth, cookie,
                             ctype, len}] (an upload's also: body, its first
                             256 bytes)
@@ -100,9 +102,11 @@ ws_no = [0]
 
 
 def reset():
+    for ev in list(state.get('gates', {}).values()):
+        ev.set()
     state.clear()
     state.update(log=[], scripts={}, table={}, history={}, last_ts=0.0, file_no=0,
-                 ws_extra=0, rtm_nopong=False)
+                 ws_extra=0, rtm_nopong=False, gates={})
     for h in list(sockets.values()):
         h.ws_close(1001)
     sockets.clear()
@@ -588,6 +592,12 @@ class Handler(BaseHTTPRequestHandler):
                 s = json.loads(raw)
                 state['scripts'].setdefault(s['method'], []).extend(s['responses'])
                 return self.send_json({'ok': True})
+            if path == '/_ctl/release':
+                req = json.loads(raw)
+                ev = state['gates'].pop(req.get('name', ''), None)
+                if ev:
+                    ev.set()
+                return self.send_json({'ok': True})
             if path == '/_ctl/set':
                 for k, v in json.loads(raw).items():
                     state['table'][k] = v if isinstance(v, list) else [v]
@@ -649,6 +659,13 @@ class Handler(BaseHTTPRequestHandler):
                         time.sleep(answer['__delay'])
                     finally:
                         lock.acquire()
+                if answer.get('__hold'):
+                    ev = state['gates'].setdefault(answer['__hold'], threading.Event())
+                    lock.release()
+                    try:
+                        ev.wait(timeout=30)
+                    finally:
+                        lock.acquire()
                 status = answer.get('__status', 200)
                 body = ('OK - %d' % len(raw) if status == 200 else 'refused').encode()
                 self.send_response(status)
@@ -680,12 +697,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             delay = answer.get('__delay')
-            if delay:
+            hold = answer.get('__hold')
+            if delay or hold:
                 # A slow Slack: this answer waits, the others don't.
-                answer = {k: v for k, v in answer.items() if k != '__delay'}
+                answer = {k: v for k, v in answer.items()
+                          if k not in ('__delay', '__hold')}
+            ev = state['gates'].setdefault(hold, threading.Event()) if hold else None
+            if delay:
                 lock.release()
                 try:
                     time.sleep(delay)
+                finally:
+                    lock.acquire()
+            if ev is not None:
+                lock.release()
+                try:
+                    ev.wait(timeout=30)
                 finally:
                     lock.acquire()
             return self.send_json(answer)

@@ -190,6 +190,8 @@ public:
     ui::View             *replyButton() const;
     // Tests: how many times a message row was (re)bound so far.
     int                   rowBinds() const { return _rowBinds; }
+    // Tests: a fixed-card click's delayed open is waiting for its timer.
+    bool                  fixedClickPending() const { return _fixedClickTimer != 0; }
     bool                  flashing(Ts ts) const { return ts == _flashTs; }
     bool                  openMenu(
         Ts ts, ui::PointF windowPos, const std::string &link = {}, ui::Menu **popup = nullptr

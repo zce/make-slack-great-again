@@ -14,15 +14,38 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
+
+namespace {
+
+// The write-queue tests below need only a platform and a temp directory, not
+// the fake Slack server: keep them buildable on every platform.
+plat::App &plainApp() {
+#ifndef _WIN32
+    return fakeslack::app();
+#else
+    static std::unique_ptr<plat::App> a = plat::App::create();
+    return *a;
+#endif
+}
+
+std::string plainCacheDir() {
+    return cache::WorkspaceCache::dirFor(plainApp(), "slack:T1");
+}
+
+void plainWipe() {
+    cache::WorkspaceCache::remove(plainApp(), "slack:T1");
+}
+
+} // namespace
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -1066,244 +1089,6 @@ TEST("slack read: connect is done once the conversations are in, users may follo
     wipe();
 }
 
-TEST("slack cache: failed file writes are retried on flush and close(true)") {
-    wipe();
-    const std::string dir      = cacheDir();
-    const std::string metaPath = file::join(dir, "meta.json");
-    const std::string msgPath  = file::join(dir, "messages/C1.json");
-    {
-        model::Store          s;
-        cache::WorkspaceCache wc(app(), s, dir);
-        REQUIRE(!wc.load(nullptr));
-        model::User me;
-        me.id   = "UME";
-        me.name = "me";
-        s.me    = s.addUser(me);
-        model::Conversation c;
-        c.id     = "C1";
-        c.name   = "general";
-        c.member = true;
-        const ConvRef ref = s.addConversation(std::move(c));
-        s.setDraft(ref, 0, "first draft", {});
-        wc.loadMessages(ref); // opens/tracks C1
-        model::Message m;
-        m.ts   = model::parseTs("1700000001.000000");
-        m.user = s.me;
-        m.text = "hello";
-        std::vector<model::Message> page;
-        page.push_back(std::move(m));
-        s.addPage(ref, std::move(page));
-        REQUIRE(file::makeDirs(metaPath));
-        REQUIRE(file::makeDirs(msgPath));
-        wc.flush();
-        model::waitBackground();
-        CHECK(file::isDir(metaPath));
-        CHECK(file::isDir(msgPath));
-        REQUIRE(file::remove(metaPath));
-        wc.flush(); // no new dirty bits: the failed meta is retried
-        model::waitBackground();
-        std::string text;
-        REQUIRE(file::readAll(metaPath, &text));
-        CHECK(text.find("first draft") != std::string::npos);
-        CHECK(file::isDir(msgPath)); // still blocked: kept for the next try
-        REQUIRE(file::remove(msgPath));
-        wc.close(true);
-    }
-    std::string text;
-    REQUIRE(file::readAll(metaPath, &text));
-    CHECK(text.find("first draft") != std::string::npos);
-    REQUIRE(file::readAll(msgPath, &text));
-    CHECK(text.find("hello") != std::string::npos);
-    wipe();
-
-    // Newer bytes for a path whose earlier write failed replace the failed ones.
-    {
-        model::Store          s;
-        cache::WorkspaceCache wc(app(), s, cacheDir());
-        REQUIRE(!wc.load(nullptr));
-        model::Conversation c;
-        c.id     = "C1";
-        c.name   = "general";
-        c.member = true;
-        const ConvRef ref = s.addConversation(std::move(c));
-        s.setDraft(ref, 0, "stale-draft", {});
-        REQUIRE(file::makeDirs(metaPath));
-        wc.flush();
-        model::waitBackground();
-        REQUIRE(file::isDir(metaPath));
-        s.setDraft(ref, 0, "fresh-draft", {});
-        REQUIRE(file::remove(metaPath));
-        wc.flush();
-        model::waitBackground();
-        std::string meta;
-        REQUIRE(file::readAll(metaPath, &meta));
-        CHECK(meta.find("fresh-draft") != std::string::npos);
-        CHECK(meta.find("stale-draft") == std::string::npos);
-        wc.close(false);
-    }
-    wipe();
-}
-
-TEST("slack cache: close(true) retries a failed final write once") {
-    wipe();
-    const std::string dir      = cacheDir();
-    const std::string metaPath = file::join(dir, "meta.json");
-    {
-        model::Store          s;
-        model::Conversation   c;
-        c.id     = "C1";
-        c.name   = "general";
-        c.member = true;
-        s.addConversation(std::move(c));
-        cache::WorkspaceCache wc(app(), s, dir);
-        REQUIRE(!wc.load(nullptr)); // observe, then only meta is dirty
-        wc.extrasChanged();
-        struct ResetFailures {
-            ~ResetFailures() { cache::WorkspaceCache::setFailWritesForTest(0); }
-        } reset;
-        cache::WorkspaceCache::setFailWritesForTest(1);
-        wc.close(true);
-    }
-    model::waitBackground();
-    std::string text;
-    REQUIRE(file::readAll(metaPath, &text));
-    CHECK(text.find("\"v\"") != std::string::npos);
-    wipe();
-}
-
-
-TEST("slack cache: a stale failed write cannot overwrite newer bytes") {
-    wipe();
-    const std::string dir      = cacheDir();
-    const std::string metaPath = file::join(dir, "meta.json");
-    struct Gate {
-        std::mutex              mutex;
-        std::condition_variable cv;
-        int                     calls     = 0;
-        bool                    release1  = false;
-        bool                    release2  = false;
-        bool waitFor(int n, int ms = 5000) {
-            std::unique_lock lock(mutex);
-            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return calls >= n; });
-        }
-        void enter(std::string_view name) {
-            if (name != "meta.json")
-                return;
-            std::unique_lock lock(mutex);
-            const int        n = ++calls;
-            cv.notify_all();
-            if (n == 1)
-                cv.wait(lock, [&] { return release1; });
-            else if (n == 2)
-                cv.wait(lock, [&] { return release2; });
-        }
-        void releaseFirst() {
-            {
-                std::lock_guard lock(mutex);
-                release1 = true;
-            }
-            cv.notify_all();
-        }
-        void releaseSecond() {
-            {
-                std::lock_guard lock(mutex);
-                release2 = true;
-            }
-            cv.notify_all();
-        }
-        void releaseAll() {
-            {
-                std::lock_guard lock(mutex);
-                release1 = release2 = true;
-            }
-            cv.notify_all();
-        }
-    };
-    auto gate = std::make_shared<Gate>();
-    model::Store          s;
-    cache::WorkspaceCache wc(app(), s, dir);
-    struct Cleanup {
-        std::shared_ptr<Gate> gate;
-        ~Cleanup() {
-            if (gate)
-                gate->releaseAll();
-            cache::WorkspaceCache::setWriteHookForTest(nullptr);
-            cache::WorkspaceCache::setFailWritesForTest(0);
-            model::waitBackground();
-        }
-    } cleanup{gate};
-    REQUIRE(!wc.load(nullptr));
-    cache::WorkspaceCache::setWriteHookForTest(
-        [gate](std::string_view name) { gate->enter(name); }
-    );
-    model::Conversation c;
-    c.id     = "C1";
-    c.name   = "general";
-    c.member = true;
-    const ConvRef ref = s.addConversation(std::move(c));
-    s.setDraft(ref, 0, "stale-draft", {});
-    wc.flush(); // queues roster and meta; meta v1 blocks in the write hook
-    REQUIRE(gate->waitFor(1));
-    // v1 is in flight; queue v2 for the same file while it is out of the queue.
-    s.setDraft(ref, 0, "fresh-draft", {});
-    wc.flush();
-    // Let v1 fail; the worker then pops v2 and blocks in the write hook.
-    cache::WorkspaceCache::setFailWritesForTest(1);
-    gate->releaseFirst();
-    REQUIRE(gate->waitFor(2));
-    // Flushing while v2 is in flight must not put the stale v1 failure back.
-    wc.flush();
-    gate->releaseSecond();
-    // close(true) waits out the worker and drains anything still queued.
-    wc.close(true);
-    model::waitBackground();
-    std::string text;
-    REQUIRE(file::readAll(metaPath, &text));
-    CHECK(text.find("fresh-draft") != std::string::npos);
-    CHECK(text.find("stale-draft") == std::string::npos);
-    wipe();
-}
-
-TEST("slack cache: close(false) drops queued writes and stops the writer") {
-    wipe();
-    const std::string dir = cacheDir();
-    REQUIRE(file::makeDirs(dir));
-    {
-        model::Store          s;
-        cache::WorkspaceCache wc(app(), s, dir);
-        REQUIRE(!wc.load(nullptr));
-        model::Conversation c;
-        c.id     = "C1";
-        c.name   = "general";
-        c.member = true;
-        const ConvRef ref = s.addConversation(std::move(c));
-        s.setDraft(ref, 0, "must not be written", {});
-        // Block the first queued write (roster.json) at its temp path so
-        // meta.json is still waiting in the queue when close(false) runs.
-        const std::string fifo =
-            file::join(dir, "roster.json.tmp" + std::to_string(::getpid()));
-        REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
-        wc.flush();
-        std::thread reader([fifo] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            const int fd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
-            if (fd < 0)
-                return;
-            for (int i = 0; i < 60; ++i) {
-                char buf[256];
-                while (::read(fd, buf, sizeof buf) > 0) {}
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            ::close(fd);
-        });
-        wc.close(false);
-        reader.join();
-        model::waitBackground();
-    }
-    CHECK(!file::exists(file::join(dir, "meta.json")));
-    wipe();
-}
-
 TEST("slack cache: an empty cached conversation with more=false restores that state") {
     wipe();
     {
@@ -1701,3 +1486,286 @@ TEST("slack cache: a reminder set here arms without waiting for saved.list") {
 }
 
 #endif
+
+TEST("slack cache: failed file writes are retried on flush and close(true)") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    const std::string msgPath  = file::join(dir, "messages/C1.json");
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr));
+        model::User me;
+        me.id   = "UME";
+        me.name = "me";
+        s.me    = s.addUser(me);
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "first draft", {});
+        wc.loadMessages(ref); // opens/tracks C1
+        model::Message m;
+        m.ts   = model::parseTs("1700000001.000000");
+        m.user = s.me;
+        m.text = "hello";
+        std::vector<model::Message> page;
+        page.push_back(std::move(m));
+        s.addPage(ref, std::move(page));
+        REQUIRE(file::makeDirs(metaPath));
+        REQUIRE(file::makeDirs(msgPath));
+        wc.flush();
+        model::waitBackground();
+        CHECK(file::isDir(metaPath));
+        CHECK(file::isDir(msgPath));
+        REQUIRE(file::remove(metaPath));
+        wc.flush(); // no new dirty bits: the failed meta is retried
+        model::waitBackground();
+        std::string text;
+        REQUIRE(file::readAll(metaPath, &text));
+        CHECK(text.find("first draft") != std::string::npos);
+        CHECK(file::isDir(msgPath)); // still blocked: kept for the next try
+        REQUIRE(file::remove(msgPath));
+        wc.close(true);
+    }
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("first draft") != std::string::npos);
+    REQUIRE(file::readAll(msgPath, &text));
+    CHECK(text.find("hello") != std::string::npos);
+    plainWipe();
+
+    // Newer bytes for a path whose earlier write failed replace the failed ones.
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, plainCacheDir());
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "stale-draft", {});
+        REQUIRE(file::makeDirs(metaPath));
+        wc.flush();
+        model::waitBackground();
+        REQUIRE(file::isDir(metaPath));
+        s.setDraft(ref, 0, "fresh-draft", {});
+        REQUIRE(file::remove(metaPath));
+        wc.flush();
+        model::waitBackground();
+        std::string meta;
+        REQUIRE(file::readAll(metaPath, &meta));
+        CHECK(meta.find("fresh-draft") != std::string::npos);
+        CHECK(meta.find("stale-draft") == std::string::npos);
+        wc.close(false);
+    }
+    plainWipe();
+}
+
+TEST("slack cache: close(true) retries a failed final write once") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    {
+        model::Store          s;
+        model::Conversation   c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        s.addConversation(std::move(c));
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr)); // observe, then only meta is dirty
+        wc.extrasChanged();
+        struct ResetFailures {
+            ~ResetFailures() { cache::WorkspaceCache::setFailWritesForTest(0); }
+        } reset;
+        cache::WorkspaceCache::setFailWritesForTest(1);
+        wc.close(true);
+    }
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("\"v\"") != std::string::npos);
+    plainWipe();
+}
+
+TEST("slack cache: a stale failed write cannot overwrite newer bytes") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    struct Gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     calls     = 0;
+        bool                    release1  = false;
+        bool                    release2  = false;
+        bool waitFor(int n, int ms = 5000) {
+            std::unique_lock lock(mutex);
+            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return calls >= n; });
+        }
+        void enter(std::string_view name) {
+            if (name != "meta.json")
+                return;
+            std::unique_lock lock(mutex);
+            const int        n = ++calls;
+            cv.notify_all();
+            if (n == 1)
+                cv.wait(lock, [&] { return release1; });
+            else if (n == 2)
+                cv.wait(lock, [&] { return release2; });
+        }
+        void releaseFirst() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseSecond() {
+            {
+                std::lock_guard lock(mutex);
+                release2 = true;
+            }
+            cv.notify_all();
+        }
+        void releaseAll() {
+            {
+                std::lock_guard lock(mutex);
+                release1 = release2 = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    model::Store          s;
+    cache::WorkspaceCache wc(plainApp(), s, dir);
+    struct Cleanup {
+        std::shared_ptr<Gate> gate;
+        ~Cleanup() {
+            if (gate)
+                gate->releaseAll();
+            cache::WorkspaceCache::setWriteHookForTest(nullptr);
+            cache::WorkspaceCache::setFailWritesForTest(0);
+            model::waitBackground();
+        }
+    } cleanup{gate};
+    REQUIRE(!wc.load(nullptr));
+    cache::WorkspaceCache::setWriteHookForTest(
+        [gate](std::string_view name) { gate->enter(name); }
+    );
+    model::Conversation c;
+    c.id     = "C1";
+    c.name   = "general";
+    c.member = true;
+    const model::ConvRef ref = s.addConversation(std::move(c));
+    s.setDraft(ref, 0, "stale-draft", {});
+    wc.flush(); // queues roster and meta; meta v1 blocks in the write hook
+    REQUIRE(gate->waitFor(1));
+    // v1 is in flight; queue v2 for the same file while it is out of the queue.
+    s.setDraft(ref, 0, "fresh-draft", {});
+    wc.flush();
+    // Let v1 fail; the worker then pops v2 and blocks in the write hook.
+    cache::WorkspaceCache::setFailWritesForTest(1);
+    gate->releaseFirst();
+    REQUIRE(gate->waitFor(2));
+    // Flushing while v2 is in flight must not put the stale v1 failure back.
+    wc.flush();
+    gate->releaseSecond();
+    // close(true) waits out the worker and drains anything still queued.
+    wc.close(true);
+    model::waitBackground();
+    std::string text;
+    REQUIRE(file::readAll(metaPath, &text));
+    CHECK(text.find("fresh-draft") != std::string::npos);
+    CHECK(text.find("stale-draft") == std::string::npos);
+    plainWipe();
+}
+
+TEST("slack cache: close(false) drops queued writes and stops the writer") {
+    plainWipe();
+    const std::string dir      = plainCacheDir();
+    const std::string metaPath = file::join(dir, "meta.json");
+    REQUIRE(file::makeDirs(dir));
+    struct Gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     writes     = 0;
+        bool                    released   = false;
+        bool                    atCloseWait = false;
+        bool waitForWrite(int n, int ms = 5000) {
+            std::unique_lock lock(mutex);
+            return cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return writes >= n; });
+        }
+        void enter(std::string_view name) {
+            (void)name;
+            std::unique_lock lock(mutex);
+            ++writes;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(10), [&] { return released; });
+        }
+        void atClose() {
+            {
+                std::lock_guard lock(mutex);
+                atCloseWait = true;
+                released    = true;
+            }
+            cv.notify_all();
+        }
+        void releaseAll() {
+            {
+                std::lock_guard lock(mutex);
+                released = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    struct Cleanup {
+        std::shared_ptr<Gate> gate;
+        ~Cleanup() {
+            if (gate)
+                gate->releaseAll();
+            cache::WorkspaceCache::setWriteHookForTest(nullptr);
+            cache::WorkspaceCache::setCloseHookForTest(nullptr);
+            cache::WorkspaceCache::setFailWritesForTest(0);
+            model::waitBackground();
+        }
+    } cleanup{gate};
+    {
+        model::Store          s;
+        cache::WorkspaceCache wc(plainApp(), s, dir);
+        REQUIRE(!wc.load(nullptr));
+        model::Conversation c;
+        c.id     = "C1";
+        c.name   = "general";
+        c.member = true;
+        const model::ConvRef ref = s.addConversation(std::move(c));
+        s.setDraft(ref, 0, "must not be written", {});
+        cache::WorkspaceCache::setWriteHookForTest(
+            [gate](std::string_view name) { gate->enter(name); }
+        );
+        cache::WorkspaceCache::setCloseHookForTest([gate] { gate->atClose(); });
+        wc.flush(); // queues roster and meta; roster blocks in the write hook
+        REQUIRE(gate->waitForWrite(1));
+        wc.close(false); // marks closed, drops meta, releases and waits for roster
+        {
+            std::lock_guard lock(gate->mutex);
+            CHECK(gate->atCloseWait);
+            CHECK(gate->writes == 1); // only the in-flight roster write reached the hook
+        }
+        // close(false) returned only after the in-flight writer retired.
+        CHECK(file::exists(file::join(dir, "roster.json")));
+        CHECK_FALSE(file::exists(metaPath));
+        model::waitBackground();
+    }
+    model::waitBackground();
+    {
+        std::lock_guard lock(gate->mutex);
+        CHECK(gate->writes == 1); // no hook (or write) happened after close returned
+    }
+    CHECK_FALSE(file::exists(metaPath));
+    plainWipe();
+}
